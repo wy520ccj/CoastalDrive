@@ -139,14 +139,16 @@ class Vehicle:
         """设计坐标供相机/外形；新刚体的物理原点始终位于簧上CG。"""
         return self._sprung_frame.reference_pose(self._chassis) if self.config.unsprung_enabled else self._chassis.getTransform()
 
-    def initialize_rolling(self, speed):
+    def initialize_rolling(self, speed, *, gear=None):
         """研究初始条件的统一入口；运行中不覆盖任何轮心/刚体速度。"""
         if self.config.unsprung_enabled:
-            initialize_unsprung_rolling(self,speed)
+            initialize_unsprung_rolling(self, speed)
+            if gear is not None:
+                self.powertrain.initialize_rolling(speed, gear=gear)
         else:
             self._chassis.setLinearVelocity(self._chassis.getTransform().getQuat().getForward()*speed)
             self.tires.initialize_rolling(speed)
-            self.powertrain.initialize_rolling(speed)
+            self.powertrain.initialize_rolling(speed, gear=gear)
 
     def settled(self):
         body = self._chassis

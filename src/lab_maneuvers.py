@@ -1,12 +1,69 @@
-"""平面研究工况和几何追踪驾驶员；只生成真实执行器输入。"""
+"""平面研究工况、闭环定圆入弯与可配置稳态判据；只生成真实执行器输入。"""
+
+from __future__ import annotations
 
 import math
+from dataclasses import asdict, dataclass
 
-from vehicle_state import VehicleCommand
+from vehicle_state import FIXED_DT, VehicleCommand
 
-CIRCLE_BRAKING_MANEUVERS = ("cornering_braking", "mu_jump_cornering_braking")
+CIRCLE_BRAKING_MANEUVERS = ("cornering_braking", "mu_jump_cornering_braking", "steady_cornering_braking")
 CIRCLE_MANEUVERS = ("constant_radius", "quasi_steady_circle", *CIRCLE_BRAKING_MANEUVERS)
 PATH_MANEUVERS = (*CIRCLE_MANEUVERS, "double_lane_change")
+WHEELS = ("fl", "fr", "rl", "rr")
+
+
+@dataclass(frozen=True)
+class SteadyStateCriteria:
+    """弯道制动前稳态圆周入弯判据（可配置、可记录；参考 ISO 7975 开环思路，非标准合规认证）。"""
+
+    window_s: float = 1.0
+    min_approach_s: float = 2.0
+    max_entry_s: float = 15.0
+    max_speed_err_mps: float = 0.35
+    max_radius_err_m: float = 0.50
+    max_yaw_rate_err_rel: float = 0.05
+    max_yaw_rate_span_radps: float = 0.015
+    max_long_accel_mps2: float = 0.25
+    max_yaw_accel_radps2: float = 0.08
+    max_beta_rate_degps: float = 1.5
+    max_abs_beta_deg: float = 10.0
+    max_abs_kappa: float = 0.15
+    derivative_span_s: float = 0.10
+
+    def __post_init__(self):
+        for name, val in (
+            ("window_s", self.window_s),
+            ("min_approach_s", self.min_approach_s),
+            ("max_entry_s", self.max_entry_s),
+            ("max_speed_err_mps", self.max_speed_err_mps),
+            ("max_radius_err_m", self.max_radius_err_m),
+            ("max_yaw_rate_err_rel", self.max_yaw_rate_err_rel),
+            ("max_yaw_rate_span_radps", self.max_yaw_rate_span_radps),
+            ("max_long_accel_mps2", self.max_long_accel_mps2),
+            ("max_yaw_accel_radps2", self.max_yaw_accel_radps2),
+            ("max_beta_rate_degps", self.max_beta_rate_degps),
+            ("max_abs_beta_deg", self.max_abs_beta_deg),
+            ("max_abs_kappa", self.max_abs_kappa),
+            ("derivative_span_s", self.derivative_span_s),
+        ):
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"稳态判据 {name} 须为有限正数")
+        if self.max_entry_s < self.min_approach_s + self.window_s:
+            raise ValueError("稳态最大入弯时长 max_entry_s 须不小于 min_approach_s + window_s")
+
+
+def cruise_gear_for_speed(speed_mps: float, config, target_rpm: float = 3200.0) -> int:
+    """按目标车速选择合适巡航挡位，避免高速从空挡自动挂入 1 挡反拖后轮。"""
+    best_gear, best_err = 1, math.inf
+    redline_cap = float(config.engine_redline_rpm) * 0.85
+    for idx, ratio in enumerate(config.gear_ratios, start=1):
+        rpm = (abs(speed_mps) / float(config.wheel_radius)) * float(ratio) * float(config.final_drive) * 60.0 / math.tau
+        if rpm <= redline_cap:
+            err = abs(rpm - target_rpm)
+            if err < best_err:
+                best_gear, best_err = idx, err
+    return best_gear
 
 
 def bump_geometry(options, origin, config):
@@ -64,6 +121,169 @@ def path_command(options, state, initial, config, speed_integral=0., target_spee
     throttle = max(0., min(1., .12+.20*error+speed_integral))
     brake = max(0., min(1., -.12*error)) if error < -1. else 0.
     return VehicleCommand(steering=steering, throttle=throttle, brake=brake, direction=1)
+
+
+def steady_circle_step(options, state, initial, config, speed_integral, radial_integral, dt=FIXED_DT,
+                       *, target_speed=None, gear=None):
+    """闭环稳态定圆入弯控制器：几何阿克曼前馈 + 径向误差 PI + 切向航向反馈 + 车速 PI。
+
+    定圆几何与 constant_radius 一致（右转，圆心位于 (x0 + R, y0)），消除纯追踪高速稳态外漂。
+    """
+    radius = float(options.radius_m)
+    x, y, _ = state.position
+    x0, y0, _ = initial.position
+    cx, cy = x0 + radius, y0
+    rx, ry = x - cx, y - cy
+    r_actual = math.hypot(rx, ry)
+    radial_err = r_actual - radius  # >0 表示偏出圆外，需增大右转角
+
+    if r_actual > 1e-6:
+        # 右转顺时针单位切向量（起点 rx=-R, ry=0 时切向量为 (0, +1)）
+        tx, ty = ry / r_actual, -rx / r_actual
+    else:
+        tx, ty = 0.0, 1.0
+
+    heading_rad = math.radians(state.heading)
+    fx, fy = -math.sin(heading_rad), math.cos(heading_rad)
+    # t × f > 0 表示车头偏向切线左侧（圆外），需增大右转角
+    heading_err_rad = math.atan2(tx * fy - ty * fx, tx * fx + ty * fy)
+
+    # 基于运动学二阶极点配置（ωn=0.75 rad/s, ζ=0.90）按轴距 L 与车速 v 自适应缩放增益，
+    # 保证 40–80 km/h 与紧弯定圆下均接近临界阻尼、无高速振荡，并由积分项消除稳态径向偏置。
+    vx_w, vy_w = float(state.velocity[0]), float(state.velocity[1])
+    speed_mps = max(3.0, math.hypot(vx_w, vy_w))
+    wheelbase = float(config.wheelbase)
+    omega_n, zeta = 0.75, 0.90
+    kr_deg = math.degrees(wheelbase * (omega_n ** 2) / (speed_mps ** 2))
+    kpsi_deg = math.degrees(2.0 * zeta * omega_n * wheelbase / speed_mps)
+    ki_deg = math.degrees(0.28 * wheelbase * (omega_n ** 3) / (speed_mps ** 2))
+
+    # radial_integral 直接保存积分转向角补偿量（deg），限幅 ±10° 以覆盖高侧向加速度不足转向需求
+    if abs(radial_err) < 6.0:
+        new_radial_integral = max(-10.0, min(10.0, radial_integral + ki_deg * radial_err * dt))
+    else:
+        new_radial_integral = radial_integral
+    ackermann_deg = math.degrees(math.atan(wheelbase / radius))
+    steering = ackermann_deg + kr_deg * radial_err + new_radial_integral + kpsi_deg * heading_err_rad
+    steering = max(-config.steering_degrees, min(config.steering_degrees, steering))
+
+    desired_speed = options.speed_kph / 3.6 if target_speed is None else float(target_speed)
+    horiz_speed = math.hypot(*state.velocity[:2])
+    speed_err = desired_speed - horiz_speed
+    new_speed_integral = max(-0.25, min(0.75, speed_integral + 0.25 * speed_err * dt))
+    throttle_raw = 0.12 + 0.32 * speed_err + new_speed_integral
+    throttle = max(0.0, min(1.0, throttle_raw))
+    brake = max(0.0, min(0.25, -0.15 * speed_err)) if speed_err < -0.6 else 0.0
+
+    selected_gear = cruise_gear_for_speed(desired_speed, config) if gear is None else int(gear)
+    cmd = VehicleCommand(steering=steering, throttle=throttle, brake=brake,
+                         direction=1, gear=selected_gear, clutch=1.0)
+    return cmd, new_speed_integral, new_radial_integral
+
+
+DEFAULT_STEADY_CRITERIA = SteadyStateCriteria()
+
+
+def evaluate_steady_circle_window(samples, target_speed_mps: float, target_radius_m: float,
+                                  criteria: SteadyStateCriteria = DEFAULT_STEADY_CRITERIA) -> dict:
+    """在末尾连续 criteria.window_s 窗口内评估圆周稳态是否达标，返回逐项测量值与失败原因。"""
+    if len(samples) < 4:
+        return {
+            "passed": False,
+            "failed_checks": ["insufficient_samples"],
+            "measured": {},
+            "criteria": asdict(criteria),
+        }
+    end_t = float(samples[-1]["time"])
+    start_t = end_t - criteria.window_s - 1e-9
+    if end_t < criteria.min_approach_s - 1e-9 or samples[0]["time"] > start_t + 1e-6:
+        return {
+            "passed": False,
+            "failed_checks": ["window_too_short"],
+            "measured": {"elapsed_s": end_t},
+            "criteria": asdict(criteria),
+        }
+
+    # 取窗口起点下标；额外保留前导 span 样本用于平滑有限差分导数
+    span_ticks = max(1, round(criteria.derivative_span_s / FIXED_DT))
+    win_start = next((i for i, r in enumerate(samples) if r["time"] >= start_t), len(samples))
+    if len(samples) - win_start < max(2, round(criteria.window_s / FIXED_DT)):
+        return {
+            "passed": False,
+            "failed_checks": ["window_samples_insufficient"],
+            "measured": {"elapsed_s": end_t},
+            "criteria": asdict(criteria),
+        }
+
+    window = samples[win_start:]
+    target_yaw_abs = abs(target_speed_mps) / float(target_radius_m)
+
+    speed_errs = [abs(float(r["horizontal_speed"]) - target_speed_mps) for r in window]
+    radius_errs = [abs(float(r["path_error"])) for r in window if r["path_error"] is not None]
+    yaw_abs = [abs(float(r["yaw"])) for r in window]
+    yaw_rel_errs = [abs(val - target_yaw_abs) / max(target_yaw_abs, 1e-6) for val in yaw_abs]
+    yaw_span = max(yaw_abs) - min(yaw_abs)
+    long_accels = [abs(float(r["ax"])) for r in window]
+    betas = [float(r["beta"]) for r in window if r["beta"] is not None]
+    kappas = [abs(float(r[f"kappa_{w}"])) for r in window for w in WHEELS if r.get(f"kappa_{w}") is not None]
+
+    yaw_accels = []
+    beta_rates = []
+    for idx in range(max(span_ticks, win_start), len(samples)):
+        dt_span = float(samples[idx]["time"]) - float(samples[idx - span_ticks]["time"])
+        if dt_span <= 0.0:
+            continue
+        yaw_accels.append(abs(float(samples[idx]["yaw"]) - float(samples[idx - span_ticks]["yaw"])) / dt_span)
+        b_cur = samples[idx].get("beta")
+        b_prev = samples[idx - span_ticks].get("beta")
+        if b_cur is not None and b_prev is not None:
+            beta_rates.append(abs(float(b_cur) - float(b_prev)) / dt_span)
+
+    measured = {
+        "window_start_s": float(window[0]["time"]),
+        "window_end_s": end_t,
+        "window_duration_s": end_t - float(window[0]["time"]),
+        "max_speed_err_mps": max(speed_errs),
+        "mean_speed_mps": sum(float(r["horizontal_speed"]) for r in window) / len(window),
+        "max_radius_err_m": max(radius_errs) if radius_errs else math.inf,
+        "mean_radius_err_m": sum(radius_errs) / len(radius_errs) if radius_errs else math.inf,
+        "max_yaw_rate_err_rel": max(yaw_rel_errs),
+        "yaw_rate_span_radps": yaw_span,
+        "mean_yaw_rate_abs_radps": sum(yaw_abs) / len(yaw_abs),
+        "mean_ay_abs_mps2": sum(abs(float(r["ay"])) for r in window) / len(window),
+        "max_long_accel_mps2": max(long_accels),
+        "max_yaw_accel_radps2": max(yaw_accels) if yaw_accels else math.inf,
+        "max_beta_rate_degps": max(beta_rates) if beta_rates else math.inf,
+        "max_abs_beta_deg": max((abs(b) for b in betas), default=math.inf),
+        "max_abs_kappa": max(kappas) if kappas else 0.0,
+    }
+
+    failed = []
+    if measured["max_speed_err_mps"] > criteria.max_speed_err_mps:
+        failed.append("speed_err")
+    if measured["max_radius_err_m"] > criteria.max_radius_err_m:
+        failed.append("radius_err")
+    if measured["max_yaw_rate_err_rel"] > criteria.max_yaw_rate_err_rel:
+        failed.append("yaw_rate_err")
+    if measured["yaw_rate_span_radps"] > criteria.max_yaw_rate_span_radps:
+        failed.append("yaw_rate_span")
+    if measured["max_long_accel_mps2"] > criteria.max_long_accel_mps2:
+        failed.append("long_accel")
+    if measured["max_yaw_accel_radps2"] > criteria.max_yaw_accel_radps2:
+        failed.append("yaw_accel")
+    if measured["max_beta_rate_degps"] > criteria.max_beta_rate_degps:
+        failed.append("beta_rate")
+    if measured["max_abs_beta_deg"] > criteria.max_abs_beta_deg:
+        failed.append("abs_beta")
+    if measured["max_abs_kappa"] > criteria.max_abs_kappa:
+        failed.append("wheel_slip")
+
+    return {
+        "passed": len(failed) == 0,
+        "failed_checks": failed,
+        "measured": measured,
+        "criteria": asdict(criteria),
+    }
 
 
 def path_error(options, state, initial):

@@ -30,11 +30,17 @@ def metric(key, label, unit, value, note, window=None):
             "note": note, "window": window}
 
 
-def brake_start_index(rows,maneuver):
-    """延迟制动取首次请求前的真实样本；原立即制动协议保留初样本。"""
+def brake_start_index(rows, maneuver):
+    """延迟制动取首次进入正式制动前的真实样本；原立即制动协议保留初样本。"""
     if maneuver not in DELAYED_BRAKING_MANEUVERS:
         return 0
-    return next((index-1 for index,row in enumerate(rows[1:],1) if row["brake_request"]>0.),None)
+    if maneuver == "steady_cornering_braking":
+        latch = next((i for i, row in enumerate(rows) if row.get("phase") == "brake_latch"), None)
+        if latch is not None:
+            return latch
+        first_brake = next((i - 1 for i, row in enumerate(rows[1:], 1) if row.get("phase") == "braking"), None)
+        return first_brake
+    return next((index-1 for index, row in enumerate(rows[1:], 1) if row["brake_request"] > 0.), None)
 
 
 def mfdd(rows, positions, maneuver, reason):
@@ -305,6 +311,168 @@ def engineering_analysis(rows, snapshots, options, reason, *, config=None):
         "ride": ride_analysis(rows, snapshots, options, reason),
         "iso_ride": iso_ride_analysis(snapshots, options, reason, resolved_config),
         "theory": theory_analysis(motion_rows, options, reason, resolved_config),
+        "braking_phase": braking_phase_metrics(motion_rows, snapshots, options, reason),
+    }
+
+
+def classify_outcome(reason: str | None) -> str:
+    """将仿真终止原因显式归类为四类互不混淆的实验结果分类。"""
+    if reason in ("infeasible_precheck", "steady_state_not_reached"):
+        return "not_admitted"
+    if reason == "failed":
+        return "numerical_failure"
+    if reason in ("collision", "reset"):
+        return "collision_or_reset"
+    return "normal_completed"
+
+
+def braking_phase_metrics(rows, snapshots, options, reason, *, brake_onset_tick=None,
+                          controller_trace=None, instability_beta_deg=15.0,
+                          valid_beta_min_speed_mps=2.0):
+    """仅统计正式制动段（>= onset）的减速、稳定、轨迹与执行器指标，严禁混入入弯段数据。
+
+    明确分离实验结果分类（normal_completed / numerical_failure / not_admitted / collision_or_reset）
+    与物理失稳判定（physical_instability，默认在有效车速 >= 2.0 m/s 区间判定以排除极低速 atan2 放大）。
+    """
+    maneuver = options["maneuver"]
+    brake_demand = float(options.get("brake_demand", 1.0))
+    outcome_category = classify_outcome(reason)
+    if maneuver not in BRAKING_MANEUVERS:
+        return {"available": False, "outcome_category": outcome_category, "note": "仅适用于制动工况"}
+    if outcome_category == "not_admitted":
+        return {
+            "available": False,
+            "reason": reason,
+            "outcome_category": outcome_category,
+            "physical_instability": False,
+            "note": "未通过可行域预筛或入弯稳态判据，未进入正式制动阶段",
+        }
+    onset = brake_start_index(rows, maneuver) if brake_onset_tick is None else int(brake_onset_tick)
+    if onset is None or onset >= len(rows) - 1:
+        return {
+            "available": False,
+            "reason": reason,
+            "outcome_category": outcome_category,
+            "physical_instability": False,
+            "note": "记录中未包含正式制动阶段样本",
+        }
+
+    b_rows = rows[onset:]
+    b_snaps = snapshots[onset:]
+    positions = [cg_motion(s.player)[0] for s in b_snaps]
+    braking_dist = sum(math.dist(a[:2], b[:2]) for a, b in pairwise(positions))
+    braking_time = float(b_rows[-1]["time"]) - float(b_rows[0]["time"])
+    onset_speed = float(b_rows[0]["horizontal_speed"])
+    end_speed = float(b_rows[-1]["horizontal_speed"])
+    mean_decel = ((onset_speed ** 2 - end_speed ** 2) / (2.0 * braking_dist)) if braking_dist > 1e-6 else None
+    mfdd_res = mfdd(rows, [cg_motion(s.player)[0] for s in snapshots], maneuver, reason)
+
+    # 1. 全制动段峰值侧偏角（保留完整原始信息）及发生时刻/车速
+    full_beta_pts = [
+        (abs(float(r["beta"])), float(r["time"]) - float(b_rows[0]["time"]), float(r["horizontal_speed"]))
+        for r in b_rows if r.get("beta") is not None
+    ]
+    if full_beta_pts:
+        peak_beta, peak_beta_time, peak_beta_speed = max(full_beta_pts, key=lambda item: item[0])
+    else:
+        peak_beta = peak_beta_time = peak_beta_speed = None
+
+    # 2. 有效车速区间（v >= valid_beta_min_speed_mps）峰值侧偏角及失稳过程指标
+    valid_beta_pts = [
+        (abs(float(r["beta"])), float(r["time"]) - float(b_rows[0]["time"]), float(r["horizontal_speed"]))
+        for r in b_rows
+        if r.get("beta") is not None and float(r["horizontal_speed"]) >= valid_beta_min_speed_mps
+    ]
+    if valid_beta_pts:
+        valid_peak_beta, valid_peak_beta_time, valid_peak_beta_speed = max(
+            valid_beta_pts, key=lambda item: item[0]
+        )
+    else:
+        valid_peak_beta = valid_peak_beta_time = valid_peak_beta_speed = None
+
+    instab_pts = [item for item in valid_beta_pts if item[0] >= instability_beta_deg]
+    instability_onset_time = instab_pts[0][1] if instab_pts else None
+    instability_onset_speed = instab_pts[0][2] if instab_pts else None
+    dt_step = (
+        (float(b_rows[1]["time"]) - float(b_rows[0]["time"])) if len(b_rows) > 1 else 1.0 / 120.0
+    )
+    instability_duration = len(instab_pts) * dt_step
+
+    # 3. 累计航向变化（由制动段横摆角速度积分，直接识别车身旋转幅度，避免 ±180° 跳变）
+    cumulative_heading_rad = 0.0
+    for prev_r, cur_r in pairwise(b_rows):
+        dt_i = float(cur_r["time"]) - float(prev_r["time"])
+        cumulative_heading_rad += 0.5 * (float(prev_r["yaw"]) + float(cur_r["yaw"])) * dt_i
+    cumulative_heading_deg = math.degrees(cumulative_heading_rad)
+
+    yaws = [abs(float(r["yaw"])) for r in b_rows]
+    rolls = [abs(float(r["roll"])) for r in b_rows]
+    p_errs = [abs(float(r["path_error"])) for r in b_rows if r.get("path_error") is not None]
+
+    wheel_stats = {}
+    for w in WHEELS:
+        kappas = [float(r[f"kappa_{w}"]) for r in b_rows[1:] if r.get(f"kappa_{w}") is not None]
+        utils = [float(r[f"utilization_{w}"]) for r in b_rows[1:] if r.get(f"utilization_{w}") is not None]
+        pressures = [float(r[f"pressure_{w}"]) for r in b_rows]
+        tv = sum(abs(b - a) for a, b in pairwise(pressures))
+        wheel_stats[w] = {
+            "min_kappa": min(kappas) if kappas else None,
+            "peak_utilization": max(utils) if utils else None,
+            "pressure_tv": tv,
+        }
+
+    yaw_err_rmse = yaw_err_max = None
+    if controller_trace is not None and len(controller_trace) >= len(rows):
+        b_trace = controller_trace[onset:]
+        errs = []
+        for r, t in zip(b_rows, b_trace, strict=True):
+            if isinstance(t, dict):
+                ref = t.get("r_ref_radps", t.get("ref_yaw_rate_radps"))
+                if ref is not None:
+                    errs.append(abs(float(r["yaw"]) - float(ref)))
+        if errs:
+            yaw_err_rmse = math.sqrt(sum(e * e for e in errs) / len(errs))
+            yaw_err_max = max(errs)
+
+    physical_instability = valid_peak_beta is not None and valid_peak_beta >= instability_beta_deg
+    return {
+        "available": True,
+        "reason": reason,
+        "outcome_category": outcome_category,
+        "physical_instability": physical_instability,
+        "onset_tick": onset,
+        "onset_time_s": float(b_rows[0]["time"]),
+        "onset_speed_mps": onset_speed,
+        "onset_speed_kph": onset_speed * 3.6,
+        "end_speed_mps": end_speed,
+        "brake_demand_ratio": brake_demand,
+        "braking_duration_s": braking_time,
+        "braking_distance_m": braking_dist,
+        "stopping_distance_m": braking_dist if reason == "stopped" else None,
+        "stopping_time_s": braking_time if reason == "stopped" else None,
+        "mean_decel_mps2": mean_decel,
+        "mfdd_mps2": mfdd_res["value"],
+        "peak_abs_beta_deg": peak_beta,
+        "peak_beta_time_s": peak_beta_time,
+        "peak_beta_speed_mps": peak_beta_speed,
+        "valid_beta_min_speed_mps": valid_beta_min_speed_mps,
+        "valid_speed_peak_abs_beta_deg": valid_peak_beta,
+        "valid_peak_beta_time_s": valid_peak_beta_time,
+        "valid_peak_beta_speed_mps": valid_peak_beta_speed,
+        "instability_onset_time_s": instability_onset_time,
+        "instability_onset_speed_mps": instability_onset_speed,
+        "instability_duration_s": instability_duration,
+        "cumulative_heading_change_deg": cumulative_heading_deg,
+        "peak_abs_yaw_rate_radps": max(yaws) if yaws else None,
+        "peak_abs_roll_deg": max(rolls) if rolls else None,
+        "braking_mean_path_error_m": (sum(p_errs) / len(p_errs)) if p_errs else None,
+        "braking_max_path_error_m": max(p_errs) if p_errs else None,
+        "path_error_note": "相对原定圆半径 R 的几何径向偏离；定转角减速自然会改变转弯半径，不能直接等同于横向失稳。",
+        "yaw_rate_rmse_radps": yaw_err_rmse,
+        "yaw_rate_max_err_radps": yaw_err_max,
+        "wheels": wheel_stats,
+        "instability_flag": physical_instability,
+        "instability_threshold_beta_deg": instability_beta_deg,
     }
 
 

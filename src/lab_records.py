@@ -9,13 +9,16 @@ import platform
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from course_coordinates import samples_to_iso
 from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, PATH_MANEUVERS, path_error, reference_path
 from lab_metrics import engineering_analysis
 from lab_runtime import runtime_fingerprint, validate_runtime_document
 from lab_signals import (
     ESTIMATE_SIGNAL_KEYS,
     LEGACY_SIGNAL_KEYS,
+    PHASE_SIGNAL_KEYS,
     PRE_ALIGN_SIGNAL_KEYS,
+    PRE_COURSE_SIGNAL_KEYS,
     PRE_FIDELITY02_SIGNAL_KEYS,
     PRE_UNSPRUNG_SIGNAL_KEYS,
     SIGNAL_BY_KEY,
@@ -60,17 +63,36 @@ class LabRecord:
         if maneuver in PATH_MANEUVERS:
             driver = {"kind": "pure_pursuit_speed_pi", "preview_seconds": 1.2, "minimum_preview_m": 6.,
                       "speed_p": .2, "speed_i": .08, "lane_change_m": [20, 30, 20, 30], "lane_offset_m": 3.5}
-        if maneuver in CIRCLE_BRAKING_MANEUVERS:
+        if maneuver == "steady_cornering_braking":
+            driver = {
+                "kind": "steady_circle_pi_state_machine",
+                "cruise_gear": run.cruise_gear,
+                "steering_hold": "actual_center_angle_after_steady_verify",
+                "brake_demand": run.options.brake_demand,
+                "steady_criteria": asdict(run.steady_criteria),
+                "note": "参考 ISO 7975 开环弯道制动思路，不表述为标准完全合规认证",
+            }
+        elif maneuver in CIRCLE_BRAKING_MANEUVERS:
             driver.update(steering_hold="actual_center_angle", onset_s=run.options.onset)
+        controller_trace = (
+            list(run.controller_trace)
+            if any(entry is not None for entry in run.controller_trace)
+            else None
+        )
         return cls({"schema": SCHEMA, "physics_hz": 120, "mode": "offline_fixed_step",
                     "vehicle_name": run.design.name, "runtime_profile": run.runtime_profile,
                     "model_basis": (run.parameter_metadata["basis"] if run.parameter_metadata is not None
                                     and "basis" in run.parameter_metadata else run.design.basis),
                     "parameter_metadata": json.loads(json.dumps(run.parameter_metadata, allow_nan=False)),
                     "vehicle_config": json.loads(json.dumps(asdict(run.config), allow_nan=False)),
+                    "nominal_config": (
+                        json.loads(json.dumps(asdict(run.nominal_config), allow_nan=False))
+                        if run.nominal_config is not run.config else None
+                    ),
                     "summary": run.summary(),
                     "reference_path": reference_path(run.options, run.snapshots[0].player),
                     "driver": driver,
+                    "controller_trace": controller_trace,
                     "source_start": run.source_start, "source_end": model_fingerprint(),
                     "runtime_start": run.runtime_start, "runtime_end": runtime_fingerprint(),
                     "python": platform.python_version(), "hardware": platform.machine()},
@@ -168,6 +190,29 @@ def export_record(record, folder, baseline=None):
         writer = csv.DictWriter(stream, fieldnames=record.samples[0].keys())
         writer.writeheader()
         writer.writerows(record.samples)
+    if "pos_x" in record.samples[0] and "pos_y" in record.samples[0]:
+        iso_rows = samples_to_iso(record.samples)
+        with (folder/"signals_iso.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=iso_rows[0].keys())
+            writer.writeheader()
+            writer.writerows(iso_rows)
+    trace = record.metadata.get("controller_trace")
+    if trace:
+        keys_order = []
+        for entry in trace:
+            if isinstance(entry, dict):
+                for key in entry:
+                    if key not in keys_order:
+                        keys_order.append(key)
+        if keys_order:
+            with (folder/"controller_trace.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=["tick", "time", *keys_order])
+                writer.writeheader()
+                for row, entry in zip(record.samples, trace, strict=True):
+                    out = {"tick": row["tick"], "time": row["time"]}
+                    if isinstance(entry, dict):
+                        out.update(entry)
+                    writer.writerow(out)
     records = (baseline, record) if baseline else (record,)
     analyses = [
         engineering_analysis(
@@ -269,7 +314,7 @@ def load_record(folder):
         raise ValueError("试验汇总的拍数或时长与实际记录不一致")
     declared = {item["key"] for item in document["signals"]}
     if (declared not in (LEGACY_SIGNAL_KEYS, PRE_ALIGN_SIGNAL_KEYS, PRE_UNSPRUNG_SIGNAL_KEYS,
-                         PRE_FIDELITY02_SIGNAL_KEYS, set(SIGNAL_BY_KEY))
+                         PRE_FIDELITY02_SIGNAL_KEYS, PRE_COURSE_SIGNAL_KEYS, set(SIGNAL_BY_KEY))
         or any(set(row) != declared for row in samples)):
         raise ValueError("信号字段与当前或旧版完整目录不一致")
     options = LabOptions(**document["summary"]["options"])
@@ -297,6 +342,10 @@ def load_record(folder):
                         or not math.isfinite(row[key])):
                     raise ValueError("信号数据与对应的真实动画快照不一致")
                 continue
+            if key in PHASE_SIGNAL_KEYS and row[key] is not None:
+                if not isinstance(row[key], str):
+                    raise ValueError("信号数据与对应的真实动画快照不一致")
+                continue
             if expected[key] != row[key]:
                 raise ValueError("信号数据与对应的真实动画快照不一致")
     if set(samples[0]) != set(expected):
@@ -311,7 +360,8 @@ def recalculate(record):
     """同版本逐拍重算保存的精确命令；回放动画本身不计算物理。"""
     from lab_experiment import LabExperiment, LabOptions
 
-    if record.metadata["summary"]["reason"] in ("failed", "collision", "reset"):
+    if record.metadata["summary"]["reason"] in ("failed", "collision", "reset",
+                                                "infeasible_precheck", "steady_state_not_reached"):
         raise ValueError("终止试验可分析已完成记录；自动复算仅接受暂停、停止或时长完成的试验")
     if not record.metadata["source_start"] == record.metadata["source_end"] == model_fingerprint():
         raise ValueError("当前模型版本与记录不一致，无法执行确定性复算")

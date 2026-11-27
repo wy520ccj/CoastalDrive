@@ -117,8 +117,18 @@ class Powertrain:
     def synchronizing(self):
         return self.input_shaft_active and self.shift_phase == "synchronizing"
 
-    def initialize_rolling(self, speed):
-        """仅供初值/reset；运行中轴速只由共同机械积分更新。"""
+    def initialize_rolling(self, speed, *, gear=None):
+        """仅供初值/reset；运行中轴速只由共同机械积分更新。可选 gear 同步初速巡航挡位。"""
+        if gear is not None and gear > 0:
+            self.gear = int(gear)
+            self.pending_gear = self.gear
+            self.shift_phase = "engaged"
+            self.shift_remaining = 0.0
+            self.clutch_position = 1.0
+            idle_omega = self.config.idle_rpm * math.tau / 60.0
+            sync_omega = max(idle_omega, self.ratio * speed / self.config.wheel_radius)
+            self.engine_omega = self.relative_omega = sync_omega
+            self.rpm = sync_omega * 60.0 / math.tau
         if self.input_shaft_active:
             self.shaft_omega = self.shaft_relative_omega = self.ratio * speed / self.config.wheel_radius
         if self.downstream_active:

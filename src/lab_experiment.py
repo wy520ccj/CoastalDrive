@@ -1,5 +1,7 @@
 """离线实验会话；输入和120Hz时间推进独立于窗口与播放时钟。"""
 
+import hashlib
+import json
 import math
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -19,9 +21,13 @@ from lab_inputs import LabInputError, active_fields, validate_number
 from lab_maneuvers import (
     CIRCLE_BRAKING_MANEUVERS,
     PATH_MANEUVERS,
+    SteadyStateCriteria,
     bump_geometry,
+    cruise_gear_for_speed,
+    evaluate_steady_circle_window,
     path_command,
     path_error,
+    steady_circle_step,
     target_speed_mps,
 )
 from lab_metrics import (
@@ -43,10 +49,30 @@ MANEUVERS = {"braking": "直线制动", "step_steer": "阶跃转向", "circle": 
              "double_lane_change": "参考双移线", "split_braking": "对开附着制动", "ride_bump":"单侧凸起 / 轮跳",
              "ride_braking":"单侧凸起 / 制动",
              "iso_rough_road": "标准等级随机路面",
-             "cornering_braking": "定圆弯道制动", "step_steer_braking": "阶跃转向同步制动",
+             "cornering_braking": "定圆弯道制动", "steady_cornering_braking": "稳态定圆弯道制动",
+             "step_steer_braking": "阶跃转向同步制动",
              "mu_jump_cornering_braking": "对接附着弯道制动"}
 
 MU_JUMP_DISTANCE_M = 10.
+GRAVITY_MPS2 = 9.81
+
+
+def snapshot_state_digest(snapshot) -> str:
+    """对制动触发瞬间的完整物理状态计算确定性 SHA-256 指纹，用于验证多组对照起点一致。"""
+    p = snapshot.player
+    payload = {
+        "tick": int(snapshot.tick),
+        "position": [float(v) for v in p.position],
+        "velocity": [float(v) for v in p.velocity],
+        "orientation": [float(v) for v in p.orientation],
+        "heading": float(p.heading),
+        "steering": float(p.steering),
+        "yaw_rate": float(p.dynamics.yaw_rate),
+        "wheel_omega": [float(w.omega) for w in p.wheel_dynamics],
+        "wheel_loads": [float(c.normal_load) for c in p.wheel_contacts],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -72,6 +98,7 @@ class LabOptions:
     sweep_end_kph: float = 60.
     road_class: str = "C"
     feedback_source: str = "truth"
+    brake_demand: float = 1.0
 
     def __post_init__(self):
         vehicle_design(self.vehicle_id)
@@ -85,7 +112,8 @@ class LabOptions:
                 ("radius", self.radius_m), ("right_mu", self.right_friction),
                 ("duration", self.duration), ("onset", self.onset),
                 ("bump_height", self.bump_height_m), ("bump_length", self.bump_length_m),
-                ("bump_distance", self.bump_distance_m), ("sweep_end", self.sweep_end_kph)):
+                ("bump_distance", self.bump_distance_m), ("sweep_end", self.sweep_end_kph),
+                ("brake_demand", self.brake_demand)):
             validate_number(key, value)
         validate_number("steer", self.steering_deg)
         if self.cg_height is not None:
@@ -118,8 +146,10 @@ def load_coordinated_controller():
 
 
 class LabExperiment:
-    def __init__(self, options=LAB_DEFAULTS, *, config=None, parameter_metadata=None,
-                 runtime_profile="reference", controller=None):
+    def __init__(self, options=LAB_DEFAULTS, *, config=None, nominal_config=None,
+                 parameter_metadata=None, runtime_profile="reference", controller=None,
+                 steady_criteria: SteadyStateCriteria | None = None,
+                 precheck_feasibility: bool = True):
         if controller is None and options.controller_mode == "coord_abs_dyc":
             controller = load_coordinated_controller()
         elif (controller is None and options.feedback_source == "sensor_ekf"
@@ -138,6 +168,7 @@ class LabExperiment:
         internal_controls = controller is None and options.feedback_source != "sensor_ekf"
         config = DrivingMode.SIMULATION.configured_vehicle(
             options.abs_enabled if internal_controls else False,
+            tcs_enabled=False if controller is not None else None,
             esc_enabled=options.esc_enabled if internal_controls else False,
             base_config=self.design.config if config is None else config)
         config = replace(config, road_friction=options.friction)
@@ -151,6 +182,9 @@ class LabExperiment:
         if runtime_profile == "game":
             config = DrivingMode.GAME.configured_vehicle(base_config=config)
         self.config = config
+        self.nominal_config = config if nominal_config is None else nominal_config
+        self.steady_criteria = SteadyStateCriteria() if steady_criteria is None else steady_criteria
+        self.precheck_feasibility = bool(precheck_feasibility)
         if "steer" in active_fields(options.maneuver) and abs(options.steering_deg) > config.steering_degrees:
             raise LabInputError("steer", f"目标转角须在当前模型的±{config.steering_degrees:g}°范围内。")
         if options.maneuver in ("ride_bump","ride_braking") and not config.unsprung_enabled:
@@ -167,9 +201,20 @@ class LabExperiment:
         self.closed = False
         self.manual_command = VehicleCommand(gear=0, clutch=0.)
         self.speed_integral = 0.
+        self.radial_integral = 0.
         self.latched_steering = None
         self.braking_distance = 0.
         self.controller_trace = [None]
+        self.phase: str | None = None
+        self.brake_onset_tick: int | None = None
+        self.brake_onset_time: float | None = None
+        self.brake_onset_state_sha256: str | None = None
+        self.steady_report: dict | None = None
+        self.cruise_gear: int | None = (
+            cruise_gear_for_speed(options.speed_kph / 3.6, config)
+            if options.maneuver == "steady_cornering_braking"
+            else None
+        )
         try:
             simulation = self.experiment.simulation
             if options.maneuver == "split_braking":
@@ -198,7 +243,7 @@ class LabExperiment:
                 )
             # 只在初始化设置滚动初值；试验中的姿态/轮速全部由真实物理推进。
             player = simulation.player
-            player.initialize_rolling(options.speed_kph/3.6)
+            player.initialize_rolling(options.speed_kph/3.6, gear=self.cruise_gear)
             initial = simulation.snapshot()
             if not config.unsprung_enabled:
                 player.tires.observe(player._chassis,
@@ -208,17 +253,34 @@ class LabExperiment:
             self.initial_collisions = initial.collisions
             self.snapshots = [initial]
             self.commands = [initial_command]
-            if controller is not None:
-                controller.reset(config, options, initial)
+            if options.maneuver == "steady_cornering_braking":
+                v0_mps = options.speed_kph / 3.6
+                ay_req = v0_mps * v0_mps / options.radius_m
+                mu_g = options.friction * GRAVITY_MPS2
+                if self.precheck_feasibility and ay_req >= mu_g:
+                    self.phase = "infeasible_precheck"
+                    self.reason = "infeasible_precheck"
+                    self.steady_report = {
+                        "passed": False,
+                        "precheck_failed": True,
+                        "required_ay_mps2": ay_req,
+                        "mu_g_mps2": mu_g,
+                        "failed_checks": ["v2_over_R_ge_mu_g"],
+                        "criteria": asdict(self.steady_criteria),
+                    }
+                else:
+                    self.phase = "approach_circle"
+            if controller is not None and options.maneuver != "steady_cornering_braking":
+                controller.reset(self.nominal_config, options, initial)
             self.observer = None
             if options.feedback_source == "sensor_ekf":
                 if isinstance(controller, EstimatedNativeStabilityController):
                     self.observer = controller.observer
                 else:
-                    self.observer = ChassisObserver(initial, self.config, seed=options.seed + 100)
+                    self.observer = ChassisObserver(initial, self.nominal_config, seed=options.seed + 100)
             initial_estimate = self.observer.observe(initial) if self.observer is not None else None
             self.samples = [sample_signals(initial, self.commands[0], self.start_time,
-                                           config=self.config, estimate=initial_estimate)]
+                                           config=self.config, estimate=initial_estimate, phase=self.phase)]
             self.samples[0]["path_error"] = path_error(options, initial.player, initial.player)
             self.distance = 0.
         except Exception:
@@ -244,12 +306,22 @@ class LabExperiment:
         if options.maneuver=="ride_bump":
             return VehicleCommand(gear=0,clutch=0.)
         if options.maneuver=="ride_braking":
-            return VehicleCommand(gear=0,clutch=0.,brake=1. if time>=options.onset else 0.)
+            return VehicleCommand(gear=0,clutch=0.,brake=options.brake_demand if time>=options.onset else 0.)
+        if options.maneuver == "steady_cornering_braking":
+            if self.phase in ("brake_latch", "braking"):
+                steering = self.current.player.steering if self.latched_steering is None else self.latched_steering
+                return VehicleCommand(steering=steering, throttle=0., brake=options.brake_demand,
+                                      gear=0, clutch=0.)
+            cmd, _, _ = steady_circle_step(
+                options, self.current.player, self.snapshots[0].player, self.config,
+                self.speed_integral, self.radial_integral, FIXED_DT, gear=self.cruise_gear,
+            )
+            return cmd
         if options.maneuver in PATH_MANEUVERS:
             if options.maneuver in CIRCLE_BRAKING_MANEUVERS:
                 if time >= options.onset:
                     steering = self.current.player.steering if self.latched_steering is None else self.latched_steering
-                    return VehicleCommand(steering=steering, brake=1., gear=0, clutch=0.)
+                    return VehicleCommand(steering=steering, brake=options.brake_demand, gear=0, clutch=0.)
                 # 空挡滑行建立侧向加速度，避免高速自动挂挡反拖后轮。
                 steering = path_command(options, self.current.player, self.snapshots[0].player,
                                         self.config, 0.).steering
@@ -263,11 +335,11 @@ class LabExperiment:
             return VehicleCommand(steering=0., throttle=throttle, brake=brake, direction=1)
         steering, brake = 0., 0.
         if options.maneuver in ("braking", "split_braking"):
-            brake = 1.
+            brake = options.brake_demand
         elif time >= options.onset:
             steering = options.steering_deg
             if options.maneuver == "step_steer_braking":
-                brake = 1.
+                brake = options.brake_demand
             elif options.maneuver == "sine_steer":
                 steering *= math.sin(2*math.pi*.5*(time-options.onset))
         return VehicleCommand(steering=steering, brake=brake, gear=0, clutch=0.)
@@ -278,21 +350,31 @@ class LabExperiment:
             raise RuntimeError("实验已结束或关闭，请新建试验")
         maneuver = self.options.maneuver
         elapsed = self.elapsed
-        after_onset = elapsed >= self.options.onset
+        is_steady_cb = maneuver == "steady_cornering_braking"
+        after_onset = (self.phase in ("brake_latch", "braking")) if is_steady_cb else (elapsed >= self.options.onset)
         previous = self.current
-        if maneuver in CIRCLE_BRAKING_MANEUVERS and after_onset and self.latched_steering is None:
+        if is_steady_cb and self.phase == "brake_latch":
+            self.phase = "braking"
+        if not is_steady_cb and maneuver in CIRCLE_BRAKING_MANEUVERS and after_onset and self.latched_steering is None:
             self.latched_steering = previous.player.steering
         if command is None:
-            if maneuver in PATH_MANEUVERS and maneuver not in CIRCLE_BRAKING_MANEUVERS:
-                error = target_speed_mps(self.options, elapsed) - self.current.player.speed
-                self.speed_integral = max(-.1, min(.4, self.speed_integral+.08*error*FIXED_DT))
-            elif maneuver == "iso_rough_road":
-                error = self.options.speed_kph/3.6 - self.current.player.speed
-                self.speed_integral = max(-.1, min(.4, self.speed_integral+.08*error*FIXED_DT))
-            command = self.command_at(elapsed)
+            if is_steady_cb and not after_onset:
+                command, self.speed_integral, self.radial_integral = steady_circle_step(
+                    self.options, self.current.player, self.snapshots[0].player, self.config,
+                    self.speed_integral, self.radial_integral, FIXED_DT, gear=self.cruise_gear,
+                )
+            else:
+                if maneuver in PATH_MANEUVERS and maneuver not in CIRCLE_BRAKING_MANEUVERS:
+                    error = target_speed_mps(self.options, elapsed) - self.current.player.speed
+                    self.speed_integral = max(-.1, min(.4, self.speed_integral+.08*error*FIXED_DT))
+                elif maneuver == "iso_rough_road":
+                    error = self.options.speed_kph/3.6 - self.current.player.speed
+                    self.speed_integral = max(-.1, min(.4, self.speed_integral+.08*error*FIXED_DT))
+                command = self.command_at(elapsed)
         started = perf_counter()
+        controller_active = self.controller is not None and (not is_steady_cb or after_onset)
         try:
-            if self.controller is not None:
+            if controller_active:
                 if self.observer is not None and not isinstance(self.controller, EstimatedNativeStabilityController):
                     est = self.observer.observe(previous)
                     controller_snapshot = self.observer.adapt_snapshot(previous, est)
@@ -301,7 +383,7 @@ class LabExperiment:
                 command = self.controller.compute(controller_snapshot, command, elapsed, FIXED_DT)
             self.experiment.simulation.step(command)
             state = self.experiment.simulation.snapshot()
-            telemetry = None if self.controller_telemetry is None else dict(self.controller_telemetry())
+            telemetry = None if (not controller_active or self.controller_telemetry is None) else dict(self.controller_telemetry())
         except (ArithmeticError, ValueError, RuntimeError) as error:
             self.reason, self.error, self.paused = "failed", str(error), True
             raise
@@ -310,8 +392,11 @@ class LabExperiment:
         self.snapshots.append(state)
         self.commands.append(command)
         estimate = self.observer.observe(state) if self.observer is not None else None
-        self.samples.append(sample_signals(state, command, self.start_time,
-                                           config=self.config, estimate=estimate))
+        step_phase = self.phase
+        sample = sample_signals(state, command, self.start_time,
+                                config=self.config, estimate=estimate, phase=step_phase)
+        sample["path_error"] = path_error(self.options, state.player, self.snapshots[0].player)
+        self.samples.append(sample)
         if self.controller is not None:
             if estimate is not None and telemetry is not None:
                 telemetry.setdefault("est_vx_mps", estimate.vx_mps)
@@ -320,10 +405,32 @@ class LabExperiment:
                 telemetry.setdefault("est_sideslip_deg", estimate.sideslip_deg)
                 telemetry.setdefault("est_mu", estimate.mu_est)
             self.controller_trace.append(telemetry)
-        self.samples[-1]["path_error"] = path_error(self.options, state.player, self.snapshots[0].player)
         self.distance += math.dist(previous.player.position, state.player.position)
         if maneuver == "mu_jump_cornering_braking" and after_onset:
             self.braking_distance += math.dist(cg_motion(previous.player)[0][:2], cg_motion(state.player)[0][:2])
+
+        # 显式稳态判定状态转移：未达稳态严禁进入制动阶段
+        if is_steady_cb and not after_onset and self.elapsed >= self.steady_criteria.min_approach_s - 1e-9:
+            self.phase = "steady_verify"
+            self.samples[-1]["phase"] = self.phase
+            report = evaluate_steady_circle_window(
+                self.samples, self.options.speed_kph / 3.6, self.options.radius_m, self.steady_criteria
+            )
+            self.steady_report = report
+            if report["passed"]:
+                self.phase = "brake_latch"
+                self.samples[-1]["phase"] = self.phase
+                self.latched_steering = state.player.steering
+                self.brake_onset_tick = len(self.snapshots) - 1
+                self.brake_onset_time = self.elapsed
+                self.brake_onset_state_sha256 = snapshot_state_digest(state)
+                if self.controller is not None:
+                    self.controller.reset(self.nominal_config, self.options, state)
+            elif self.elapsed >= self.steady_criteria.max_entry_s - 1e-9:
+                self.phase = "steady_state_not_reached"
+                self.samples[-1]["phase"] = self.phase
+                self.reason = "steady_state_not_reached"
+
         stop_check = (maneuver in ("braking", "split_braking")
                       or (maneuver == "ride_braking" and self.elapsed >= self.options.onset)
                       or (maneuver in NEW_BRAKING_MANEUVERS and after_onset))
@@ -336,8 +443,12 @@ class LabExperiment:
                         else state.player.velocity)
             if math.hypot(*velocity[:2]) <= .1:
                 self.reason = "stopped"
-        if self.reason is None and len(self.samples)-1 >= math.ceil(self.options.duration/FIXED_DT):
-            self.reason = "time_limit"
+        if self.reason is None:
+            if is_steady_cb:
+                if self.brake_onset_time is not None and (self.elapsed - self.brake_onset_time) >= self.options.duration - 1e-9:
+                    self.reason = "time_limit"
+            elif len(self.samples)-1 >= math.ceil(self.options.duration/FIXED_DT):
+                self.reason = "time_limit"
         if self.done:
             self.paused = True
         return state
@@ -372,15 +483,28 @@ class LabExperiment:
             accelerations = [row["cg_ax"] for row in self.samples if row["cg_ax"] is not None]
             summary["peak_deceleration_mps2"] = min(accelerations) if accelerations else None
         if self.options.maneuver in DELAYED_BRAKING_MANEUVERS:
-            index = brake_start_index(self.samples,self.options.maneuver)
+            index = (self.brake_onset_tick if self.options.maneuver == "steady_cornering_braking"
+                     else brake_start_index(self.samples, self.options.maneuver))
             summary["braking_reference"] = None if index is None else {
-                "time_s":self.samples[index]["time"],
-                "speed_mps":math.hypot(*cg_motion(self.snapshots[index].player)[1][:2]),
-                "distance_basis":"制动请求前样本至停止，整车质量加权CG水平路径"}
+                "tick": index,
+                "time_s": self.samples[index]["time"],
+                "speed_mps": math.hypot(*cg_motion(self.snapshots[index].player)[1][:2]),
+                "latched_steering_deg": self.latched_steering,
+                "onset_state_sha256": self.brake_onset_state_sha256,
+                "distance_basis": "制动请求前样本至停止，整车质量加权CG水平路径"}
             summary["stopping_distance_m"] = None
-            if self.reason=="stopped" and index is not None:
+            summary["braking_duration_s"] = None
+            if self.reason == "stopped" and index is not None:
                 positions = [cg_motion(s.player)[0] for s in self.snapshots[index:]]
-                summary["stopping_distance_m"] = sum(math.dist(a[:2],b[:2]) for a,b in pairwise(positions))
+                summary["stopping_distance_m"] = sum(math.dist(a[:2], b[:2]) for a, b in pairwise(positions))
+                summary["braking_duration_s"] = self.samples[-1]["time"] - self.samples[index]["time"]
+        if self.options.maneuver == "steady_cornering_braking":
+            summary["phase"] = self.phase
+            summary["cruise_gear"] = self.cruise_gear
+            summary["brake_onset_tick"] = self.brake_onset_tick
+            summary["brake_onset_time_s"] = self.brake_onset_time
+            summary["brake_onset_state_sha256"] = self.brake_onset_state_sha256
+            summary["steady_report"] = self.steady_report
         return summary
 
     def close(self):

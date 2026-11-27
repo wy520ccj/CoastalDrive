@@ -123,11 +123,20 @@ ESTIMATE_SIGNALS = (
     Signal("est_beta_std", "侧偏角估计标准差", "deg", "ChassisEstimate.beta_std_deg; sensor_ekf mode only"),
 )
 ESTIMATE_SIGNAL_KEYS = {signal.key for signal in ESTIMATE_SIGNALS}
-SIGNALS = (*_PRE_FIDELITY02_SIGNALS, *KC_SIGNALS, *ESTIMATE_SIGNALS)
+_PRE_COURSE_SIGNALS = (*_PRE_FIDELITY02_SIGNALS, *KC_SIGNALS, *ESTIMATE_SIGNALS)
+PRE_COURSE_SIGNAL_KEYS = {signal.key for signal in _PRE_COURSE_SIGNALS}
+COURSE_SIGNALS = (
+    Signal("pos_x", "世界 X 位置", "m", "Snapshot.player.position[0]; Panda3D world X (right)"),
+    Signal("pos_y", "世界 Y 位置", "m", "Snapshot.player.position[1]; Panda3D world Y (forward)"),
+    Signal("heading", "车身航向角", "deg", "Snapshot.player.heading; Panda3D CCW positive"),
+    Signal("phase", "工况状态阶段", "", "LabExperiment explicit state-machine phase; None for legacy runs"),
+)
+PHASE_SIGNAL_KEYS = {"phase"}
+SIGNALS = (*_PRE_COURSE_SIGNALS, *COURSE_SIGNALS)
 SIGNAL_BY_KEY = {signal.key: signal for signal in SIGNALS}
 
 
-def sample_signals(snapshot, command, start_time, *, config=None, estimate=None):
+def sample_signals(snapshot, command, start_time, *, config=None, estimate=None, phase=None):
     player = snapshot.player
     horizontal_speed = math.hypot(*player.velocity[:2])
     values = {"time": snapshot.time-start_time, "tick": snapshot.tick, "speed": player.speed*3.6,
@@ -178,6 +187,12 @@ def sample_signals(snapshot, command, start_time, *, config=None, estimate=None)
         values.update(est_speed=estimate.vx_mps * 3.6, est_beta=estimate.sideslip_deg,
                       est_yaw=estimate.yaw_rate_radps, est_mu=estimate.mu_est,
                       est_vx_std=estimate.vx_std_mps, est_beta_std=estimate.beta_std_deg)
+    values.update(
+        pos_x=float(player.position[0]),
+        pos_y=float(player.position[1]),
+        heading=float(player.heading),
+        phase=phase,
+    )
     return values
 
 
