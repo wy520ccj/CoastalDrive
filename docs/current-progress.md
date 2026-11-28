@@ -12,8 +12,9 @@
   - **P1（已完成并锁入本地提交 `83512dfe`）**：弯道制动显式状态机（巡航挡位匹配、二阶极点配置闭环入弯、9 项可配置稳态判据、确定性初始态 SHA-256 校验、分级 `brake_demand`）、ISO 8855 坐标出口（含左/右转/制动真实物理方向测试）、有效车速区间($\ge 2\,\text{m/s}$)失稳指标与四类正交结果分类、双车及 GR86 300 ft 归因复测，详见 [COURSE-P1-PROTOCOL.md](tasks/COURSE-P1-PROTOCOL.md)。
   - **P2（已完成并锁入本地提交 `b43018cc`）**：统一底盘控制器接口与 A/B/C/D 四组公平对照架构（共享 2-DOF 参考、DYC 与 ABS 上层，零隐藏底层干扰；严格隔离 `truth` vs `sensor_ekf` 反馈；6 组场景含同车 $\beta_{\text{brake}}$ 控制变量、120/60/40/20 Hz 控制周期敏感性与 EKF 对照全部跑通），详见 [COURSE-P2-CONTROLLERS.md](tasks/COURSE-P2-CONTROLLERS.md)。
   - **P2.5（已完成并锁入本地提交 `371efa8b`）**：针对 4 组代表性标定工况完成 124 组单变量敏感性（$\eta$ 与 $w_M$）、五策略消融（`C / C_cap / D_no_ellipse / D_mu_only / D`）、Pareto 权衡散点、对称物理指标、指令-实际轮胎力解耦诊断与独立 `truth` vs `sensor_ekf` 对比，详见 [COURSE-P25-ABLATION.md](tasks/COURSE-P25-ABLATION.md)。
-  - **P2-V（外部证据、源码审计与跨模型验证已完成，待评审确认两项最小 P0 控制器修复后启动 P3）**：完成 7 篇外部实车/台架/HIL 文献分级核查、6 项源码审计、CarSim 8.02 状态核查与官方 Delft-Tyre/Pacejka 5.2 轮胎 6 类曲线定量对照、两项 P0 因果诊断（实证 P2 简易 ABS 泄压缺陷与 QP 绝对目标定义错误）及独立 7-DOF Pacejka-5.2 非圆各向异性跨模型排序对比，详见 [COURSE-P2V-EXTERNAL-VALIDATION.md](tasks/COURSE-P2V-EXTERNAL-VALIDATION.md)。
-  - **P3（待 P2-V 评审确认并完成两项 P0 控制器修复后启动）**：无头批量实验、多工况指标统计、对照图表、跨模型对照、全量保留失败/不可行/不利结果及最小参数失配实验。
+  - **P2-V（已完成并锁入本地提交 `0daf246d`）**：完成 7 篇外部实车/台架/HIL 文献分级核查、6 项源码审计、CarSim 8.02 状态核查与官方 Delft-Tyre/Pacejka 5.2 轮胎 6 类曲线定量对照、两项 P0 因果诊断及基于 CarSim 轮胎参数集的独立 7-DOF 跨模型排序对比，详见 [COURSE-P2V-EXTERNAL-VALIDATION.md](tasks/COURSE-P2V-EXTERNAL-VALIDATION.md)。
+  - **P2F（两项 P0 修复联合验收已完成，待评审确认冻结 `course-ctrl-v3.0` 后启动双模型 P3）**：完成共享改进三态预测比例 ABS 与 D 组增量横摆力矩目标 QP 修复、高/中/低附着直线 ABS 验收、2×2 联合修复验收及同一 7-DOF 换胎控制变量实验，详见 [COURSE-P2F-FIXES.md](tasks/COURSE-P2F-FIXES.md)。
+  - **P3（待 P2F 验收确认后启动）**：双模型正式评价（模型 M1 CoastalDrive 主车 81 组完整矩阵/405 条候选记录 + GR86 留出工况 + 有效车速阈值敏感性 + 参数失配 + 四种 EKF 隔离反馈；模型 M2 基于 CarSim 轮胎参数集的独立 7-DOF 16 组留出工况/80 条记录）。
 
 ## 历史恢复路线与已合入基线（至 `f0cda33f`）
 

@@ -29,6 +29,7 @@ from vehicle_steering import wheel_angles
 G = 9.81
 WHEELS = ("fl", "fr", "rl", "rr")
 VALID_STRATEGIES = ("A", "B", "C", "D", "C_cap", "D_no_ellipse", "D_mu_only")
+CONTROLLER_VERSION = "course-ctrl-v3.0"
 
 
 @dataclass(frozen=True)
@@ -48,19 +49,30 @@ class ControllerParams:
     beta_kd: float = 1200.0
     max_yaw_moment_nm: float = 6500.0
 
-    # 上层 ABS 滑移率控制参数（B、C、D 共享）
+    # 上层 ABS 滑移率控制参数（B、C、C_cap、D 共享）
+    # predictive：改进的三态预测比例 ABS 研究基线（非量产 ABS）；legacy_p2：P2 历史对照
+    abs_mode: str = "predictive"
     abs_min_speed_mps: float = 1.5
     abs_fixed_target_slip: float | None = None
     abs_slip_mu_slope: float = 0.16
     abs_slip_min: float = 0.06
     abs_slip_max: float = 0.14
     abs_hysteresis: float = 0.015
+    abs_lead_time_s: float = 0.025
+    abs_deriv_filter_tau_s: float = 0.015
+    abs_pred_release_rate: float = 25.0
+    abs_pred_apply_rate: float = 10.0
+    abs_pred_release_gain: float = 22.0
+    abs_pred_apply_gain: float = 14.0
+    # P2 历史简易 ABS 参数（仅 abs_mode="legacy_p2" 对照使用）
     abs_release_rate: float = 18.0
     abs_apply_rate: float = 6.0
     abs_slip_gain: float = 22.0
 
-    # D 组联合附着协调分配权重（对应规划第 5.4 节目标函数 J）
-    coord_friction_margin: float = 0.92
+    # D 组联合附着协调分配参数（对应规划第 5.4 节及 P2-V 增量目标修正）
+    # incremental：Mz_target = clip(Mz_base + ΔMz_DYC, [Mz_min, Mz_max])；absolute_p2：P2 历史绝对目标
+    qp_mz_mode: str = "incremental"
+    coord_friction_margin: float = 0.98
     weight_brake: float = 1.0
     weight_yaw: float = 14.0
     weight_yaw_high_risk: float = 36.0
@@ -74,6 +86,10 @@ class ControllerParams:
             raise ValueError("control_step_multiple 须为正整数")
         if not 0.1 <= self.yaw_adhesion_margin <= 1.0:
             raise ValueError("yaw_adhesion_margin 须在 [0.1, 1.0]")
+        if self.abs_mode not in ("predictive", "legacy_p2"):
+            raise ValueError(f"未知 abs_mode={self.abs_mode!r}")
+        if self.qp_mz_mode not in ("incremental", "absolute_p2"):
+            raise ValueError(f"未知 qp_mz_mode={self.qp_mz_mode!r}")
 
 
 DEFAULT_CONTROLLER_PARAMS = ControllerParams()
@@ -166,8 +182,12 @@ def estimate_normal_loads_iso(ax_mps2: float, ay_iso_mps2: float, config) -> tup
 
 
 def extract_controller_input(snapshot, nominal_config, *, feedback_source: str = "truth",
-                             estimate=None) -> ControllerInput:
-    """将仿真快照或 EKF 估计转换为统一 ISO 8855 控制器输入，严防 sensor_ekf 模式偷读真值。"""
+                             estimate=None, fixed_mu_override: float | None = None) -> ControllerInput:
+    """将仿真快照或 EKF 估计转换为统一 ISO 8855 控制器输入，严防 sensor_ekf 模式偷读真值。
+
+    fixed_mu_override 仅用于 P3 估计器隔离诊断（如“EKF 状态 + 固定正确/失配附着参数”），
+    不影响状态观测或轮胎力估计路径。
+    """
     player = snapshot.player
     if feedback_source == "sensor_ekf":
         if estimate is None:
@@ -188,6 +208,8 @@ def extract_controller_input(snapshot, nominal_config, *, feedback_source: str =
             ax_mps2 = float(estimate.ax_mps2)
             ay_mps2 = -float(estimate.ay_right_mps2)
             mu_est = float(estimate.mu_est)
+        if fixed_mu_override is not None:
+            mu_est = float(fixed_mu_override)
 
         speed_mps = math.hypot(u_mps, v_mps)
         delta_iso_deg = cd_steer_deg_to_iso(player.steering)
@@ -246,7 +268,7 @@ def extract_controller_input(snapshot, nominal_config, *, feedback_source: str =
     ax_mps2 = float(player.acceleration)
     ay_mps2 = -float(player.lateral_acceleration)
     delta_rad = math.radians(cd_steer_deg_to_iso(player.steering))
-    mu_nom = float(nominal_config.road_friction)
+    mu_nom = float(nominal_config.road_friction) if fixed_mu_override is None else float(fixed_mu_override)
 
     omegas = tuple(float(w.omega) for w in player.wheel_dynamics)
     kappas = tuple(0.0 if w.kappa is None else float(w.kappa) for w in player.wheel_dynamics)
@@ -329,16 +351,29 @@ def compute_dyc_desired_moment(inp: ControllerInput, r_ref: float, yaw_int: floa
 
 
 class ABSSlipLimiter:
-    """B、C、D 三组完全共享的滑移率防抱死上层限幅模块。"""
+    """B、C、C_cap、D 完全共享的滑移率防抱死上层限幅模块。
+
+    默认 abs_mode="predictive" 为改进的三态预测比例 ABS 研究基线：
+    - 统一制动正滑移率 s_b = max(0, -kappa)；
+    - 对滑移率微分做一阶低通滤波（tau_d）以抑制噪声，再按执行器滞后做前馈预测 s_pred = s_b + tau_lead * ds_filt；
+    - 采用增压（apply）/ 保压（hold）/ 减压（release）三态比例调制，保留低速保护与速率约束。
+    abs_mode="legacy_p2" 仅用于 P2-V/P2F 2×2 历史对照复核。
+    """
 
     def __init__(self, params: ControllerParams = DEFAULT_CONTROLLER_PARAMS):
         self.params = params
         self.caps = [1.0, 1.0, 1.0, 1.0]
         self.active = [False, False, False, False]
+        self.phases = ["normal", "normal", "normal", "normal"]
+        self._prev_slips: list[float | None] = [None, None, None, None]
+        self._deriv_filt = [0.0, 0.0, 0.0, 0.0]
 
     def reset(self):
         self.caps = [1.0, 1.0, 1.0, 1.0]
         self.active = [False, False, False, False]
+        self.phases = ["normal", "normal", "normal", "normal"]
+        self._prev_slips = [None, None, None, None]
+        self._deriv_filt = [0.0, 0.0, 0.0, 0.0]
 
     def target_slip(self, mu_est: float) -> float:
         p = self.params
@@ -351,22 +386,62 @@ class ABSSlipLimiter:
         p = self.params
         lam_ref = self.target_slip(mu_est)
         if speed_mps < p.abs_min_speed_mps:
-            self.caps = [1.0, 1.0, 1.0, 1.0]
-            self.active = [False, False, False, False]
+            self.reset()
             return tuple(self.caps), tuple(self.active), lam_ref
 
+        if p.abs_mode == "legacy_p2":
+            for i in range(4):
+                lam = max(0.0, -float(kappas[i]))
+                if lam > lam_ref + p.abs_hysteresis:
+                    err = lam - lam_ref
+                    drop = (p.abs_release_rate + p.abs_slip_gain * err) * dt
+                    self.caps[i] = max(0.0, self.caps[i] - drop)
+                    self.active[i] = True
+                    self.phases[i] = "release"
+                elif lam < lam_ref - p.abs_hysteresis:
+                    self.caps[i] = min(1.0, self.caps[i] + p.abs_apply_rate * dt)
+                    if self.caps[i] >= 0.999:
+                        self.active[i] = False
+                        self.phases[i] = "normal"
+                    else:
+                        self.phases[i] = "apply"
+                else:
+                    self.phases[i] = "hold" if self.active[i] else "normal"
+            return tuple(self.caps), tuple(self.active), lam_ref
+
+        # 改进的三态预测比例 ABS 研究基线
+        safe_dt = max(dt, 1e-6)
+        alpha_d = safe_dt / (p.abs_deriv_filter_tau_s + safe_dt) if p.abs_deriv_filter_tau_s > 0.0 else 1.0
         for i in range(4):
-            # 制动滑移率 λ = -κ（正值表示车轮慢于车身）
-            lam = max(0.0, -float(kappas[i]))
-            if lam > lam_ref + p.abs_hysteresis:
-                err = lam - lam_ref
-                drop = (p.abs_release_rate + p.abs_slip_gain * err) * dt
-                self.caps[i] = max(0.0, self.caps[i] - drop)
+            s_b = max(0.0, -float(kappas[i]))
+            if self._prev_slips[i] is not None:
+                raw_deriv = (s_b - self._prev_slips[i]) / safe_dt
+                self._deriv_filt[i] += alpha_d * (raw_deriv - self._deriv_filt[i])
+            else:
+                self._deriv_filt[i] = 0.0
+            self._prev_slips[i] = s_b
+            s_pred = max(0.0, min(1.0, s_b + p.abs_lead_time_s * self._deriv_filt[i]))
+
+            if self.active[i] or s_pred > lam_ref + p.abs_hysteresis:
                 self.active[i] = True
-            elif lam < lam_ref - p.abs_hysteresis:
-                self.caps[i] = min(1.0, self.caps[i] + p.abs_apply_rate * dt)
-                if self.caps[i] >= 0.999:
-                    self.active[i] = False
+                err = lam_ref - s_pred  # <0 过滑移减压；>0 欠滑移增压；死区内保压
+                if err < -p.abs_hysteresis:
+                    rate = max(-p.abs_pred_release_rate, p.abs_pred_release_gain * err)
+                    self.caps[i] = max(0.0, self.caps[i] + rate * safe_dt)
+                    self.phases[i] = "release"
+                elif err > p.abs_hysteresis:
+                    rate = min(p.abs_pred_apply_rate, p.abs_pred_apply_gain * err)
+                    self.caps[i] = min(1.0, self.caps[i] + rate * safe_dt)
+                    if self.caps[i] >= 0.999:
+                        self.caps[i] = 1.0
+                        self.active[i] = False
+                        self.phases[i] = "normal"
+                    else:
+                        self.phases[i] = "apply"
+                else:
+                    self.phases[i] = "hold"
+            else:
+                self.phases[i] = "normal"
         return tuple(self.caps), tuple(self.active), lam_ref
 
 
@@ -516,7 +591,21 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
     else:
         raise ValueError(f"未知 constraint_mode={constraint_mode!r}")
 
-    # 2. 构造无量纲二次规划目标 J = wb*eb^2 + wM*eM^2 + wt*sum((f_i/D_i)^2)
+    # 2. 严格定义不含 DYC 干预的基础可行制动力矩 Mz_base，并计算增量横摆力矩目标
+    #    f_base,i = min(brake_demand * f_cap,i, f_upper,i) 仅依赖当拍驾驶员请求与可行约束，
+    #    不引用上一拍含 DYC 干预的实际力矩，避免重复叠加。
+    f_base = np.minimum(brake_demand * f_cap_arr, f_upper)
+    mz_base = float(c_m @ f_base)
+    mz_min = float(np.sum(np.where(c_m < 0.0, c_m * f_upper, 0.0)))
+    mz_max = float(np.sum(np.where(c_m > 0.0, c_m * f_upper, 0.0)))
+    if params.qp_mz_mode == "incremental":
+        mz_target_raw = mz_base + mz_des
+        mz_target = max(mz_min, min(mz_max, mz_target_raw))
+    else:
+        mz_target_raw = mz_des
+        mz_target = mz_des
+
+    # 3. 构造无量纲二次规划目标 J = wb*eb^2 + wM*eM^2 + wt*sum((f_i/D_i)^2)
     f_scale = max(float(np.sum(f_cap_arr)), 1000.0)
     m_scale = max(float(np.sum(f_cap_arr * np.abs(c_m))) * 0.5, 500.0)
     # 存在较大侧偏/横摆需求时适当抬高横摆权重，体现稳定性与制动距离之间的显式权衡
@@ -528,15 +617,14 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
     a_b = cos_d / f_scale
     b_b = fb_des / f_scale
     a_m = c_m / m_scale
-    b_m = mz_des / m_scale
+    b_m = mz_target / m_scale
     d_reg = np.maximum(d_grip, 250.0)
     # 附着利用率项按四轮平均归一化，作为冗余分配时的负荷均衡正则项而不压低总制动力需求
     reg_diag = (w_t / 4.0) / (d_reg ** 2)
 
     hessian = 2.0 * (w_b * np.outer(a_b, a_b) + w_m * np.outer(a_m, a_m) + np.diag(reg_diag))
     grad = -2.0 * (w_b * b_b * a_b + w_m * b_m * a_m)
-    x0 = np.minimum(brake_demand * f_cap_arr, f_upper)
-    f_opt, kkt_res = solve_box_qp_4(hessian, grad, np.zeros(4), f_upper, x0=x0)
+    f_opt, kkt_res = solve_box_qp_4(hessian, grad, np.zeros(4), f_upper, x0=f_base)
 
     # 统计 QP 解实际触及摩擦圆上限的轮数（与“结构性无独立叠加裁剪”区分）
     fx_rem_sat_wheels = (
@@ -548,6 +636,7 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
         )
         if active_cap is not None else 0
     )
+    mz_alloc_val = float(c_m @ f_opt)
     pressures = tuple(max(0.0, min(1.0, float(f_opt[i]) / max(f_cap[i], 1e-6))) for i in range(4))
     return {
         "pressures": pressures,
@@ -555,6 +644,11 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
         "f_upper": tuple(float(v) for v in f_upper),
         "d_grip": tuple(float(v) for v in d_grip),
         "fx_rem": tuple(float(v) for v in fx_rem),
+        "mz_base_nm": mz_base,
+        "mz_target_raw_nm": mz_target_raw,
+        "mz_target_feasible_nm": mz_target,
+        "mz_alloc_delta_nm": mz_alloc_val - mz_base,
+        "mz_target_clipped": abs(mz_target_raw - mz_target) > 1e-6,
         "conflict_wheels": 0,
         "fx_rem_sat_wheels": fx_rem_sat_wheels,
         "abs_dyc_clipped_nm": 0.0,
@@ -563,16 +657,17 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
 
 
 class CourseBrakingController:
-    """统一 A/B/C/D 四组课程对照底盘控制器。"""
+    """统一 A/B/C/C_cap/D 课程对照底盘控制器（course-ctrl-v3.0）。"""
 
     def __init__(self, strategy: str = "D", params: ControllerParams = DEFAULT_CONTROLLER_PARAMS,
-                 *, feedback_source: str | None = None):
+                 *, feedback_source: str | None = None, fixed_mu_override: float | None = None):
         if strategy not in VALID_STRATEGIES:
             raise ValueError(f"未知控制策略 {strategy!r}，须为 {VALID_STRATEGIES}")
         self.strategy = strategy
         self.params = params
         self._forced_feedback_source = feedback_source
         self.feedback_source = feedback_source or "truth"
+        self.fixed_mu_override = fixed_mu_override
         self.nominal_config = None
         self.options = None
         self.abs_limiter = ABSSlipLimiter(params)
@@ -598,13 +693,16 @@ class CourseBrakingController:
         inp = extract_controller_input(
             initial_snapshot, nominal_config,
             feedback_source=self.feedback_source, estimate=self._latest_estimate,
+            fixed_mu_override=self.fixed_mu_override,
         )
         self._prev_beta_rad = inp.beta_rad
         r_ref, r_lin, r_max = compute_2dof_reference(inp, nominal_config, self.params)
         self._last_telemetry = {
+            "controller_version": CONTROLLER_VERSION,
             "strategy": self.strategy,
             "feedback_source": inp.feedback_source,
             "uses_ideal_tire_force_truth": inp.uses_ideal_tire_force_truth,
+            "fixed_mu_override": self.fixed_mu_override,
             "control_hz": 120.0 / self.params.control_step_multiple,
             "r_ref_radps": r_ref,
             "r_lin_radps": r_lin,
@@ -612,7 +710,10 @@ class CourseBrakingController:
             "yaw_err_radps": r_ref - inp.r_radps,
             "beta_iso_deg": math.degrees(inp.beta_rad),
             "mz_des_nm": 0.0,
+            "mz_base_nm": 0.0,
+            "mz_target_feasible_nm": 0.0,
             "mz_alloc_nm": 0.0,
+            "mz_alloc_delta_nm": 0.0,
             "fb_des_N": 0.0,
             "fb_alloc_N": 0.0,
             "abs_target_slip": self.abs_limiter.target_slip(inp.mu_est),
@@ -637,6 +738,7 @@ class CourseBrakingController:
         inp = extract_controller_input(
             snapshot, self.nominal_config,
             feedback_source=self.feedback_source, estimate=self._latest_estimate,
+            fixed_mu_override=self.fixed_mu_override,
         )
         r_ref, r_lin, r_max = compute_2dof_reference(inp, self.nominal_config, self.params)
         f_cap = wheel_brake_capacities(self.nominal_config)
@@ -749,11 +851,16 @@ class CourseBrakingController:
         fb_des = sum(brake_demand * f_cap[i] * math.cos(inp.wheel_steer_rad[i]) for i in range(4))
         fb_alloc = sum(f_cmd[i] * math.cos(inp.wheel_steer_rad[i]) for i in range(4))
         mz_alloc = sum(lever_arms[i] * f_cmd[i] for i in range(4))
+        f_base_fallback = tuple(min(brake_demand * f_cap[i], alloc["f_upper"][i]) for i in range(4))
+        mz_base_val = alloc.get("mz_base_nm", sum(lever_arms[i] * f_base_fallback[i] for i in range(4)))
+        mz_alloc_delta = alloc.get("mz_alloc_delta_nm", mz_alloc - mz_base_val)
 
         telem = {
+            "controller_version": CONTROLLER_VERSION,
             "strategy": self.strategy,
             "feedback_source": inp.feedback_source,
             "uses_ideal_tire_force_truth": inp.uses_ideal_tire_force_truth,
+            "fixed_mu_override": self.fixed_mu_override,
             "control_hz": 120.0 / mult,
             "mu_used": inp.mu_est,
             "r_ref_radps": r_ref,
@@ -762,7 +869,12 @@ class CourseBrakingController:
             "yaw_err_radps": yaw_err,
             "beta_iso_deg": math.degrees(inp.beta_rad),
             "mz_des_nm": mz_des,
+            "mz_base_nm": mz_base_val,
+            "mz_target_raw_nm": alloc.get("mz_target_raw_nm", mz_base_val + mz_des),
+            "mz_target_feasible_nm": alloc.get("mz_target_feasible_nm", mz_base_val + mz_des),
             "mz_alloc_nm": mz_alloc,
+            "mz_alloc_delta_nm": mz_alloc_delta,
+            "mz_target_clipped": alloc.get("mz_target_clipped", False),
             "fb_des_N": fb_des,
             "fb_alloc_N": fb_alloc,
             "abs_target_slip": lam_ref,
@@ -777,6 +889,7 @@ class CourseBrakingController:
         for idx, w in enumerate(WHEELS):
             telem[f"u_abs_{w}"] = u_abs_max[idx]
             telem[f"abs_act_{w}"] = abs_act[idx]
+            telem[f"abs_phase_{w}"] = self.abs_limiter.phases[idx]
             telem[f"p_cmd_{w}"] = self._held_pressures[idx]
             telem[f"f_cmd_{w}_N"] = f_cmd[idx]
             telem[f"f_upper_{w}_N"] = alloc["f_upper"][idx]
@@ -794,6 +907,12 @@ class CourseBrakingController:
 
 
 def make_course_controller(strategy: str, *, params: ControllerParams = DEFAULT_CONTROLLER_PARAMS,
-                           feedback_source: str | None = None) -> CourseBrakingController:
-    """按策略名 A/B/C/D 构造统一公平对照控制器。"""
-    return CourseBrakingController(strategy=strategy, params=params, feedback_source=feedback_source)
+                           feedback_source: str | None = None,
+                           fixed_mu_override: float | None = None) -> CourseBrakingController:
+    """按策略名 A/B/C/C_cap/D 构造统一公平对照控制器。"""
+    return CourseBrakingController(
+        strategy=strategy,
+        params=params,
+        feedback_source=feedback_source,
+        fixed_mu_override=fixed_mu_override,
+    )

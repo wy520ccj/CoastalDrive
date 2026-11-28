@@ -6,12 +6,16 @@ import numpy as np
 import pytest
 
 from chassis_controllers import (
+    ABSSlipLimiter,
+    ControllerInput,
     ControllerParams,
     CourseBrakingController,
+    allocate_coordinated_d,
     extract_controller_input,
     make_course_controller,
     solve_box_qp_4,
     wheel_brake_capacities,
+    wheel_yaw_lever_arms_iso,
 )
 from chassis_observer import ChassisEstimate
 from course_coordinates import samples_to_iso
@@ -276,3 +280,90 @@ def test_p25_ablation_variants_share_upper_layer_and_diagnostics_report_physical
         assert diag["fy_input_front_rmse_N"] == pytest.approx(0.0, abs=1e-6)
     finally:
         run_d.close()
+
+
+def test_p0_fix_predictive_three_state_abs_phases_and_reset():
+    """验证改进三态预测比例 ABS 的超前减压、死区保压、增压恢复、低速解除与复位逻辑。"""
+    params = ControllerParams(abs_mode="predictive", abs_fixed_target_slip=0.10, abs_hysteresis=0.015)
+    lim = ABSSlipLimiter(params)
+
+    # 1. 滑移率快速上升（虽仅 0.095 未越 0.115，但导数预测超限）首拍即应提前触发减压
+    lim.step((-0.02, -0.02, -0.02, -0.02), 18.0, 0.6, FIXED_DT)
+    caps, act, _ = lim.step((-0.095, -0.02, -0.02, -0.02), 18.0, 0.6, FIXED_DT)
+    assert act[0] is True and caps[0] < 1.0 and lim.phases[0] == "release"
+    assert act[1] is False and caps[1] == 1.0
+
+    # 2. 滑移率稳定落在死区内（0.10）应进入 hold 保压态
+    for _ in range(15):
+        caps_hold, _, _ = lim.step((-0.10, -0.02, -0.02, -0.02), 18.0, 0.6, FIXED_DT)
+    assert lim.phases[0] == "hold"
+    prev_cap = caps_hold[0]
+    caps_next, _, _ = lim.step((-0.10, -0.02, -0.02, -0.02), 18.0, 0.6, FIXED_DT)
+    assert caps_next[0] == pytest.approx(prev_cap, abs=1e-12)
+
+    # 3. 滑移率回落至 0.04 应平滑增压（apply）
+    for _ in range(10):
+        caps_app, _, _ = lim.step((-0.04, -0.02, -0.02, -0.02), 18.0, 0.6, FIXED_DT)
+    assert caps_app[0] > prev_cap and lim.phases[0] in ("apply", "normal")
+
+    # 4. 低速保护（<1.5 m/s）完全释放压力上限
+    caps_low, act_low, _ = lim.step((-0.30, -0.30, -0.30, -0.30), 1.0, 0.6, FIXED_DT)
+    assert caps_low == (1.0, 1.0, 1.0, 1.0) and act_low == (False, False, False, False)
+
+
+def test_p0_fix_incremental_qp_zero_dyc_mirror_symmetry_and_infeasible_clamping():
+    """验证增量 QP 目标：零 DYC 保自然力矩、左右转精确镜像对称、正负 ΔMz 响应与不可行目标截断。"""
+    cfg = replace(vehicle_design("reference-rwd").config, road_friction=0.9)
+    f_cap = wheel_brake_capacities(cfg)
+    params = ControllerParams(qp_mz_mode="incremental", coord_friction_margin=0.98)
+
+    # 右转（ISO delta < 0, 外侧左轮载荷大，自然制动产生 +Mz）与镜像左转（ISO delta > 0, 外侧右轮载荷大）
+    inp_right = ControllerInput(
+        feedback_source="truth", uses_ideal_tire_force_truth=True,
+        u_mps=16.0, v_mps=0.2, speed_mps=16.001, r_radps=-0.20, beta_rad=0.012,
+        ax_mps2=-6.0, ay_mps2=-3.2, delta_rad=-0.04, mu_est=0.9,
+        wheel_omega=(46.0, 46.0, 46.0, 46.0), wheel_kappa=(-0.05, -0.05, -0.05, -0.05),
+        wheel_fz=(3800.0, 2900.0, 2600.0, 1900.0),
+        wheel_fy=(-1200.0, -800.0, -900.0, -600.0),
+        wheel_steer_rad=(-0.04, -0.04, 0.0, 0.0),
+    )
+    inp_left = ControllerInput(
+        feedback_source="truth", uses_ideal_tire_force_truth=True,
+        u_mps=16.0, v_mps=-0.2, speed_mps=16.001, r_radps=0.20, beta_rad=-0.012,
+        ax_mps2=-6.0, ay_mps2=3.2, delta_rad=0.04, mu_est=0.9,
+        wheel_omega=(46.0, 46.0, 46.0, 46.0), wheel_kappa=(-0.05, -0.05, -0.05, -0.05),
+        wheel_fz=(2900.0, 3800.0, 1900.0, 2600.0),
+        wheel_fy=(800.0, 1200.0, 600.0, 900.0),
+        wheel_steer_rad=(0.04, 0.04, 0.0, 0.0),
+    )
+    arms_r = wheel_yaw_lever_arms_iso(cfg, inp_right.wheel_steer_rad)
+    arms_l = wheel_yaw_lever_arms_iso(cfg, inp_left.wheel_steer_rad)
+    u_abs = (1.0, 1.0, 1.0, 1.0)
+
+    # 1. 零 DYC 请求（mz_des = 0）：保留自然外轮制动力矩，不再无故削减外侧前轮 FL
+    res_r0 = allocate_coordinated_d(1.0, 0.0, inp_right, cfg, f_cap, arms_r, u_abs, params)
+    res_l0 = allocate_coordinated_d(1.0, 0.0, inp_left, cfg, f_cap, arms_l, u_abs, params)
+    assert res_r0["mz_base_nm"] > 500.0
+    assert abs(res_r0["mz_alloc_delta_nm"]) < 10.0
+    assert res_r0["f_cmd"][0] > 0.99 * res_r0["f_upper"][0]  # 外侧前轮 FL 几乎满额保留，不再被砍
+    assert res_r0["kkt_residual"] < 1e-9
+
+    # 2. 左右转弯精确镜像对称（FL<->FR, RL<->RR，力矩严格反号）
+    assert res_r0["mz_base_nm"] == pytest.approx(-res_l0["mz_base_nm"], rel=1e-12)
+    assert res_r0["f_cmd"][0] == pytest.approx(res_l0["f_cmd"][1], rel=1e-9)
+    assert res_r0["f_cmd"][1] == pytest.approx(res_l0["f_cmd"][0], rel=1e-9)
+    assert res_r0["f_cmd"][2] == pytest.approx(res_l0["f_cmd"][3], rel=1e-9)
+    assert res_r0["f_cmd"][3] == pytest.approx(res_l0["f_cmd"][2], rel=1e-9)
+
+    # 3. 正负附加横摆力矩（在中等制动 demand=0.6 下双向均有裕度）准确产生同向增量
+    res_pos = allocate_coordinated_d(0.6, +600.0, inp_right, cfg, f_cap, arms_r, u_abs, params)
+    res_neg = allocate_coordinated_d(0.6, -600.0, inp_right, cfg, f_cap, arms_r, u_abs, params)
+    assert res_pos["mz_alloc_delta_nm"] > 450.0
+    assert res_neg["mz_alloc_delta_nm"] < -450.0
+
+    # 4. 不可行大目标 + ABS 深度限压饱和：安全截断到可行域且 KKT 精确收敛
+    res_sat = allocate_coordinated_d(1.0, +9000.0, inp_right, cfg, f_cap, arms_r, (0.3, 0.2, 0.4, 0.2), params)
+    assert res_sat["mz_target_clipped"] is True
+    assert res_sat["kkt_residual"] < 1e-9
+    for i in range(4):
+        assert 0.0 <= res_sat["f_cmd"][i] <= res_sat["f_upper"][i] + 1e-6
