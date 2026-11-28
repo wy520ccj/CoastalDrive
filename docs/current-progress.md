@@ -1,6 +1,6 @@
 # 当前进度
 
-更新：2026-11-27。历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
+更新：2026-11-28。历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
 
 ## 当前项目定位与双线并行边界（2026-11-27 拍板重整）
 
@@ -13,8 +13,8 @@
   - **P2（已完成并锁入本地提交 `b43018cc`）**：统一底盘控制器接口与 A/B/C/D 四组公平对照架构（共享 2-DOF 参考、DYC 与 ABS 上层，零隐藏底层干扰；严格隔离 `truth` vs `sensor_ekf` 反馈；6 组场景含同车 $\beta_{\text{brake}}$ 控制变量、120/60/40/20 Hz 控制周期敏感性与 EKF 对照全部跑通），详见 [COURSE-P2-CONTROLLERS.md](tasks/COURSE-P2-CONTROLLERS.md)。
   - **P2.5（已完成并锁入本地提交 `371efa8b`）**：针对 4 组代表性标定工况完成 124 组单变量敏感性（$\eta$ 与 $w_M$）、五策略消融（`C / C_cap / D_no_ellipse / D_mu_only / D`）、Pareto 权衡散点、对称物理指标、指令-实际轮胎力解耦诊断与独立 `truth` vs `sensor_ekf` 对比，详见 [COURSE-P25-ABLATION.md](tasks/COURSE-P25-ABLATION.md)。
   - **P2-V（已完成并锁入本地提交 `0daf246d`）**：完成 7 篇外部实车/台架/HIL 文献分级核查、6 项源码审计、CarSim 8.02 状态核查与官方 Delft-Tyre/Pacejka 5.2 轮胎 6 类曲线定量对照、两项 P0 因果诊断及基于 CarSim 轮胎参数集的独立 7-DOF 跨模型排序对比，详见 [COURSE-P2V-EXTERNAL-VALIDATION.md](tasks/COURSE-P2V-EXTERNAL-VALIDATION.md)。
-  - **P2F（两项 P0 修复联合验收已完成，待评审确认冻结 `course-ctrl-v3.0` 后启动双模型 P3）**：完成共享改进三态预测比例 ABS 与 D 组增量横摆力矩目标 QP 修复、高/中/低附着直线 ABS 验收、2×2 联合修复验收及同一 7-DOF 换胎控制变量实验，详见 [COURSE-P2F-FIXES.md](tasks/COURSE-P2F-FIXES.md)。
-  - **P3（待 P2F 验收确认后启动）**：双模型正式评价（模型 M1 CoastalDrive 主车 81 组完整矩阵/405 条候选记录 + GR86 留出工况 + 有效车速阈值敏感性 + 参数失配 + 四种 EKF 隔离反馈；模型 M2 基于 CarSim 轮胎参数集的独立 7-DOF 16 组留出工况/80 条记录）。
+  - **P2F（已完成并锁入本地提交 `3d1ca76c`）**：完成共享改进三态预测比例 ABS 与 D 组增量横摆力矩目标 QP 修复、高/中/低附着直线 ABS 验收、2×2 联合修复验收及同一 7-DOF 换胎控制变量实验，冻结 `course-ctrl-v3.0`，详见 [COURSE-P2F-FIXES.md](tasks/COURSE-P2F-FIXES.md)。
+  - **P3（已完成并通过验收，本地独立提交收口；Lab 课程开发与批量实验正式收口进入报告撰写）**：零调参冻结 `course-ctrl-v3.0` 完成全量 590 条候选记录（启动仿真 465、进入制动 450、正常停车 449、数值失败 1、超时 0）的双模型正式评价（M1 CoastalDrive 81 组矩阵 54 准入/49 留出 + GR86 9 组未参标留出 + M2 基于 CarSim 轮胎参数集的独立 7-DOF 16 组配对留出含同 15 组严格配对表 + 1/2/3 m/s 侧偏阈值敏感性 + 参数失配 + 四类 EKF 反馈隔离 + 单步耗时 mean/P95），6 张实测图与 4 份 CSV/JSON 全部落盘，详见 [COURSE-P3-BENCHMARK.md](tasks/COURSE-P3-BENCHMARK.md)。
 
 ## 历史恢复路线与已合入基线（至 `f0cda33f`）
 
@@ -60,7 +60,9 @@
 
 | 任务包 | 状态 | 最新核实事实 | 当前待办 / 阻断 |
 | --- | --- | --- | --- |
-| [COURSE-P2-CONTROLLERS](tasks/COURSE-P2-CONTROLLERS.md) | `done`（待用户审阅进入 P3） | 2026-11-27 完成统一 ISO 口径 A/B/C/D 公平对照架构（`src/chassis_controllers.py`）、零隐藏干扰与真值/EKF 严格隔离；P2 4 文件 `ruff` 0 错、P2+P1 13 passed；6 组场景 `all_onset_identical=true`，完成 120/60/40/20 Hz 控制周期敏感性与 `truth vs sensor_ekf` 对照（如实记录 C 组大量 ABS–DYC 冲突与 D 组制动距离-稳定性权衡） | 待用户审阅 P2 结果后启动 P3 |
+| [COURSE-P3-BENCHMARK](tasks/COURSE-P3-BENCHMARK.md) | `done`（验收通过，正式收口） | 2026-11-28 完成 `course-ctrl-v3.0` 零调参双模型 590 条候选记录（450 制动/449 停车/1 数值失败）正式评价与 8 项口径核查：M1 54/54 与 GR86 9/9 初始态 SHA-256 逐位一致；严格同 15 组配对及 M1 49 留出四步拆解证实 `C_cap→D` 在高侧向层跨模型一致降低横摆误差（M1 `-29.3%`、M2 `-14.2%`，工程容差下同 15 组 `12/3/0` 与 `8/7/0` 零退化），同时如实记录 M2 `C→C_cap` `+2.71 m` 停距代价、5/54 低激励微弱退化、纯 Python QP P95 耗时及四类 EKF 附着估计瓶颈；Lab 18 passed + Game 0/17/23 3/3 通过 | 已收口提交，下一步撰写《汽车理论》正式课程研究报告与答辩学习清单 |
+| [COURSE-P2F-FIXES](tasks/COURSE-P2F-FIXES.md) | `done`（已锁入 `3d1ca76c`） | 2026-11-28 完成预测三态比例 ABS 与增量横摆力矩目标 QP 修复、直线 ABS 验收、2×2 联合验证及同 7-DOF 换胎控制变量，P1+P2/P2F 16 passed，冻结 `course-ctrl-v3.0` | 已收口提交 `3d1ca76c` |
+| [COURSE-P2-CONTROLLERS](tasks/COURSE-P2-CONTROLLERS.md) | `done`（已锁入 `b43018cc`） | 2026-11-27 完成统一 ISO 口径 A/B/C/D 公平对照架构（`src/chassis_controllers.py`）、零隐藏干扰与真值/EKF 严格隔离；随后于 `371efa8b`（P2.5）与 `0daf246d`（P2-V）完成消融与外部轮胎/跨模型验证 | 已收口提交 `b43018cc` / `371efa8b` / `0daf246d` |
 | [COURSE-P1-PROTOCOL](tasks/COURSE-P1-PROTOCOL.md) | `done`（已锁入 `83512dfe`） | 2026-11-27 完成弯道制动显式状态机、`SteadyStateCriteria` 9 项判据、巡航挡位同步初始化、分级 `brake_demand`、ISO 8855 坐标出口与真实物理方向测试、有效车速区间失稳指标与四类正交结果分类；113 passed + 12 passed、游戏 0/17/23 无头 3/3 通过 | 已收口提交 `83512dfe` |
 | [COURSE-P0-VALIDATION](tasks/COURSE-P0-VALIDATION.md) | `done`（已锁入 `3d133fe3`） | 2026-11-27 完成项目定位收口、旧路线图归档标注，及 `reference-rwd` 与 `gr86-2022-kc-calibrated` 双车六项基础模型校核与 `substeps=1/2/4/8` 步长敏感性扫描（`ruff` 本阶段文件 0 错、`test_course_model_validation.py` 4 passed、产出于 `logs/course-p0/`） | 已收口提交 `3d133fe3` |
 | [SIM-FIDELITY-02](tasks/SIM-FIDELITY-02.md) | `in_progress`（待人工桌面复核） | 2026-11-26 完成方向 4（M1–M5）全链路深化：余志生《汽车理论》解析基线与准稳态定圆扫点对账、悬架 K&C 运动学与外倾推力 + `coastal-tire-fit-v2`、34 维簧下算子 C 化提速 ~18×（`13.02 ms/step`）+ 能量账闭合 + ISO 8608/2631-1 随机路面平顺性、2022 GR86 二维满秩留出标定（`cond=6.69`，`100–0 mph` 盲测 `-3.69%`、`1/4 mile` 尾速 `101.19 mph`）、15 维传感器 EKF 观测闭环驱动 `ABS+ESC` / `ABS–DYC`；官方 `T1`（全仓 Ruff + 定向 Pytest + 0/17/23 无头）与 5 张离屏实图核对全通 | 待用户通过 `launchers/vehicle-lab.cmd` 桌面体验新工况、四组工程指标与 `sensor_ekf` 闭环对比 |

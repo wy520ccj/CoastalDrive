@@ -1,0 +1,78 @@
+{
+  "schema": "course-p3-scenarios-v1",
+  "frozen_controller_version": "course-ctrl-v3.0",
+  "frozen_params": {
+    "abs_mode": "predictive",
+    "abs_deriv_filter_tau_s": 0.015,
+    "abs_lead_time_s": 0.025,
+    "qp_mz_mode": "incremental",
+    "coord_friction_margin": 0.98,
+    "weight_brake": 1.0,
+    "weight_yaw": 14.0,
+    "weight_yaw_high_risk": 36.0,
+    "weight_util": 0.02,
+    "control_step_multiple": 1
+  },
+  "strategies": ["A", "B", "C", "C_cap", "D"],
+  "ekf_seed": 0,
+  "valid_beta_speed_thresholds_mps": [1.0, 2.0, 3.0],
+  "primary_valid_beta_min_speed_mps": 2.0,
+  "seen_in_prior_phases": {
+    "reference-rwd": [
+      {"speed_kph": 60.0, "radius_m": 80.0, "friction": 0.6, "brake_demand": 1.0},
+      {"speed_kph": 60.0, "radius_m": 80.0, "friction": 0.9, "brake_demand": 1.0},
+      {"speed_kph": 40.0, "radius_m": 50.0, "friction": 0.3, "brake_demand": 1.0},
+      {"speed_kph": 80.0, "radius_m": 80.0, "friction": 0.9, "brake_demand": 0.65},
+      {"speed_kph": 60.0, "radius_m": 80.0, "friction": 0.9, "brake_demand": 0.35}
+    ],
+    "gr86-2022-kc-calibrated": [
+      {"speed_kph": 60.0, "radius_m": 80.0, "friction": 0.6, "brake_demand": 1.0}
+    ]
+  },
+  "m1_primary_grid": {
+    "vehicle_id": "reference-rwd",
+    "speeds_kph": [40.0, 60.0, 80.0],
+    "radii_m": [50.0, 80.0, 120.0],
+    "frictions": [0.3, 0.6, 0.9],
+    "brake_demands": [0.35, 0.65, 1.0],
+    "duration_s": 12.0
+  },
+  "m1_gr86_held_out": [
+    {"id": "gr86_40_R80_mu03_d100", "speed_kph": 40.0, "radius_m": 80.0, "friction": 0.3, "brake_demand": 1.0},
+    {"id": "gr86_40_R50_mu03_d065", "speed_kph": 40.0, "radius_m": 50.0, "friction": 0.3, "brake_demand": 0.65},
+    {"id": "gr86_40_R50_mu06_d100", "speed_kph": 40.0, "radius_m": 50.0, "friction": 0.6, "brake_demand": 1.0},
+    {"id": "gr86_60_R120_mu06_d100", "speed_kph": 60.0, "radius_m": 120.0, "friction": 0.6, "brake_demand": 1.0},
+    {"id": "gr86_60_R80_mu06_d065", "speed_kph": 60.0, "radius_m": 80.0, "friction": 0.6, "brake_demand": 0.65},
+    {"id": "gr86_60_R80_mu09_d100", "speed_kph": 60.0, "radius_m": 80.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "gr86_60_R50_mu09_d100", "speed_kph": 60.0, "radius_m": 50.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "gr86_80_R120_mu09_d100", "speed_kph": 80.0, "radius_m": 120.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "gr86_80_R80_mu09_d065", "speed_kph": 80.0, "radius_m": 80.0, "friction": 0.9, "brake_demand": 0.65}
+  ],
+  "m2_paired_held_out_7dof_pac52": [
+    {"id": "ref_40_R120_mu09_d100", "stratum": "low_0_03", "speed_kph": 40.0, "radius_m": 120.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "ref_40_R80_mu06_d065", "stratum": "low_0_03", "speed_kph": 40.0, "radius_m": 80.0, "friction": 0.6, "brake_demand": 0.65},
+    {"id": "ref_60_R120_mu09_d100", "stratum": "low_0_03", "speed_kph": 60.0, "radius_m": 120.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "ref_40_R50_mu09_d065", "stratum": "low_0_03", "speed_kph": 40.0, "radius_m": 50.0, "friction": 0.9, "brake_demand": 0.65},
+    {"id": "ref_40_R120_mu03_d100", "stratum": "mid_03_06", "speed_kph": 40.0, "radius_m": 120.0, "friction": 0.3, "brake_demand": 1.0},
+    {"id": "ref_60_R120_mu06_d100", "stratum": "mid_03_06", "speed_kph": 60.0, "radius_m": 120.0, "friction": 0.6, "brake_demand": 1.0},
+    {"id": "ref_80_R120_mu09_d100", "stratum": "mid_03_06", "speed_kph": 80.0, "radius_m": 120.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "ref_80_R120_mu09_d065", "stratum": "mid_03_06", "speed_kph": 80.0, "radius_m": 120.0, "friction": 0.9, "brake_demand": 0.65},
+    {"id": "ref_40_R80_mu03_d065", "stratum": "mid_03_06", "speed_kph": 40.0, "radius_m": 80.0, "friction": 0.3, "brake_demand": 0.65},
+    {"id": "ref_60_R50_mu09_d100", "stratum": "high_06_085", "speed_kph": 60.0, "radius_m": 50.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "ref_60_R50_mu09_d065", "stratum": "high_06_085", "speed_kph": 60.0, "radius_m": 50.0, "friction": 0.9, "brake_demand": 0.65},
+    {"id": "ref_80_R120_mu06_d100", "stratum": "high_06_085", "speed_kph": 80.0, "radius_m": 120.0, "friction": 0.6, "brake_demand": 1.0},
+    {"id": "ref_80_R120_mu06_d065", "stratum": "high_06_085", "speed_kph": 80.0, "radius_m": 120.0, "friction": 0.6, "brake_demand": 0.65},
+    {"id": "ref_80_R80_mu09_d100", "stratum": "high_06_085", "speed_kph": 80.0, "radius_m": 80.0, "friction": 0.9, "brake_demand": 1.0},
+    {"id": "ref_60_R120_mu03_d100", "stratum": "high_06_085", "speed_kph": 60.0, "radius_m": 120.0, "friction": 0.3, "brake_demand": 1.0},
+    {"id": "ref_60_R50_mu06_d065", "stratum": "near_085_10", "speed_kph": 60.0, "radius_m": 50.0, "friction": 0.6, "brake_demand": 0.65}
+  ],
+  "parameter_mismatch_cases": [
+    {"id": "mm_60_R120_mu06_d100", "speed_kph": 60.0, "radius_m": 120.0, "nominal_mu": 0.6, "brake_demand": 1.0},
+    {"id": "mm_80_R120_mu09_d065", "speed_kph": 80.0, "radius_m": 120.0, "nominal_mu": 0.9, "brake_demand": 0.65}
+  ],
+  "ekf_isolation_cases": [
+    {"id": "ekf_80_R120_mu09_d065", "speed_kph": 80.0, "radius_m": 120.0, "friction": 0.9, "brake_demand": 0.65},
+    {"id": "ekf_60_R120_mu06_d100", "speed_kph": 60.0, "radius_m": 120.0, "friction": 0.6, "brake_demand": 1.0},
+    {"id": "ekf_40_R80_mu03_d100", "speed_kph": 40.0, "radius_m": 80.0, "friction": 0.3, "brake_demand": 1.0}
+  ]
+}
