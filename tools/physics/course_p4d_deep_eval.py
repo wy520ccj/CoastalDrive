@@ -381,16 +381,17 @@ def run_m1_job(job: dict) -> dict:
             brake_onset_tick=run.brake_onset_tick, controller_trace=run.controller_trace,
         )
 
-        # 制动转矩变化率 RMS（Nm/s）与 ABS-DYC 冲突统计
+        # 制动转矩变化率 RMS（Nm/s，剔除制动前巡航拍与纯延时 FIFO 前导全零拍）与 ABS-DYC 冲突统计
         t_max = _wheel_brake_max_torques(plant_cfg)
         onset_idx = run.brake_onset_tick if run.brake_onset_tick is not None else 0
-        brk_cmds = run.commands[onset_idx:]
+        brk_cmds = run.commands[onset_idx + 1:]
         p_hist = np.array([
             tuple(float(v) for v in c.wheel_brakes) if c.wheel_brakes is not None else (float(c.brake),) * 4
             for c in brk_cmds
         ], dtype=float) if brk_cmds else np.zeros((0, 4), dtype=float)
-        if len(p_hist) >= 2:
-            dt_arr = np.diff(p_hist * t_max, axis=0) / FIXED_DT
+        p_eff = p_hist[delay_ticks:]
+        if len(p_eff) >= 2:
+            dt_arr = np.diff(p_eff * t_max, axis=0) / FIXED_DT
             torque_rate_rms = float(np.sqrt(np.mean(dt_arr ** 2)))
         else:
             torque_rate_rms = 0.0
@@ -616,7 +617,7 @@ def run_m2_job(job: dict) -> dict:
                 mu_ctrl_s = blind_mu
             est_mu_for_ts = mu_ctrl_4
             inp = ControllerInput(
-                feedback_source=fb_source, uses_ideal_tire_force_truth=(fb_source == "truth"),
+                feedback_source=fb_source, uses_ideal_tire_force_truth=(fb_source in ("truth", "blind")),
                 u_mps=u, v_mps=v, speed_mps=spd, r_radps=r, beta_rad=beta_true,
                 ax_mps2=ax, ay_mps2=ay, delta_rad=delta_now, mu_est=mu_ctrl_s,
                 wheel_omega=tuple(float(x) for x in omegas),
@@ -714,8 +715,9 @@ def run_m2_job(job: dict) -> dict:
             )
             yaw_errs.append(abs(r - r_ref_eval))
 
-    if len(p_cmd_hist) >= 2:
-        dt_arr = np.diff(np.asarray(p_cmd_hist, dtype=float) * t_max, axis=0) / FIXED_DT
+    p_eff = np.asarray(p_cmd_hist[delay_ticks:], dtype=float)
+    if len(p_eff) >= 2:
+        dt_arr = np.diff(p_eff * t_max, axis=0) / FIXED_DT
         torque_rate_rms = float(np.sqrt(np.mean(dt_arr ** 2)))
     else:
         torque_rate_rms = 0.0
@@ -851,9 +853,10 @@ def plot_02_three_tier_feedback(fb_rows: list[dict]) -> None:
     ax.set_title(r"M1 E3 外湿对开：观测器分轮 $\hat{\mu}_i$ 实时分离", fontweight="bold", fontsize=10.5)
     ax.set_xlabel("制动时间 (s)")
     ax.set_ylabel(r"路面附着估计 $\hat{\mu}$")
-    ax.set_ylim(0.05, 1.18)
+    mu_peak = max(mu_in) if (r_e3_obs and r_e3_obs.get("timeseries")) else 1.2
+    ax.set_ylim(0.05, max(1.65, mu_peak * 1.26))
     ax.grid(alpha=0.25)
-    ax.legend(fontsize=8.0, frameon=False, loc="center right")
+    ax.legend(fontsize=8.0, ncol=2, frameon=True, facecolor="white", framealpha=0.92, edgecolor="#E2E8F0", loc="upper center")
 
     # 子图 0,1：M1 E3 外湿对开三档 + C 组 |β|(t)
     ax = axes[0, 1]
@@ -872,9 +875,9 @@ def plot_02_three_tier_feedback(fb_rows: list[dict]) -> None:
     ax.set_title("M1 E3 外湿对开：|β|(t) 三档闭环对比（截断35°）", fontweight="bold", fontsize=10.5)
     ax.set_xlabel("制动时间 (s)")
     ax.set_ylabel("|β| (deg)")
-    ax.set_ylim(0, 38.0)
+    ax.set_ylim(0, 46.5)
     ax.grid(alpha=0.25)
-    ax.legend(fontsize=8.0, frameon=False, loc="center right")
+    ax.legend(fontsize=8.0, ncol=2, frameon=True, facecolor="white", framealpha=0.92, edgecolor="#E2E8F0", loc="upper center")
 
     # 子图 0,2：M1 E2 附着骤降三档 |β|(t)
     ax = axes[0, 2]
@@ -1002,14 +1005,17 @@ def plot_03_actuator_lag(lag_rows: list[dict]) -> None:
         ax.set_title(f"{mtitle}：转矩振荡率与 ABS-DYC 冲突", fontweight="bold", fontsize=10.2)
         ax.set_ylabel("制动转矩变化率 RMS (kNm/s)")
         ax2.set_ylabel("C 组冲突持续时长 (s)", color="#B91C1C")
-        ax.set_ylim(0, max(max(tr_c + tr_d) * 1.25, 4.0))
-        ax2.set_ylim(0, max(max(cf_c) * 1.28, 1.0))
+        ax.set_ylim(0, max(max(tr_c + tr_d) * 1.48, 4.5))
+        ax2.set_ylim(0, max(max(cf_c) * 1.48, 1.0))
         ax.set_xticks(x)
         ax.set_xticklabels(tier_lbls, fontsize=7.6)
         ax.grid(alpha=0.25)
         h1, l1 = ax.get_legend_handles_labels()
         h2, l2 = ax2.get_legend_handles_labels()
-        ax.legend(h1 + h2, l1 + l2, fontsize=7.6, frameon=True, facecolor="white", framealpha=0.88, edgecolor="#E2E8F0", loc="center right")
+        ax2.legend(
+            h1 + h2, l1 + l2, fontsize=7.6, ncol=2, frameon=True,
+            facecolor="white", framealpha=0.92, edgecolor="#E2E8F0", loc="upper center",
+        )
 
     plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.955))
     fig.savefig(OUT_DIR / "03_p4d_actuator_lag_sensitivity.png", dpi=160)
@@ -1032,12 +1038,12 @@ def plot_04_pareto_tradeoffs(m1_rows: list[dict], m2_rows: list[dict]) -> None:
         ("D_v4", "D_v4.0 软约束椭圆", "#1D4ED8", "o"),
     ]
 
-    # 按象限定制向内偏移（单位：pt），杜绝任何标签压点/压图例/裁边
+    # 按象限定制向内偏移（单位：pt），杜绝任何标签压点/压线/压图例/裁边
     offsets_map = {
         ("regular", 0): {"A": (-70, -24), "B": (12, 10), "C": (12, 10), "D_v3": (12, -16), "D_v4": (-88, 12)},
-        ("regular", 1): {"A": (-74, -24), "B": (12, 10), "C": (12, -18), "D_v3": (-20, 14), "D_v4": (-86, 12)},
+        ("regular", 1): {"A": (-74, -24), "B": (12, 10), "C": (-72, -24), "D_v3": (10, 14), "D_v4": (-86, 12)},
         ("extreme", 0): {"A": (-110, 10), "B": (14, 4), "C": (14, -22), "D_v3": (-118, 16), "D_v4": (14, 14)},
-        ("extreme", 1): {"A": (14, -10), "B": (14, 14), "C": (14, -22), "D_v3": (-115, 16), "D_v4": (-90, 18)},
+        ("extreme", 1): {"A": (14, -10), "B": (14, 14), "C": (-118, -26), "D_v3": (-20, 26), "D_v4": (-90, 18)},
     }
 
     for r_idx, (pool_name, pool_title) in enumerate([("regular", "常规留出集 (12 组)"), ("extreme", "P3-EXT 极端工况 (10 组)")]):
@@ -1080,7 +1086,7 @@ def plot_04_pareto_tradeoffs(m1_rows: list[dict], m2_rows: list[dict]) -> None:
             if pts_x and pts_y:
                 xspan = max(pts_x) - min(pts_x)
                 yspan = max(pts_y) - min(pts_y)
-                ax.set_xlim(min(pts_x) - max(xspan * 0.25, 1.4), max(pts_x) + max(xspan * 0.30, 1.8))
+                ax.set_xlim(min(pts_x) - max(xspan * 0.30, 1.7), max(pts_x) + max(xspan * 0.44, 2.2))
                 ax.set_ylim(max(0.0, min(pts_y) - max(yspan * 0.16, 0.005)), max(pts_y) + max(yspan * 0.24, 0.015))
             ax.grid(alpha=0.25)
             if r_idx == 0 and c_idx == 0:
