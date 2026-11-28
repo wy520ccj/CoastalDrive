@@ -969,7 +969,7 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
         normal_error = 0.
         geometry_error = 0.
         force_tol, brake_tol, normal_tol, geometry_tol = (.5, .05, 1., 1e-4) if game else (.001, 1e-9, 1e-10, 1e-12)
-        limit = (10 if dt < 1. / 180 else 14) if game else 20
+        limit = (10 if dt < 1. / 180 else 14) if game else (35 if use_pacejka52 else 20)
         best = None
         best_merit = previous_merit = math.inf
         converged = corrected = False
@@ -1066,8 +1066,8 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
                         continue
                     if corrected or sweep + 1 == limit:
                         continue
-                # 接触误差已小于力门槛时，仍会推动末姿态；几何未收敛也需联立细化接触力。
-                if shaft and sweep >= 8 and (maximum >= force_tol or geometry_error >= geometry_tol):
+                # 接触误差已小于力门槛时，仍会推动末姿态；几何或 Pacejka 5.2 临停制动残差未收敛也需联立细化接触力。
+                if shaft and sweep >= 8 and (maximum >= force_tol or geometry_error >= geometry_tol or (use_pacejka52 and brake_error >= brake_tol)):
                     accepted = correct_contacts(state)
                     if game:
                         if not accepted:
