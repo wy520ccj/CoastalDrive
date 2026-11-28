@@ -40,6 +40,12 @@ from lab_metrics import (
 from lab_records import model_fingerprint
 from lab_runtime import runtime_fingerprint
 from lab_signals import sample_signals
+from lab_state_estimator import (
+    AutomotiveSensorConfig,
+    AutomotiveSensorModel,
+    LabEstimatorParams,
+    LabStateEstimator,
+)
 from vehicle_contacts import read_wheel_contacts
 from vehicle_designs import vehicle_design
 from vehicle_state import FIXED_DT, VehicleCommand
@@ -101,6 +107,7 @@ class LabOptions:
     feedback_source: str = "truth"
     brake_demand: float = 1.0
     tire_model: str | None = None
+    controller_version: str = "v4.0"
 
     def __post_init__(self):
         vehicle_design(self.vehicle_id)
@@ -108,10 +115,12 @@ class LabOptions:
             raise ValueError("未知试验工况")
         if self.road_class not in ("A", "B", "C", "D"):
             raise ValueError("ISO 路面等级须为 A、B、C 或 D")
-        if self.feedback_source not in ("truth", "sensor_ekf"):
-            raise ValueError("控制器反馈源须为 truth 或 sensor_ekf")
+        if self.feedback_source not in ("truth", "blind", "observer", "sensor_ekf"):
+            raise ValueError("控制器反馈源须为 truth、blind、observer 或 sensor_ekf")
         if self.tire_model not in (None, "isotropic_circle", "pacejka52"):
             raise ValueError(f"未知试验轮胎模型：{self.tire_model!r}")
+        if self.controller_version not in ("v3.0", "v4.0"):
+            raise ValueError(f"未知控制器版本：{self.controller_version!r}")
         for key, value in (("speed", self.speed_kph), ("mu", self.friction),
                 ("radius", self.radius_m), ("right_mu", self.right_friction),
                 ("duration", self.duration), ("onset", self.onset),
@@ -154,11 +163,17 @@ class LabExperiment:
     def __init__(self, options=LAB_DEFAULTS, *, config=None, nominal_config=None,
                  parameter_metadata=None, runtime_profile="reference", controller=None,
                  steady_criteria: SteadyStateCriteria | None = None,
-                 precheck_feasibility: bool = True):
+                 precheck_feasibility: bool = True,
+                 observer_sensor_config: AutomotiveSensorConfig | None = None,
+                 observer_params: LabEstimatorParams | None = None):
         if controller is None and options.controller_mode == "coord_abs_dyc":
             controller = load_coordinated_controller()
         elif controller is None and options.controller_mode in ("course_A", "course_B", "course_C", "course_D"):
-            controller = make_course_controller(options.controller_mode[-1], feedback_source=options.feedback_source)
+            controller = make_course_controller(
+                options.controller_mode[-1],
+                version=options.controller_version,
+                feedback_source=options.feedback_source,
+            )
         elif (controller is None and options.feedback_source == "sensor_ekf"
               and options.controller_mode == "native"
               and (options.abs_enabled or options.esc_enabled)):
@@ -172,7 +187,7 @@ class LabExperiment:
         if runtime_profile not in ("reference", "game"):
             raise ValueError("未知实验积分配置")
         self.runtime_profile = runtime_profile
-        internal_controls = controller is None and options.feedback_source != "sensor_ekf"
+        internal_controls = controller is None and options.feedback_source not in ("sensor_ekf", "observer")
         config = DrivingMode.SIMULATION.configured_vehicle(
             options.abs_enabled if internal_controls else False,
             tcs_enabled=False if controller is not None else None,
@@ -192,6 +207,19 @@ class LabExperiment:
             config = DrivingMode.GAME.configured_vehicle(base_config=config)
         self.config = config
         self.nominal_config = config if nominal_config is None else nominal_config
+        self.active_tire_model = self.config.tire_model
+        self._observer_sensor_config = observer_sensor_config
+        self._observer_params = observer_params
+        self.lab_sensor_model: AutomotiveSensorModel | None = None
+        self.lab_estimator: LabStateEstimator | None = None
+        self._lab_observer_ready = False
+        self.latest_lab_estimate = None
+        if (
+            options.feedback_source == "blind"
+            and isinstance(controller, CourseBrakingController)
+            and controller.fixed_mu_override is None
+        ):
+            controller.fixed_mu_override = float(self.nominal_config.road_friction)
         self.steady_criteria = SteadyStateCriteria() if steady_criteria is None else steady_criteria
         self.precheck_feasibility = bool(precheck_feasibility)
         if "steer" in active_fields(options.maneuver) and abs(options.steering_deg) > config.steering_degrees:
@@ -279,14 +307,33 @@ class LabExperiment:
                     }
                 else:
                     self.phase = "approach_circle"
-            if controller is not None and options.maneuver != "steady_cornering_braking":
-                controller.reset(self.nominal_config, options, initial)
             self.observer = None
             if options.feedback_source == "sensor_ekf":
                 if isinstance(controller, EstimatedNativeStabilityController):
                     self.observer = controller.observer
                 else:
                     self.observer = ChassisObserver(initial, self.nominal_config, seed=options.seed + 100)
+            elif options.feedback_source == "observer":
+                # 故意使用标称 isotropic_circle 配置构造内部 Dugoff 观测器，与 Pac5.2 被控对象保持显式失配
+                obs_nom = replace(self.nominal_config, tire_model="isotropic_circle")
+                s_cfg = (
+                    AutomotiveSensorConfig(enabled=True)
+                    if self._observer_sensor_config is None
+                    else self._observer_sensor_config
+                )
+                e_params = (
+                    LabEstimatorParams(mu_init=float(self.nominal_config.road_friction))
+                    if self._observer_params is None
+                    else self._observer_params
+                )
+                self.lab_sensor_model = AutomotiveSensorModel(obs_nom, sensor_cfg=s_cfg, seed=options.seed + 42)
+                self.lab_estimator = LabStateEstimator(obs_nom, params=e_params)
+                if options.maneuver != "steady_cornering_braking":
+                    self._reset_lab_observer(initial)
+                    if controller is not None and isinstance(controller, CourseBrakingController):
+                        controller.set_estimate(self.latest_lab_estimate)
+            if controller is not None and options.maneuver != "steady_cornering_braking":
+                controller.reset(self.nominal_config, options, initial)
             initial_estimate = self.observer.observe(initial) if self.observer is not None else None
             self.samples = [sample_signals(initial, self.commands[0], self.start_time,
                                            config=self.config, estimate=initial_estimate, phase=self.phase)]
@@ -307,6 +354,42 @@ class LabExperiment:
     @property
     def done(self):
         return self.reason is not None
+
+    def _reset_lab_observer(self, snapshot) -> None:
+        """在试验初态或 steady_cornering_braking 切入制动瞬间初始化 P4-B 文献观测器。"""
+        if self.lab_sensor_model is None or self.lab_estimator is None:
+            return
+        p = snapshot.player
+        u0 = float(p.speed)
+        b0 = -math.radians(float(p.dynamics.sideslip)) if abs(u0) > 1.0 else 0.0
+        om0 = tuple(max(0.0, float(w.relative_omega)) for w in p.wheel_dynamics)
+        self.lab_sensor_model.reset(om0)
+        self.lab_estimator.reset(
+            u0_mps=u0,
+            v0_mps=abs(u0) * math.tan(b0),
+            r0_radps=float(p.dynamics.yaw_rate),
+            mu_init=float(self.nominal_config.road_friction),
+            initial_omegas=om0,
+        )
+        meas0 = self.lab_sensor_model.sample_snapshot(snapshot, (0.0, 0.0, 0.0, 0.0), FIXED_DT)
+        self.latest_lab_estimate = self.lab_estimator.step(meas0, FIXED_DT)
+        self._lab_observer_ready = True
+
+    def _step_lab_observer(self, snapshot, prev_command: VehicleCommand):
+        """步进一拍 P4-B 文献观测器（仅读取车规可测信号与上一拍制动指令压力）。"""
+        if self.lab_sensor_model is None or self.lab_estimator is None:
+            return None
+        if not self._lab_observer_ready:
+            self._reset_lab_observer(snapshot)
+            return self.latest_lab_estimate
+        p_prev = (
+            tuple(float(v) for v in prev_command.wheel_brakes)
+            if prev_command.wheel_brakes is not None
+            else (float(prev_command.brake),) * 4
+        )
+        meas = self.lab_sensor_model.sample_snapshot(snapshot, p_prev, FIXED_DT)
+        self.latest_lab_estimate = self.lab_estimator.step(meas, FIXED_DT)
+        return self.latest_lab_estimate
 
     def command_at(self, time):
         options = self.options
@@ -384,7 +467,11 @@ class LabExperiment:
         controller_active = self.controller is not None and (not is_steady_cb or after_onset)
         try:
             if controller_active:
-                if self.observer is not None and not isinstance(self.controller, EstimatedNativeStabilityController):
+                if self.lab_estimator is not None and isinstance(self.controller, CourseBrakingController):
+                    lab_est = self._step_lab_observer(previous, self.commands[-1])
+                    self.controller.set_estimate(lab_est)
+                    controller_snapshot = previous
+                elif self.observer is not None and not isinstance(self.controller, EstimatedNativeStabilityController):
                     est = self.observer.observe(previous)
                     if isinstance(self.controller, CourseBrakingController):
                         self.controller.set_estimate(est)
@@ -415,6 +502,14 @@ class LabExperiment:
                 telemetry.setdefault("est_yaw_rate_radps", estimate.yaw_rate_radps)
                 telemetry.setdefault("est_sideslip_deg", estimate.sideslip_deg)
                 telemetry.setdefault("est_mu", estimate.mu_est)
+            elif self.latest_lab_estimate is not None and telemetry is not None:
+                le = self.latest_lab_estimate
+                telemetry.setdefault("est_u_mps", le.u_mps)
+                telemetry.setdefault("est_beta_deg", math.degrees(le.beta_rad))
+                telemetry.setdefault("est_r_radps", le.r_radps)
+                telemetry.setdefault("est_mu_mean", le.mu_mean)
+                for idx, w_name in enumerate(("fl", "fr", "rl", "rr")):
+                    telemetry.setdefault(f"est_mu_{w_name}", le.mu_wheels[idx])
             self.controller_trace.append(telemetry)
         self.distance += math.dist(previous.player.position, state.player.position)
         if maneuver == "mu_jump_cornering_braking" and after_onset:
@@ -436,7 +531,10 @@ class LabExperiment:
                 self.brake_onset_time = self.elapsed
                 self.brake_onset_state_sha256 = snapshot_state_digest(state)
                 if self.controller is not None:
-                    if self.observer is not None and isinstance(self.controller, CourseBrakingController):
+                    if self.lab_estimator is not None and isinstance(self.controller, CourseBrakingController):
+                        self._reset_lab_observer(state)
+                        self.controller.set_estimate(self.latest_lab_estimate)
+                    elif self.observer is not None and isinstance(self.controller, CourseBrakingController):
                         self.controller.set_estimate(self.observer.observe(state))
                     self.controller.reset(self.nominal_config, self.options, state)
             elif self.elapsed >= self.steady_criteria.max_entry_s - 1e-9:

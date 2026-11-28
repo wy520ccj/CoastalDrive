@@ -24,9 +24,10 @@ import csv
 import json
 import math
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
 import matplotlib
 
@@ -58,7 +59,6 @@ from chassis_controllers import (
     allocate_non_coordinated_c,
     compute_2dof_reference,
     compute_dyc_desired_moment,
-    make_course_controller,
     wheel_brake_capacities,
     wheel_positions_iso,
     wheel_yaw_lever_arms_iso,
@@ -146,13 +146,17 @@ def run_m1_case(
     nom_cfg = replace(base_cfg, tire_model=tire_model, road_friction=mu_init)
 
     if strategy_tag == "C":
-        ctrl = make_course_controller("C", version="v3.0", feedback_source="truth")
+        ctrl_mode = "course_C"
+        ctrl_ver = "v3.0"
+        fb_src = "truth"
     elif strategy_tag == "D_v3":
-        ctrl = make_course_controller("D", version="v3.0", feedback_source="truth")
-    elif strategy_tag == "D_v4":
-        ctrl = make_course_controller(
-            "D", version="v4.0", feedback_source="observer" if use_p4b_observer else "truth"
-        )
+        ctrl_mode = "course_D"
+        ctrl_ver = "v3.0"
+        fb_src = "truth"
+    elif strategy_tag in ("D_v4", "D_v4_scalar_mu"):
+        ctrl_mode = "course_D"
+        ctrl_ver = "v4.0"
+        fb_src = "observer" if use_p4b_observer else ("blind" if mu_awareness == "blind" and (mu_drop_to is not None or split_outer_mu is not None) else "truth")
     else:
         raise ValueError(strategy_tag)
 
@@ -166,16 +170,20 @@ def run_m1_case(
         duration=22.0 if use_p4b_observer else 16.0,
         abs_enabled=False,
         esc_enabled=False,
-        feedback_source="truth",
+        controller_mode=ctrl_mode,
+        controller_version=ctrl_ver,
+        feedback_source=fb_src,
+        tire_model=tire_model,
+        seed=42,
     )
     run = LabExperiment(
         opts,
         config=plant_cfg,
         nominal_config=nom_cfg,
-        controller=ctrl,
         steady_criteria=SteadyStateCriteria(),
         precheck_feasibility=True,
     )
+    ctrl = run.controller
     try:
         sim = run.experiment.simulation
         x0, y0, _ = run.snapshots[0].player.position
@@ -184,12 +192,6 @@ def run_m1_case(
         brake_active = False
         brake_t0 = None
         split_r_ref = radius_m
-
-        # 闭环观测器（仅 use_p4b_observer=True 时启用，刻意使用 isotropic_circle 标称配置保持 Dugoff≠Pac5.2）
-        obs_nom = replace(base_cfg, tire_model="isotropic_circle", road_friction=0.85)
-        sensor_model = AutomotiveSensorModel(obs_nom, AutomotiveSensorConfig(enabled=True), seed=42) if use_p4b_observer else None
-        estimator = LabStateEstimator(obs_nom, LabEstimatorParams(mu_init=mu_init)) if use_p4b_observer else None
-        obs_ready = False
 
         def dynamic_on_asphalt(wx: float, wy: float) -> bool:
             if not brake_active:
@@ -213,19 +215,6 @@ def run_m1_case(
                     brake_t0 = run.elapsed
                     px, py, _ = run.current.player.position
                     split_r_ref = math.hypot(px - cx_circ, py - cy_circ)
-                    if use_p4b_observer and not obs_ready:
-                        p = run.current.player
-                        u0 = float(p.speed)
-                        b0 = -math.radians(float(p.dynamics.sideslip)) if abs(u0) > 1.0 else 0.0
-                        om0 = tuple(max(0.0, float(w.relative_omega)) for w in p.wheel_dynamics)
-                        sensor_model.reset(om0)
-                        estimator.reset(
-                            u0_mps=u0, v0_mps=abs(u0) * math.tan(b0),
-                            r0_radps=float(p.dynamics.yaw_rate), mu_init=mu_init, initial_omegas=om0,
-                        )
-                        meas0 = sensor_model.sample_snapshot(run.current, (0.0,) * 4, FIXED_DT)
-                        ctrl.set_estimate(estimator.step(meas0, FIXED_DT))
-                        obs_ready = True
 
                 if brake_active and grade_rad > 0.0:
                     hdg = math.radians(run.current.player.heading)
@@ -246,17 +235,8 @@ def run_m1_case(
                         if strategy_tag == "D_v4":
                             ctrl.fixed_mu_wheels_override = w_mu
                         else:
+                            # D_v3 与 D_v4_scalar_mu 严格同口径：均仅接收标量平均 μ
                             ctrl.fixed_mu_override = 0.5 * (split_outer_mu + split_inner_mu)
-
-                if brake_active and use_p4b_observer and obs_ready:
-                    last_cmd = run.commands[-1]
-                    p_prev = (
-                        tuple(float(v) for v in last_cmd.wheel_brakes)
-                        if last_cmd.wheel_brakes is not None
-                        else (float(last_cmd.brake),) * 4
-                    )
-                    meas = sensor_model.sample_snapshot(run.current, p_prev, FIXED_DT)
-                    ctrl.set_estimate(estimator.step(meas, FIXED_DT))
 
                 custom_cmd = None
                 if brake_active and abs(steer_ramp_delta_deg) > 1e-6:
@@ -344,7 +324,7 @@ def run_m2_case(
 
     params: ControllerParams = (
         replace(V4_CONTROLLER_PARAMS, ellipse_anisotropy_override=PAC52_ANISOTROPY_RATIO)
-        if strategy_tag == "D_v4"
+        if strategy_tag in ("D_v4", "D_v4_scalar_mu")
         else DEFAULT_CONTROLLER_PARAMS
     )
 
@@ -486,7 +466,7 @@ def run_m2_case(
         r_ref, _, _ = compute_2dof_reference(inp, nom_now, params)
         mz_des, yaw_err, _, yaw_int = compute_dyc_desired_moment(inp, r_ref, yaw_int, prev_beta, FIXED_DT, params)
         prev_beta = inp.beta_rad
-        abs_mu = inp.wheel_mu if (strategy_tag == "D_v4" and inp.wheel_mu is not None) else inp.mu_est
+        abs_mu = inp.wheel_mu if (strategy_tag in ("D_v4", "D_v4_scalar_mu") and inp.wheel_mu is not None) else inp.mu_est
         u_abs, _, _ = abs_lim.step(inp.wheel_kappa, inp.speed_mps, abs_mu, FIXED_DT)
         arms = wheel_yaw_lever_arms_iso(nom_now, inp.wheel_steer_rad)
 
@@ -674,13 +654,17 @@ def _run_m1_regular_worker(kw: dict) -> dict:
     return run_m1_case(**kw)
 
 
+def _run_m2_worker(kw: dict) -> dict:
+    return run_m2_case(**kw)
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     pac_path = CARSIM_DATA / "Tires" / "Pacejka52" / "Pac52_101.par"
     pac52 = parse_carsim_pac52(pac_path) if pac_path.is_file() else dict(CARSIM_PAC52_101)
 
     m1_reg_jobs: list[dict] = []
-    m2_reg_rows: list[dict] = []
+    m2_reg_jobs: list[dict] = []
     print("=== PART 1: REGULAR HOLDOUT & LOW-EXCITATION (M1_iso / M1_p52 / M2_p52) ===", flush=True)
     for cid, sp, rad, mu, bd, cat in REGULAR_CASES:
         for st in ("C", "D_v3", "D_v4"):
@@ -693,13 +677,13 @@ def main() -> None:
                 "case_id": cid, "category": cat, "speed_kph": sp, "radius_m": rad,
                 "mu_init": mu, "brake_demand": bd, "tire_model": "pacejka52", "strategy_tag": st,
             })
-            m2_reg_rows.append(run_m2_case(
-                case_id=cid, category=cat, speed_kph=sp, radius_m=rad,
-                mu_init=mu, brake_demand=bd, strategy_tag=st, pac52=pac52,
-            ))
+            m2_reg_jobs.append({
+                "case_id": cid, "category": cat, "speed_kph": sp, "radius_m": rad,
+                "mu_init": mu, "brake_demand": bd, "strategy_tag": st, "pac52": pac52,
+            })
 
     m1_ext_jobs: list[tuple[dict, str]] = []
-    m2_ext_rows: list[dict] = []
+    m2_ext_jobs: list[dict] = []
     print("=== PART 2: P3-EXT 10 EXTREME CASES (M1_p52 / M2_p52) ===", flush=True)
     for c in EXTREME_CASES:
         for st in ("C", "D_v3", "D_v4"):
@@ -715,11 +699,23 @@ def main() -> None:
                 "mu_awareness": c.mu_awareness,
             }
             m1_ext_jobs.append((kw, st))
-            m2_ext_rows.append(run_m2_case(strategy_tag=st, pac52=pac52, **kw))
+            m2_ext_jobs.append({"strategy_tag": st, "pac52": pac52, **kw})
+
+    # 公平口径补充：在 E3_split_outer_wet_aware 上同时记录“标量均 μ（与 D_v3 完全同信息）”与“分轮 μ_i”对照
+    c_e3a = next(c for c in EXTREME_CASES if c.case_id == "E3_split_outer_wet_aware")
+    kw_e3a = {
+        "case_id": c_e3a.case_id, "category": c_e3a.category,
+        "speed_kph": c_e3a.speed_kph, "radius_m": c_e3a.radius_m,
+        "mu_init": c_e3a.mu_init, "brake_demand": c_e3a.brake_demand,
+        "split_outer_mu": c_e3a.split_outer_mu, "split_inner_mu": c_e3a.split_inner_mu,
+        "mu_awareness": "aware",
+    }
+    m1_e3_scalar_job = (kw_e3a, "D_v4_scalar_mu")
+    m2_e3_scalar_job = {"strategy_tag": "D_v4_scalar_mu", "pac52": pac52, **kw_e3a}
 
     m1_cl_jobs: list[dict] = []
-    m2_cl_rows: list[dict] = []
-    for cid_cl in ("E2_mudrop_80_blind", "E3_split_outer_wet_blind"):
+    m2_cl_jobs: list[dict] = []
+    for cid_cl in ("E2_mudrop_80_blind", "E3_split_outer_wet_blind", "E3_split_inner_wet_blind"):
         c_obj = next(c for c in EXTREME_CASES if c.case_id == cid_cl)
         kw = {
             "case_id": c_obj.case_id, "category": c_obj.category,
@@ -730,16 +726,61 @@ def main() -> None:
             "mu_awareness": "blind",
         }
         m1_cl_jobs.append({"tire_model": "pacejka52", "strategy_tag": "D_v4", "use_p4b_observer": True, **kw})
-        m2_cl_rows.append(run_m2_case(strategy_tag="D_v4", pac52=pac52, use_p4b_observer=True, **kw))
+        m2_cl_jobs.append({"strategy_tag": "D_v4", "pac52": pac52, "use_p4b_observer": True, **kw})
 
-    print(f"Dispatching {len(m1_reg_jobs)} M1 regular + {len(m1_ext_jobs)} M1 extreme + {len(m1_cl_jobs)} M1 closed-loop jobs across 4 workers...", flush=True)
-    with ProcessPoolExecutor(max_workers=4) as pool:
-        m1_reg_rows = list(pool.map(_run_m1_regular_worker, m1_reg_jobs))
-        m1_ext_rows = list(pool.map(_run_m1_extreme_worker, m1_ext_jobs))
-        m1_cl_rows = list(pool.map(_run_m1_regular_worker, m1_cl_jobs))
+    total_m1 = len(m1_reg_jobs) + len(m1_ext_jobs) + 1 + len(m1_cl_jobs)
+    total_m2 = len(m2_reg_jobs) + len(m2_ext_jobs) + 1 + len(m2_cl_jobs)
+    total_all = total_m1 + total_m2
+    t0_all = perf_counter()
+    print(f"Dispatching {total_m1} M1 + {total_m2} M2 = {total_all} jobs across max_workers=16...", flush=True)
+    m1_reg_rows: list[dict] = [{}] * len(m1_reg_jobs)
+    m1_ext_all_jobs = [*m1_ext_jobs, m1_e3_scalar_job]
+    m1_ext_all: list[dict] = [{}] * len(m1_ext_all_jobs)
+    m1_cl_rows: list[dict] = [{}] * len(m1_cl_jobs)
+    m2_reg_rows: list[dict] = [{}] * len(m2_reg_jobs)
+    m2_ext_all_jobs = [*m2_ext_jobs, m2_e3_scalar_job]
+    m2_ext_all: list[dict] = [{}] * len(m2_ext_all_jobs)
+    m2_cl_rows: list[dict] = [{}] * len(m2_cl_jobs)
+
+    with ProcessPoolExecutor(max_workers=16) as pool:
+        fut_map = {}
+        for idx, job in enumerate(m1_reg_jobs):
+            fut_map[pool.submit(_run_m1_regular_worker, job)] = ("m1_reg", idx)
+        for idx, job in enumerate(m1_ext_all_jobs):
+            fut_map[pool.submit(_run_m1_extreme_worker, job)] = ("m1_ext", idx)
+        for idx, job in enumerate(m1_cl_jobs):
+            fut_map[pool.submit(_run_m1_regular_worker, job)] = ("m1_cl", idx)
+        for idx, job in enumerate(m2_reg_jobs):
+            fut_map[pool.submit(_run_m2_worker, job)] = ("m2_reg", idx)
+        for idx, job in enumerate(m2_ext_all_jobs):
+            fut_map[pool.submit(_run_m2_worker, job)] = ("m2_ext", idx)
+        for idx, job in enumerate(m2_cl_jobs):
+            fut_map[pool.submit(_run_m2_worker, job)] = ("m2_cl", idx)
+
+        for done_n, fut in enumerate(as_completed(fut_map), 1):
+            bucket, idx = fut_map[fut]
+            res = fut.result()
+            if bucket == "m1_reg":
+                m1_reg_rows[idx] = res
+            elif bucket == "m1_ext":
+                m1_ext_all[idx] = res
+            elif bucket == "m1_cl":
+                m1_cl_rows[idx] = res
+            elif bucket == "m2_reg":
+                m2_reg_rows[idx] = res
+            elif bucket == "m2_ext":
+                m2_ext_all[idx] = res
+            else:
+                m2_cl_rows[idx] = res
+            if done_n % 20 == 0 or done_n == total_all:
+                print(f"  progress: {done_n}/{total_all} ({perf_counter() - t0_all:.1f}s)", flush=True)
+
+    m1_ext_rows, m1_e3_scalar_row = m1_ext_all[:-1], m1_ext_all[-1]
+    m2_ext_rows, m2_e3_scalar_row = m2_ext_all[:-1], m2_ext_all[-1]
 
     reg_rows = m1_reg_rows + m2_reg_rows
     ext_rows = m1_ext_rows + m2_ext_rows
+    e3_scalar_parity = [m1_e3_scalar_row, m2_e3_scalar_row]
     closed_loop_preview = m1_cl_rows + m2_cl_rows
 
     # 汇总统计
@@ -768,6 +809,7 @@ def main() -> None:
             m: {st: agg(ext_rows, m, st) for st in ("C", "D_v3", "D_v4")}
             for m in ("M1_pacejka52", "M2_CarSimPac52")
         },
+        "e3_aware_scalar_vs_perwheel_parity": e3_scalar_parity,
         "closed_loop_v4_observer_preview": closed_loop_preview,
         "regular_rows": reg_rows,
         "extreme_rows": ext_rows,

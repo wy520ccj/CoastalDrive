@@ -304,6 +304,7 @@ class LabEstimatorParams:
     accel_load_tau_s: float = 0.025
     # 激励门控判据（Ahn et al., 2013）
     min_speed_mps: float = 2.0
+    min_speed_for_mu_id_mps: float = 3.8      # 临停低速段冻结附着辨识，防止 1 拍轮速延迟造成 |κ| 虚高掉坑
     min_wheel_fz_N: float = 400.0
     min_slip_for_down_id: float = 0.045       # 结合严格刚度折减比门控，覆盖低附着 ABS 6% 滑移工作区
     max_lin_ratio_for_down_id: float = 0.72   # 实际地面力显著低于弹性线性预测才认定已进入饱和（防干路误判）
@@ -312,6 +313,7 @@ class LabEstimatorParams:
     mu_process_var_per_s: float = 0.35        # 允许路面附着突变（E2/E3）在 ~100-180 ms 内快速追踪
     mu_meas_var_down: float = 0.015           # 饱和反演观测方差（对 ±10% 制动压力误差稳健）
     mu_meas_var_up: float = 0.012             # 物理下界利用率向上修正方差（抑制噪声毛刺高估）
+    mu_max_rate_per_s: float = 6.5            # 单拍平滑限速，保 <100 ms 阶跃收敛并抑制骤降瞬间砸穿 0.12 下冲
     # EKF 状态过程噪声与量测噪声
     q_u: float = 0.25
     q_v: float = 0.35
@@ -319,7 +321,7 @@ class LabEstimatorParams:
     r_ay: float = 0.45
     r_yaw: float = 0.0004
     r_u_rolling: float = 0.08                 # 低滑移时轮速紧锚定车速
-    r_u_braking: float = 6.0                  # 深制动滑移时放松轮速权重，依赖 IMU 积分防拖低车速
+    r_u_braking: float = 3.5                  # 深抱死制动期放松轮速权重，低滑移/回弹峰连续过渡防漂移
 
 
 @dataclass(frozen=True)
@@ -399,6 +401,8 @@ class LabStateEstimator:
         self.mu_var = np.full(4, 0.08, dtype=float)
         self._prev_omega: np.ndarray | None = None
         self._omega_dot = np.zeros(4, dtype=float)
+        self._tb_filt = np.zeros(4, dtype=float)
+        self._td_filt = np.zeros(4, dtype=float)
         self._ax_filt = 0.0
         self._ay_filt = 0.0
         self._fx_dyn_filt = np.zeros(4, dtype=float)
@@ -420,6 +424,8 @@ class LabStateEstimator:
         self.mu_var = np.full(4, 0.06, dtype=float)
         self._prev_omega = np.array(initial_omegas, dtype=float) if initial_omegas is not None else None
         self._omega_dot = np.zeros(4, dtype=float)
+        self._tb_filt = np.zeros(4, dtype=float)
+        self._td_filt = np.zeros(4, dtype=float)
         self._ax_filt = 0.0
         self._ay_filt = 0.0
         self._fx_dyn_filt = np.zeros(4, dtype=float)
@@ -516,15 +522,22 @@ class LabStateEstimator:
         self._ay_filt += a_load * (meas.ay_mps2 - self._ay_filt)
         fzs = self._estimate_loads(self._ax_filt, self._ay_filt)
 
-        # 2. 轮速角加速度因果滤波（用于单轮旋转动力学反演）
+        # 2. 轮速角加速度与估计轮端转矩采用完全一致的时间常数 tau_omega 做同相位低通滤波，
+        #    保证 L[J_w * w_dot] = L[T_d - T_b] - R_w * L[F_x] 相位严格对齐，消除骤降瞬态砸穿 0.12 下冲
         w_arr = np.array(meas.wheel_omega_radps, dtype=float)
+        tb_arr = np.array(meas.wheel_brake_torque_est_nm, dtype=float)
+        td_arr = np.array(meas.wheel_drive_torque_est_nm, dtype=float)
+        a_w = 1.0 - math.exp(-dt / p.omega_dot_tau_s)
         if self._prev_omega is None:
             self._prev_omega = w_arr.copy()
             self._omega_dot[:] = 0.0
+            self._tb_filt = tb_arr.copy()
+            self._td_filt = td_arr.copy()
         else:
             raw_wdot = (w_arr - self._prev_omega) / dt
-            a_w = 1.0 - math.exp(-dt / p.omega_dot_tau_s)
             self._omega_dot += a_w * (raw_wdot - self._omega_dot)
+            self._tb_filt += a_w * (tb_arr - self._tb_filt)
+            self._td_filt += a_w * (td_arr - self._td_filt)
             self._prev_omega = w_arr.copy()
 
         # 3. 状态观测层 EKF（时间更新 + 数值雅可比 + 量测校正）
@@ -555,9 +568,18 @@ class LabStateEstimator:
             u_i = self.r_w * meas.wheel_omega_radps[i] / max(math.cos(di), 0.7) + x_pred[2] * yi
             u_wheel_candidates.append(max(0.0, u_i))
         u_wheel_ref = max(u_wheel_candidates)
-        # 当处于明显制动（ax < -2.0）或高滑移时，放松轮速量测权重，主要依靠 IMU 积分避免车速估计偏低
+        # 轮速滑移自适应置信度融合（量产 ESP 机理）：
+        # - 轮速回弹峰触及或高于预测纵速时（制动车轮不可能转得比车速快），紧锚定防 IMU 零偏长期积分漂移；
+        # - 全部四轮处于滑移时，按最小表观滑移率连续平滑放松 r_u，抑制深滑移期纵速/侧偏漂移。
         braking_now = (meas.ax_mps2 < -1.8) or (max(meas.wheel_brake_torque_est_nm) > 150.0)
-        r_u_meas = p.r_u_braking if braking_now else p.r_u_rolling
+        if not braking_now:
+            r_u_meas = p.r_u_rolling
+        elif u_wheel_ref >= x_pred[0] - 0.15:
+            r_u_meas = 0.12
+        else:
+            s_min_app = max(0.0, (x_pred[0] - u_wheel_ref) / max(x_pred[0], 2.0))
+            frac_slip = max(0.0, min(1.0, (s_min_app - 0.04) / 0.18))
+            r_u_meas = 0.30 + (p.r_u_braking - 0.30) * frac_slip
 
         # 量测向量 z = [ay_meas, r_meas, u_wheel_ref]
         _, ay_pred = self._dynamics_rhs(x_pred, meas.ax_mps2, meas.wheel_omega_radps, meas.wheel_steer_rad, fzs, self.mu_w)
@@ -601,18 +623,21 @@ class LabStateEstimator:
         speed_hat = math.hypot(u_hat, v_hat)
         obs_flags = [0.0, 0.0, 0.0, 0.0]
 
+        max_dmu = p.mu_max_rate_per_s * dt
         for i in range(4):
-            # 单轮旋转动力学：J_w * w_dot = T_drv - T_brk - R_w * Fx  =>  Fx = (T_drv - T_brk - J_w * w_dot) / R_w
-            tb_i = meas.wheel_brake_torque_est_nm[i]
-            td_i = meas.wheel_drive_torque_est_nm[i]
-            fx_raw = (td_i - tb_i - self.j_w * float(self._omega_dot[i])) / self.r_w
-            # 轻度低通滤除角加速度高频噪声（时间常数 ~16 ms）
-            a_fx = 1.0 - math.exp(-dt / 0.016)
+            # 同相位滤波后的单轮旋转动力学反演：Fx = (L[T_drv] - L[T_brk] - J_w * L[w_dot]) / R_w
+            tb_i = float(self._tb_filt[i])
+            td_i = float(self._td_filt[i])
+            wdot_i = float(self._omega_dot[i])
+            fx_raw = (td_i - tb_i - self.j_w * wdot_i) / self.r_w
+            # 轻度低通平滑（12 ms），保持高响应并抑制残余编码器噪声
+            a_fx = 1.0 - math.exp(-dt / 0.012)
             self._fx_dyn_filt[i] += a_fx * (fx_raw - self._fx_dyn_filt[i])
             fx_i = float(self._fx_dyn_filt[i])
 
             fz_i = fzs[i]
-            if speed_hat < p.min_speed_mps or fz_i < p.min_wheel_fz_N:
+            # 临停低速段（< min_speed_for_mu_id_mps）冻结附着辨识，消除 1 拍轮速延迟造成的尾段掉坑
+            if speed_hat < p.min_speed_for_mu_id_mps or fz_i < p.min_wheel_fz_N:
                 continue
 
             # 参数方差随时间温和增长（遗忘因子效应），保证面对 E2/E3 突变时保有追踪灵敏度
@@ -622,38 +647,41 @@ class LabStateEstimator:
             mu_util_i = f_tot_i / fz_i
             abs_kap = abs(float(kappas[i]))
             cx_i, cy_i = self._nominal_stiffness(fz_i, i)
+            # 剧烈角减速度瞬态（车轮刚发生抱死打滑）适当放大观测方差，防止非准稳态惯性尖峰砸穿下限
+            transient_var_scale = 1.0 + (abs(wdot_i) / 26.0) ** 2
 
-            # 通道 A（物理下界定律）：当实测利用率显著超过当前估计且非极端噪声毛刺时，路面附着必 >= μ_util
-            if tb_i >= p.min_brake_torque_for_id_nm and mu_util_i > self.mu_w[i] + 0.04:
+            # 通道 A（物理下界定律）：当实测合力利用率显著超过当前估计且非剧烈瞬态毛刺时，路面附着必 >= μ_util
+            # （含高横向加速度低制动力场景，打破“闭环减压→低估 μ 永不回升”的自锁陷阱）
+            if (tb_i >= p.min_brake_torque_for_id_nm or abs(self._ay_filt) >= 2.0) and mu_util_i > self.mu_w[i] + 0.04 and abs(wdot_i) < 35.0:
                 target_up = min(p.mu_max, mu_util_i)
-                k_gain = self.mu_var[i] / (self.mu_var[i] + p.mu_meas_var_up)
-                self.mu_w[i] = max(p.mu_min, min(p.mu_max, self.mu_w[i] + k_gain * (target_up - self.mu_w[i])))
+                k_gain = self.mu_var[i] / (self.mu_var[i] + p.mu_meas_var_up * transient_var_scale)
+                dmu = max(-max_dmu, min(max_dmu, k_gain * (target_up - self.mu_w[i])))
+                self.mu_w[i] = max(p.mu_min, min(p.mu_max, self.mu_w[i] + dmu))
                 self.mu_var[i] = (1.0 - k_gain) * self.mu_var[i]
                 obs_flags[i] = 1.0
                 continue
 
-            # 通道 B（饱和可观门控反演，Ahn et al. 2013）：
-            # 仅当（1）确实施加了足够制动力矩；（2）单轮滑移率已达明显非线性区；
-            # （3）反演出的实际合力显著低于弹性线性预测（彻底排除干路未饱和中踩误判！）
+            # 通道 B（饱和可观门控反演，Ahn et al. 2013）
             if tb_i >= p.min_brake_torque_for_id_nm and abs_kap >= p.min_slip_for_down_id:
                 mu_obs, lin_ratio = dugoff_invert_mu(f_tot_i, fz_i, float(kappas[i]), float(alphas[i]), cx_i, cy_i)
                 if mu_obs is not None and lin_ratio <= p.max_lin_ratio_for_down_id:
-                    # 激励越深（饱和越充分），观测权重越高
                     sat_weight = min(1.0, (abs_kap - p.min_slip_for_down_id) / 0.08 + 0.35)
-                    r_eff = p.mu_meas_var_down / max(sat_weight, 0.25)
+                    r_eff = (p.mu_meas_var_down * transient_var_scale) / max(sat_weight, 0.25)
                     k_gain = self.mu_var[i] / (self.mu_var[i] + r_eff)
-                    self.mu_w[i] = max(p.mu_min, min(p.mu_max, self.mu_w[i] + k_gain * (mu_obs - self.mu_w[i])))
+                    dmu = max(-max_dmu, min(max_dmu, k_gain * (mu_obs - self.mu_w[i])))
+                    self.mu_w[i] = max(p.mu_min, min(p.mu_max, self.mu_w[i] + dmu))
                     self.mu_var[i] = (1.0 - k_gain) * self.mu_var[i]
                     obs_flags[i] = sat_weight
                     continue
 
-            # 通道 C（纯侧向强激励可观性，例如低附着入弯未深刹但侧偏已达饱和）
+            # 通道 C（纯侧向强激励可观性）
             abs_alpha_deg = abs(math.degrees(float(alphas[i])))
             if abs_alpha_deg >= 5.5 and abs(self._ay_filt) >= 2.0:
                 mu_obs_y, lin_ratio_y = dugoff_invert_mu(abs(float(fys_est[i])), fz_i, 0.0, float(alphas[i]), cx_i, cy_i)
                 if mu_obs_y is not None and lin_ratio_y <= 0.72:
                     k_gain = self.mu_var[i] / (self.mu_var[i] + p.mu_meas_var_down * 2.5)
-                    self.mu_w[i] = max(p.mu_min, min(p.mu_max, self.mu_w[i] + k_gain * (mu_obs_y - self.mu_w[i])))
+                    dmu = max(-max_dmu, min(max_dmu, k_gain * (mu_obs_y - self.mu_w[i])))
+                    self.mu_w[i] = max(p.mu_min, min(p.mu_max, self.mu_w[i] + dmu))
                     self.mu_var[i] = (1.0 - k_gain) * self.mu_var[i]
                     obs_flags[i] = 0.5
 

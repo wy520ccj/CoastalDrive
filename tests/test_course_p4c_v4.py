@@ -150,3 +150,40 @@ def test_v3_frozen_default_and_v4_version_tag():
     a3 = allocate_coordinated_d(1.0, 300.0, inp, cfg_p52, f_cap, arms, (1.0,) * 4, DEFAULT_CONTROLLER_PARAMS)
     a4 = allocate_coordinated_d(1.0, 300.0, inp, cfg_p52, f_cap, arms, (1.0,) * 4, V4_CONTROLLER_PARAMS, yaw_err_radps=0.05)
     assert sum(a4["f_cmd"]) > sum(a3["f_cmd"]) * 2.0
+
+
+@pytest.mark.parametrize("fb_source", ("truth", "blind", "observer"))
+@pytest.mark.parametrize("ctrl_ver", ("v3.0", "v4.0"))
+def test_lab_experiment_native_three_orthogonal_switches(fb_source, ctrl_ver):
+    """验证 LabExperiment 原生支持 feedback_source / controller_version / tire_model 三正交开关。"""
+    tm = "pacejka52" if ctrl_ver == "v4.0" else "isotropic_circle"
+    run = LabExperiment(LabOptions(
+        maneuver="braking",
+        speed_kph=45.0,
+        friction=0.70,
+        duration=0.30,
+        controller_mode="course_D",
+        controller_version=ctrl_ver,
+        feedback_source=fb_source,
+        tire_model=tm,
+    ))
+    try:
+        assert run.config.tire_model == tm
+        assert run.controller.controller_version == (CONTROLLER_VERSION_V4 if ctrl_ver == "v4.0" else CONTROLLER_VERSION)
+        if fb_source == "observer":
+            assert run.lab_estimator is not None
+            assert run.lab_sensor_model is not None
+            # 确认观测器内部刻意使用 isotropic_circle 标称配置（与 Pac5.2 被控对象失配）
+            assert run.lab_estimator.cfg.tire_model == "isotropic_circle"
+        while not run.done:
+            run.step()
+        assert run.error is None
+        last_telem = run.controller_trace[-1]
+        assert last_telem is not None
+        assert last_telem["feedback_source"] == fb_source
+        assert last_telem["controller_version"] == (CONTROLLER_VERSION_V4 if ctrl_ver == "v4.0" else CONTROLLER_VERSION)
+        if fb_source == "observer":
+            assert last_telem["uses_ideal_tire_force_truth"] is False
+            assert "est_mu_fl" in last_telem
+    finally:
+        run.close()

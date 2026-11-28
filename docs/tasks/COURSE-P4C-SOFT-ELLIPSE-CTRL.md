@@ -60,18 +60,28 @@
 
 ---
 
-## 三、P4-B 观测器 + P4-C `v4.0` 首次真闭环联调预览与诚实权衡
+## 三、P4-B 观测器 + P4-C `v4.0` 首次真闭环联调预览与诚实权衡（含 P4-C.5 审计精修）
 
-1. **对开路面真闭环成功救车（含真实车规噪声 + $\pm 10\%$ 压力误差 + Dugoff $\neq$ Pac5.2 失配）**：
-   - `E3_split_outer_wet_blind`：M1 上传统 `C` 原地 `90.0°` 甩尾失控，而 **`D_v4 + P4-B 文献观测器` 稳稳刹停于 `90.31 m`、峰值 $|\beta|$ 仅 `4.55°`、横摆 RMSE 仅 `0.0458 rad/s`**（优于盲视 `D_v4` 的 `8.94° / 0.0884`！）；M2 上同样稳住车身（$|\beta| = 5.12^\circ$、横摆 `0.0601`，因 22 s 窗口内极低附着减速略未归零，如实记为 `time_limit`）。
-2. **诚实权衡与残留边界**：
-   - `v4.0` 收回 `5.6–6.8 m` 极端停距与 `1.1–1.4 m` 常规停距代价的同时，在高风险极端工况上均值峰值 $|\beta|$ 与横摆 RMSE 相对极保守硬截断的 `v3.0` 温和回调了 `+0.7°–0.9°` 与 `+0.006–0.007 rad/s`（仍以绝对优势保持 `0/10` M1 失稳率与较 `C` 组 `-78%` 横摆降幅），体现了制动效能与稳定裕度之间真实的 Pareto 权衡；
-   - `M1_pacejka52` 常规 `reg_low_40_R120_mu06_d100 / C` 在临停 `0.34 m/s` 处出现 1 次隐式制动容差 `1.9e-8 Nm > 1e-9 Nm` 数值失败（`D_v3` 与 `D_v4` 均为 `12/12` 零失败），按纪律未放宽精度门槛、如实留存；
-   - `E2_mudrop_80_blind` 干转冰骤降的 `D_v4 + 观测器` 真闭环受 `~90 ms` 阶跃收敛滞后及四轮同滑移纵速误差叠加影响仍发生甩尾（`37.7° / 32.6°`），留待后续 P4-D 三档反馈深化分析中系统剖析。
+1. **三正交开关收口与公平口径对账（P4-C.5 精修）**：
+   - `LabExperiment`（`src/lab_experiment.py`）已原生收口 `feedback_source ∈ ("truth", "blind", "observer", "sensor_ekf")`、`controller_version ∈ ("v3.0", "v4.0")` 与 `tire_model ∈ ("pacejka52", "isotropic_circle")`，外部脚本不再手写观测器 `while` 胶水；
+   - `E3_split_outer_wet_aware` 明确区分“标量均 $\mu$（与 `D_v3` 完全同信息）”与“分轮 $\mu_i$”双口径：**同信息标量均 $\mu$ 下，`D_v4_scalar_mu` 停距显著短于 `D_v3`**（M1 `62.66 m` vs `D_v3` `88.2 m`；M2 `69.73 m` vs `D_v3` `74.41 m`，缩短 `-4.68 m`）；
+   - `v4.0` 对开路面 `mz_base` 改为转向方向物理区分（外侧踩水诱发过转方向衰减 `75%` 防甩尾、内侧踩水良性稳定方向仅限幅 `25%` 保留外侧干路减速能力），彻底消除 M2 闭环 `time_limit`。
+2. **P4-B 观测器 + `v4.0` 真闭环全部无超时完成（含真实车规噪声 + $\pm 10\%$ 压力误差 + Dugoff $\neq$ Pac5.2 失配）**：
+   - **M1 新 Pacejka 5.2（3/3 全部稳态刹停、0 失稳）**：
+     - `E2_mudrop_80_blind + OBS`：经观测器相位对齐与下冲抑制修复后，由原 `37.7°` 失控大幅改善为 **`95.42 m` 稳态刹停、$|\beta|=6.82^\circ$、横摆 RMSE `0.0462 rad/s`**；
+     - `E3_split_outer_wet_blind + OBS`：**`95.52 m` 刹停、$|\beta|=5.33^\circ$、横摆 `0.0473 rad/s`**（传统 `C` 组 `90.0°` 甩尾失控）；
+     - `E3_split_inner_wet_blind + OBS`：**`82.59 m` 刹停、$|\beta|=1.86^\circ$、横摆 `0.1091 rad/s`**。
+   - **M2 CarSim Pac5.2（0 `time_limit`）**：
+     - `E3_split_outer_wet_blind + OBS`：消除原 `22 s` 超时，稳稳刹停于 **`143.71 m`、$|\beta|=5.01^\circ$、横摆 `0.0630 rad/s`**；
+     - `E3_split_inner_wet_blind + OBS`：**`87.57 m` 刹停、$|\beta|=2.06^\circ$、横摆 `0.0993 rad/s`**；
+     - `E2_mudrop_80_blind + OBS`：峰值 $|\beta|$ 由原 `32.6°` 降至 **`22.38°`**、横摆 RMSE `0.0446 rad/s`（M2 80 km/h 干转冰 0.9→0.3 骤降受 `~167 ms` 收敛滞后与四轮同滑移纵速估计耦合影响，仍超过 `15°` 阈值，如实记录物理极限归因）。
+3. **诚实权衡与残留边界**：
+   - `v4.0` 收回 `5.6–6.8 m` 极端停距与 `1.1–1.4 m` 常规停距代价的同时，在高风险极端工况上均值峰值 $|\beta|$ 与横摆 RMSE 相对极保守硬截断的 `v3.0` 温和回调了 `+0.7°–0.9°` 与 `+0.006–0.008 rad/s`（仍保持 M1 `0/10` 失稳率与较 `C` 组 `-78%` 横摆降幅）；
+   - `M1_pacejka52` 常规 `reg_low_40_R120_mu06_d100 / C` 在临停 `0.34 m/s` 处出现 1 次隐式制动容差 `1.9e-8 Nm > 1e-9 Nm` 数值失败（`D_v3` 与 `D_v4` 均为 `12/12` 零失败），按纪律未放宽精度门槛、如实留存。
 
 ---
 
 ## 四、自动化验证
 
-- `ruff check src/tire_drivetrain.py src/chassis_controllers.py tests/test_course_p4c_v4.py tools/physics/course_p4c_v4_eval.py`：`0` 错误；
-- `pytest -q tests/test_course_p4c_v4.py tests/test_course_p2_controllers.py`：**12 passed**（新 `v4.0` 4 passed + 既有 `v3.0` 回归 8 passed）。
+- `ruff check src/lab_experiment.py src/lab_state_estimator.py src/chassis_controllers.py tests/test_course_p4b_observer.py tests/test_course_p4c_v4.py tools/physics/course_p4b_observer_eval.py tools/physics/course_p4c_v4_eval.py`：`0` 错误；
+- 全套 Lab `pytest` 回归（含 `test_course_model_validation` / `p1` / `p2` / `p3` / `p4a` / `p4b` / `p4c` / `test_lab_experiment` / `test_lab_game_comparison` / `test_vehicle_parameters`）：**60 passed**。

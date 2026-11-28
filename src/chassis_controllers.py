@@ -306,7 +306,10 @@ def extract_controller_input(snapshot, nominal_config, *, feedback_source: str =
             wheel_steer_rad=steer_iso,
         )
 
-    # feedback_source == "truth"（显式标记为理想仿真真值反馈假设，便于机理分析，不代表实车可直接测量）
+    # feedback_source in ("truth", "blind")：
+    # - "truth"：理想真值状态与轮胎力（可接受 fixed_mu_override / fixed_mu_wheels_override 上限基准）；
+    # - "blind"：固定标称初值 μ（不随路面突变更新、忽略分轮 μ 覆盖），用于三档闭环下限基准。
+    is_blind = feedback_source == "blind"
     u_mps = float(player.speed)
     speed_mps = math.hypot(*player.velocity[:2])
     beta_cd_deg = float(player.dynamics.sideslip) if speed_mps > 1.0 else 0.0
@@ -316,7 +319,10 @@ def extract_controller_input(snapshot, nominal_config, *, feedback_source: str =
     ax_mps2 = float(player.acceleration)
     ay_mps2 = -float(player.lateral_acceleration)
     delta_rad = math.radians(cd_steer_deg_to_iso(player.steering))
-    if fixed_mu_wheels_override is not None:
+    if is_blind:
+        mu_nom = float(nominal_config.road_friction) if fixed_mu_override is None else float(fixed_mu_override)
+        wheel_mu = (mu_nom,) * 4
+    elif fixed_mu_wheels_override is not None:
         wheel_mu = tuple(float(v) for v in fixed_mu_wheels_override)
         mu_nom = float(sum(wheel_mu) / 4.0)
     else:
@@ -329,7 +335,7 @@ def extract_controller_input(snapshot, nominal_config, *, feedback_source: str =
     fys = tuple(-float(w.fy) for w in player.wheel_dynamics)
     steer_iso = tuple(math.radians(-float(w.steering)) for w in player.wheel_dynamics)
     return ControllerInput(
-        feedback_source="truth",
+        feedback_source="blind" if is_blind else "truth",
         uses_ideal_tire_force_truth=True,
         u_mps=u_mps,
         v_mps=v_mps,
@@ -781,24 +787,29 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
         else:
             raise ValueError(f"未知 constraint_mode={constraint_mode!r}")
 
-    # 2. 严格定义不含 DYC 干预的基础可行制动力矩 Mz_base，并计算增量横摆力矩目标
+    # 2. 严格定义不含 DYC 干预的基础可行制动力矩 Mz_base，并计算增量横摆力矩目标：
+    #    - 均质路面（左右附着差 <= 0.15）：100% 保留弯道外侧增载自然稳定力矩 c_m @ f_base；
+    #    - 显著左右对开路面（|μ_L - μ_R| > 0.15）：按偏航扰动方向物理区分：
+    #      * 若 c_m @ f_base 与转向横摆角速度 r 同号（如外侧踩水/内侧干路，会向弯内猛拉诱发甩尾），
+    #        强烈抑制该有害偏航基准（最高衰减 75%），由 QP 在保证稳定前提下自主调用干路轮制动力；
+    #      * 若 c_m @ f_base 与 r 反号（如内侧踩水/外侧干路，属良性稳定方向），仅温和限幅（最高衰减 25%），
+    #        避免浪费外侧干路轮制动力并防止过度外推。
     f_base = np.minimum(brake_demand * f_cap_arr, f_upper)
+    mz_raw = float(c_m @ f_base)
     if use_soft_ellipse:
-        # 均质路面（μ_L ≈ μ_R）保持原 f_base，保留外侧增载轮带来的天然不足转向稳定力矩；
-        # 仅当同轴检测到显著左右对开附着差（|μ_L - μ_R| > 0.15）时，按不对称度平滑抑制由对开附着差引入的有害偏航基准。
         mu_w = inp.wheel_mu if inp.wheel_mu is not None else (inp.mu_est,) * 4
-        split_diff = max(abs(mu_w[0] - mu_w[1]), abs(mu_w[2] - mu_w[3]))
-        split_blend = max(0.0, min(1.0, (split_diff - 0.15) / 0.35))
+        mu_diff = max(abs(mu_w[0] - mu_w[1]), abs(mu_w[2] - mu_w[3]))
+        split_blend = min(1.0, max(0.0, (mu_diff - 0.15) / 0.35))
         if split_blend > 0.0:
-            f_f_sym = min(float(f_base[0]), float(f_base[1]))
-            f_r_sym = min(float(f_base[2]), float(f_base[3]))
-            f_sym = np.array([f_f_sym, f_f_sym, f_r_sym, f_r_sym], dtype=float)
-            f_ref_base = (1.0 - 0.75 * split_blend) * f_base + (0.75 * split_blend) * f_sym
-            mz_base = float(c_m @ f_ref_base)
+            if abs(inp.r_radps) > 0.03 and mz_raw * inp.r_radps < 0.0:
+                damp = 0.25 * split_blend
+            else:
+                damp = 0.75 * split_blend
+            mz_base = (1.0 - damp) * mz_raw
         else:
-            mz_base = float(c_m @ f_base)
+            mz_base = mz_raw
     else:
-        mz_base = float(c_m @ f_base)
+        mz_base = mz_raw
     mz_min = float(np.sum(np.where(c_m < 0.0, c_m * f_upper, 0.0)))
     mz_max = float(np.sum(np.where(c_m > 0.0, c_m * f_upper, 0.0)))
     if params.qp_mz_mode == "incremental":
