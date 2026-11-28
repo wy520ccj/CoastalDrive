@@ -28,7 +28,7 @@ PARAMETER_GROUPS = {
         "tire_reference_load", "longitudinal_stiffness", "lateral_stiffness", "rear_lateral_stiffness",
         "tire_peak_load_exponent", "longitudinal_load_exponent", "lateral_load_exponent",
         "tire_compliance", "native_tire_forces", "wheel_rotor_transport", "tire_contact_stiffness", "tire_contact_damping",
-        "tire_shape", "tire_curvature", "slip_speed", "static_contact_speed", "tire_substeps",
+        "tire_shape", "tire_curvature", "tire_model", "slip_speed", "static_contact_speed", "tire_substeps",
         "tire_aligning_enabled", "tire_contact_half_length",
         "rolling_coefficient", "grass_rolling_coefficient", "wheel_rolling_resistance",
         "rolling_transition_speed", "road_friction", "grass_friction",
@@ -152,8 +152,9 @@ def config_from_document(document, selected):
         values["body_inertia"] = tuple(values["body_inertia"])
     if "axle_track_widths" in values and values["axle_track_widths"] is not None:
         values["axle_track_widths"] = tuple(values["axle_track_widths"])
-    # 旧版工程文件缺少 K&C 与外倾推力字段，补齐零默认以严格保持原物理定义。
+    # 旧版工程文件缺少 K&C、外倾推力与轮胎模型开关字段，补齐默认以严格保持原物理定义。
     for name, default in (
+        ("tire_model", "isotropic_circle"),
         ("camber_stiffness", 0.0),
         ("rear_camber_stiffness", 0.0),
         ("camber_load_exponent", 0.85),

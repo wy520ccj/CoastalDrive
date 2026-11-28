@@ -100,6 +100,7 @@ class LabOptions:
     road_class: str = "C"
     feedback_source: str = "truth"
     brake_demand: float = 1.0
+    tire_model: str | None = None
 
     def __post_init__(self):
         vehicle_design(self.vehicle_id)
@@ -109,6 +110,8 @@ class LabOptions:
             raise ValueError("ISO 路面等级须为 A、B、C 或 D")
         if self.feedback_source not in ("truth", "sensor_ekf"):
             raise ValueError("控制器反馈源须为 truth 或 sensor_ekf")
+        if self.tire_model not in (None, "isotropic_circle", "pacejka52"):
+            raise ValueError(f"未知试验轮胎模型：{self.tire_model!r}")
         for key, value in (("speed", self.speed_kph), ("mu", self.friction),
                 ("radius", self.radius_m), ("right_mu", self.right_friction),
                 ("duration", self.duration), ("onset", self.onset),
@@ -124,6 +127,7 @@ class LabOptions:
 
 
 LAB_DEFAULTS = LabOptions()
+LAB_DEFAULT_TIRE_MODEL = "pacejka52"
 
 
 def load_coordinated_controller():
@@ -182,6 +186,8 @@ class LabExperiment:
             config = replace(config, center_of_mass_height=options.cg_height)
         if options.tire_reference_load is not None:
             config = replace(config, tire_reference_load=options.tire_reference_load)
+        if options.tire_model is not None:
+            config = replace(config, tire_model=options.tire_model)
         if runtime_profile == "game":
             config = DrivingMode.GAME.configured_vehicle(base_config=config)
         self.config = config

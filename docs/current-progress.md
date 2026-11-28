@@ -15,7 +15,8 @@
   - **P2-V（已完成并锁入本地提交 `0daf246d`）**：完成 7 篇外部实车/台架/HIL 文献分级核查、6 项源码审计、CarSim 8.02 状态核查与官方 Delft-Tyre/Pacejka 5.2 轮胎 6 类曲线定量对照、两项 P0 因果诊断及基于 CarSim 轮胎参数集的独立 7-DOF 跨模型排序对比，详见 [COURSE-P2V-EXTERNAL-VALIDATION.md](tasks/COURSE-P2V-EXTERNAL-VALIDATION.md)。
   - **P2F（已完成并锁入本地提交 `3d1ca76c`）**：完成共享改进三态预测比例 ABS 与 D 组增量横摆力矩目标 QP 修复、高/中/低附着直线 ABS 验收、2×2 联合修复验收及同一 7-DOF 换胎控制变量实验，冻结 `course-ctrl-v3.0`，详见 [COURSE-P2F-FIXES.md](tasks/COURSE-P2F-FIXES.md)。
   - **P3（已完成并通过验收，已锁入本地提交 `c0c09a2d`；课程研究报告与答辩学习手册已定稿）**：零调参冻结 `course-ctrl-v3.0` 完成全量 590 条候选记录（启动仿真 465、进入制动 450、正常停车 449、数值失败 1、超时 0）的双模型正式评价与 8 项口径核查，详见 [COURSE-P3-BENCHMARK.md](tasks/COURSE-P3-BENCHMARK.md)；按车辆工程逻辑编排的正式课程研究报告与自主学习答辩手册已落盘于 [汽车理论课程研究报告](reports/汽车理论课程研究报告_考虑轮胎联合附着约束的汽车弯道制动稳定性分析与ABS-DYC协调控制.md) 与 [答辩与自主学习手册](reports/汽车理论课程答辩与自主学习手册.md)。
-  - **P3-EXT（已完成并归档锁入本地提交）**：10 组真实极端工况（E1 陡坡下坡弯 / E2 弯中附着骤降 / E3 弯道对开路面 / E4 弯中急打避险）× 双模型共 112/112 条正常停车实测，验证 `D` 在极端工况的救车价值（M1 `0/10` 失稳 vs `C` `4/10`、M2 `1/10` vs `C` `6/10`），并诚实暴露硬截断零底（`E4` 停距翻倍）、M1 正圆轮胎简化与分轮 $\hat{\mu}_i$ 观测缺口三大短板，直接立项 **P4 方案 B**（先执行 P4-A/B/C），详见 [COURSE-P3-EXT-STRESS.md](tasks/COURSE-P3-EXT-STRESS.md)。
+  - **P3-EXT（已完成并归档锁入本地提交 `442f74a3`）**：10 组真实极端工况（E1 陡坡下坡弯 / E2 弯中附着骤降 / E3 弯道对开路面 / E4 弯中急打避险）× 双模型共 112/112 条正常停车实测，验证 `D` 在极端工况的救车价值（M1 `0/10` 失稳 vs `C` `4/10`、M2 `1/10` vs `C` `6/10`），并诚实暴露硬截断零底（`E4` 停距翻倍）、M1 正圆轮胎简化与分轮 $\hat{\mu}_i$ 观测缺口三大短板，直接立项 **P4 方案 B**（先执行 P4-A/B/C），详见 [COURSE-P3-EXT-STRESS.md](tasks/COURSE-P3-EXT-STRESS.md)。
+  - **P4-A（已完成并锁入本地提交）**：M1 Lab 新增标准 Pacejka 5.2 非圆联合滑移轮胎开关（`src/tire_pacejka52.py`，参数与 CarSim `Pac52_101.par` 逐位同源、`0.0 N` 误差、$\mu_x/\mu_y=1.15$、抱死掉力 `-25.32%`），保留 `isotropic_circle` 为 Game 线永久默认且 P3 历史算例逐位 `0.0` 零偏差回归；六项基础校核与 `tire_substeps=1/2/4` 步长收敛全通（`test_course_p4a_tire.py` 4 passed + 既有回归 27 passed），详见 [COURSE-P4A-TIRE-UPGRADE.md](tasks/COURSE-P4A-TIRE-UPGRADE.md)。
 
 ## 历史恢复路线与已合入基线（至 `f0cda33f`）
 
@@ -61,7 +62,8 @@
 
 | 任务包 | 状态 | 最新核实事实 | 当前待办 / 阻断 |
 | --- | --- | --- | --- |
-| [COURSE-P3-EXT-STRESS](tasks/COURSE-P3-EXT-STRESS.md) | `done`（已独立归档） | 2026-11-28 完成 10 组极端弯道制动工况 × 双模型 112/112 条压力测试（落盘 `logs/course-p3-ext/`），验证 `D` 在下坡/附着骤降/对开路面的显著救车优势，并诚实暴露 E4 硬截断停距翻倍、M1 正圆轮胎简化与分轮附着观测缺口三大短板 | 已独立锁定成果；紧接执行 P4-A/B/C 升级 |
+| [COURSE-P4A-TIRE-UPGRADE](tasks/COURSE-P4A-TIRE-UPGRADE.md) | `done`（已本地提交） | 2026-11-28 完成 M1 标准 Pacejka 5.2 非圆轮胎开关（与 CarSim `Pac52_101.par` 误差 `0.0 N`，$\mu_x/\mu_y=1.15$，抱死掉力 `-25.32%`）、六项整车校核与 `tire_substeps=1/2/4` 步长收敛；切回 `isotropic_circle` 逐位 `0.0` 复现 P3 存档，4+27 passed | 已收口提交；紧接推进 P4-B 文献级观测器与 P4-C `v4.0` 控制器 |
+| [COURSE-P3-EXT-STRESS](tasks/COURSE-P3-EXT-STRESS.md) | `done`（已锁入 `442f74a3`） | 2026-11-28 完成 10 组极端弯道制动工况 × 双模型 112/112 条压力测试（落盘 `logs/course-p3-ext/`），验证 `D` 在下坡/附着骤降/对开路面的显著救车优势，并诚实暴露 E4 硬截断停距翻倍、M1 正圆轮胎简化与分轮附着观测缺口三大短板 | 已独立锁定成果 |
 | [COURSE-P3-BENCHMARK](tasks/COURSE-P3-BENCHMARK.md) | `done`（已锁入 `c0c09a2d`，课程线收口） | 2026-11-28 完成 `course-ctrl-v3.0` 零调参双模型 590 条候选记录（450 制动/449 停车/1 数值失败）正式评价与 8 项口径核查，Lab 18 passed + Game 0/17/23 3/3 通过；正式 7 章《汽车理论》课程研究报告与答辩自主学习手册已落盘于 `docs/reports/` | Lab 课程研究主线正式收口；Game 线可独立按原计划推进 |
 | [COURSE-P2F-FIXES](tasks/COURSE-P2F-FIXES.md) | `done`（已锁入 `3d1ca76c`） | 2026-11-28 完成预测三态比例 ABS 与增量横摆力矩目标 QP 修复、直线 ABS 验收、2×2 联合验证及同 7-DOF 换胎控制变量，P1+P2/P2F 16 passed，冻结 `course-ctrl-v3.0` | 已收口提交 `3d1ca76c` |
 | [COURSE-P2-CONTROLLERS](tasks/COURSE-P2-CONTROLLERS.md) | `done`（已锁入 `b43018cc`） | 2026-11-27 完成统一 ISO 口径 A/B/C/D 公平对照架构（`src/chassis_controllers.py`）、零隐藏干扰与真值/EKF 严格隔离；随后于 `371efa8b`（P2.5）与 `0daf246d`（P2-V）完成消融与外部轮胎/跨模型验证 | 已收口提交 `b43018cc` / `371efa8b` / `0daf246d` |

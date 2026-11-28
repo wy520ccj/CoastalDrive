@@ -7,6 +7,12 @@ from mechanical_kernels import rolling_force_solution
 
 from tire_compliance import contact_force, contact_jacobian, energy_terms
 from tire_forces import combined_force, slip_state
+from tire_pacejka52 import (
+    pacejka52_combined,
+    pacejka52_contact_force,
+    pacejka52_contact_jacobian,
+    pacejka52_peak_limits,
+)
 from tire_properties import tire_grip, tire_stiffness
 from vehicle_config import CAR
 
@@ -60,7 +66,8 @@ def advance_wheel(omega, vx, vy, body_omega, drive, brake, load, mu, mobility, d
     radius = config.wheel_radius if rolling_radius is None else rolling_radius
     inertia = config.wheel_inertia
     m = mobility
-    grip = tire_grip(load, mu, config)
+    is_p52 = config.tire_model == "pacejka52"
+    grip = max(pacejka52_peak_limits(load, mu)) * 1.05 if is_p52 else tire_grip(load, mu, config)
     force_limit = grip if game_solver_tolerance else None
     cx, cy = tire_stiffness(load, config)
 
@@ -83,16 +90,24 @@ def advance_wheel(omega, vx, vy, body_omega, drive, brake, load, mu, mobility, d
         if config.tire_compliance:
             target, *_rest = compliant_state(fx, fy, values)
             target_x, target_y = target
+        elif is_p52:
+            target_x, target_y = pacejka52_combined(values[4], values[5], load, mu)
         else:
             target_x, target_y = combined_force(values[4], values[5], grip, cx, cy,
                                               config.tire_shape, config.tire_curvature)
         return fx - target_x, fy - target_y
 
     def compliant_state(fx, fy, values):
+        rolling_flag = (max(abs(vx), abs(radius * omega)) >= config.static_contact_speed
+                        if rolling_contact is None else rolling_contact)
+        if is_p52:
+            return pacejka52_contact_force(
+                (fx, fy), deformation, (radius * values[0] - values[1], -values[2]),
+                max(abs(values[1]), config.slip_speed), rolling_flag, load, mu, dt,
+                config.tire_contact_stiffness, config.tire_contact_damping,
+            )
         return contact_force((fx, fy), deformation, (radius * values[0] - values[1], -values[2]),
-                             max(abs(values[1]), config.slip_speed),
-                             (max(abs(vx), abs(radius * omega)) >= config.static_contact_speed
-                              if rolling_contact is None else rolling_contact),
+                             max(abs(values[1]), config.slip_speed), rolling_flag,
                              grip, cx, cy, dt, config.tire_contact_stiffness,
                              config.tire_contact_damping, config.tire_shape, config.tire_curvature)
 
@@ -112,13 +127,20 @@ def advance_wheel(omega, vx, vy, body_omega, drive, brake, load, mu, mobility, d
             direction = math.copysign(1.0, values[1])
             denominator_gradient = (direction * dt * (m.xx - m.xt * bx),
                                     direction * dt * (m.xy - m.xt * by))
-        target = contact_jacobian(
-            (fx, fy), deformation, (radius * values[0] - values[1], -values[2]),
-            slip_jacobian, max(abs(values[1]), config.slip_speed), denominator_gradient,
-            (max(abs(vx), abs(radius * omega)) >= config.static_contact_speed
-             if rolling_contact is None else rolling_contact),
-            grip, cx, cy, dt, config.tire_contact_stiffness, config.tire_contact_damping,
-            config.tire_shape, config.tire_curvature)
+        rolling_flag = (max(abs(vx), abs(radius * omega)) >= config.static_contact_speed
+                        if rolling_contact is None else rolling_contact)
+        if is_p52:
+            target = pacejka52_contact_jacobian(
+                (fx, fy), deformation, (radius * values[0] - values[1], -values[2]),
+                slip_jacobian, max(abs(values[1]), config.slip_speed), denominator_gradient,
+                rolling_flag, load, mu, dt, config.tire_contact_stiffness, config.tire_contact_damping,
+            )
+        else:
+            target = contact_jacobian(
+                (fx, fy), deformation, (radius * values[0] - values[1], -values[2]),
+                slip_jacobian, max(abs(values[1]), config.slip_speed), denominator_gradient,
+                rolling_flag, grip, cx, cy, dt, config.tire_contact_stiffness, config.tire_contact_damping,
+                config.tire_shape, config.tire_curvature)
         return (1 - target[0][0], -target[0][1], -target[1][0], 1 - target[1][1])
 
     if config.tire_compliance:

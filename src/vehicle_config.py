@@ -85,6 +85,7 @@ class VehicleConfig:
     tire_contact_half_length: float = .08  # m，接触区纵向半长设计初值，需轮胎台架标定。
     tire_shape: float = 1.9
     tire_curvature: float = 0.97
+    tire_model: str = "isotropic_circle"  # "isotropic_circle"（Game永久默认/课本正圆）或 "pacejka52"（Lab非圆）
     slip_speed: float = 1.0  # 低速滑移分母的模型尺度，m/s。
     static_contact_speed: float = .25  # 低速无滑移接触的切换尺度，m/s。
     tire_substeps: int = 2
@@ -145,6 +146,8 @@ class VehicleConfig:
     bump_steer_gains: tuple[float, float] = (0.0, 0.0)  # deg/m，前束随压缩的增量。
 
     def __post_init__(self):
+        if self.tire_model not in ("isotropic_circle", "pacejka52"):
+            raise ValueError(f"未知轮胎模型：{self.tire_model!r}")
         if type(self.suspension_kc_enabled) is not bool:
             raise ValueError("悬架K&C开关须为bool")
         for value in (self.camber_stiffness, self.rear_camber_stiffness,

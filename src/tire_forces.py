@@ -4,6 +4,7 @@ import math
 
 from mechanical_kernels import tire_combined_force
 
+from tire_pacejka52 import pacejka52_combined
 from tire_properties import tire_camber_stiffness, tire_grip, tire_stiffness
 from vehicle_config import CAR
 
@@ -18,6 +19,13 @@ def slip_state(vx, vy, omega, radius, config=CAR):
 def tire_force(kappa, alpha, normal_load, mu, config=CAR, *, gamma_rad=0.0):
     if normal_load == 0:
         return 0.0, 0.0
+    if config.tire_model == "pacejka52":
+        camber = (
+            tire_camber_stiffness(normal_load, config) * math.sin(gamma_rad)
+            if gamma_rad != 0.0 and config.camber_stiffness != 0.0
+            else 0.0
+        )
+        return pacejka52_combined(kappa, alpha, normal_load, mu, camber_offset=camber)
 
     grip = tire_grip(normal_load, mu, config)
     cx, cy = tire_stiffness(normal_load, config)

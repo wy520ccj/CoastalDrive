@@ -60,6 +60,12 @@ from suspension import SuspensionInput, SuspensionStep, _solve, shared_suspensio
 from suspension_kinematics import finite_contact_system
 from tire_compliance import energy_terms
 from tire_forces import combined_force, slip_state
+from tire_pacejka52 import (
+    pacejka52_combined,
+    pacejka52_contact_force,
+    pacejka52_contact_jacobian,
+    pacejka52_peak_limits,
+)
 from tire_properties import tire_grip, tire_stiffness
 from transmission_ports import (
     PORT_TOLERANCE,
@@ -334,8 +340,9 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
     wheel_supported = (frames[0].supported, frames[1].supported, frames[2].supported, frames[3].supported)
     tire_compliance = (config.tire_compliance, config.tire_compliance,
                        rear_config.tire_compliance, rear_config.tire_compliance)
+    use_pacejka52 = any(c.tire_model == "pacejka52" for c in configurations)
 
-    native = (shaft and all(tire_compliance) and suspension is not None
+    native = (not use_pacejka52 and shaft and all(tire_compliance) and suspension is not None
               and suspension.kinematics is not None
               and all(plane is None or type(plane.surface).__name__ in ('WorldSurface', 'FrozenWorldSurface')
                       for plane in suspension.kinematics))
@@ -623,8 +630,20 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
 
     def contact(index, state, end_velocity, fx, fy):
         car = configurations[index]
+        frame = frames[index]
+        if car.tire_model == "pacejka52":
+            vx, vy, slip = velocities(index, state, end_velocity)
+            camber = camber_offset(index)
+            if car.tire_compliance:
+                target, elastic, rate, patch, pk, pa, mode = pacejka52_contact_force(
+                    (fx, fy), deformations[index], slip, max(abs(vx), car.slip_speed),
+                    rolling[index], wheel_loads[index], frame.mu, dt,
+                    car.tire_contact_stiffness, car.tire_contact_damping, camber_offset=camber,
+                )
+                return target, (elastic, rate, patch, pk, pa, mode)
+            kappa, alpha = slip_state(vx, vy, state[index + wheel_start], radii[index], car)
+            return pacejka52_combined(kappa, alpha, wheel_loads[index], frame.mu, camber_offset=camber), None
         if car.tire_compliance:
-            frame = frames[index]
             return wheel_contact_state(state, end_velocity, wheel_start, index, frame.tangent, frame.axle,
                 moments_x[index], moments_y[index], radii[index], (fx, fy), deformations[index],
                 contact_parameters[index], tire_hardware[index], dt, rolling[index], None if shaft else math.hypot,
@@ -639,9 +658,11 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
 
     def solve_wheel(i, gyro):
         frame, car = frames[i], configurations[i]
-        grip = contact_parameters[i][0]
+        is_p52 = car.tire_model == "pacejka52"
+        grip = (max(pacejka52_peak_limits(wheel_loads[i], frame.mu)) * 1.05
+                if is_p52 else contact_parameters[i][0])
         force_limit = grip if game else None
-        if shaft and car.tire_compliance:
+        if shaft and car.tire_compliance and not is_p52:
             fx, fy, brake, _error = loaded_wheel_force_solution(wheel_map, i, forces, velocity,
                 normal_forces if suspension is not None else None, normal_responses,
                 suspension.gradients if suspension is not None else None, gyro,
@@ -733,10 +754,18 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
             slip_jacobian = tuple(tuple(gradients[j][a] for j in range(2)) for a in range(2))
             denominator_gradient = (tuple(math.copysign(1., vx) * value[2] for value in gradients)
                                     if abs(vx) > car.slip_speed else (0., 0.))
-            target = tire_contact_jacobian((fx, fy), deformations[i], slip, slip_jacobian,
-                max(abs(vx), car.slip_speed), denominator_gradient, rolling[i], contact_parameters[i][0],
-                *contact_parameters[i][1:], dt, car.tire_contact_stiffness, car.tire_contact_damping,
-                car.tire_shape, car.tire_curvature, math.hypot, camber_offset(i))
+            if is_p52:
+                target = pacejka52_contact_jacobian(
+                    (fx, fy), deformations[i], slip, slip_jacobian,
+                    max(abs(vx), car.slip_speed), denominator_gradient, rolling[i],
+                    wheel_loads[i], frame.mu, dt, car.tire_contact_stiffness,
+                    car.tire_contact_damping, camber_offset=camber_offset(i),
+                )
+            else:
+                target = tire_contact_jacobian((fx, fy), deformations[i], slip, slip_jacobian,
+                    max(abs(vx), car.slip_speed), denominator_gradient, rolling[i], contact_parameters[i][0],
+                    *contact_parameters[i][1:], dt, car.tire_contact_stiffness, car.tire_contact_damping,
+                    car.tire_shape, car.tire_curvature, math.hypot, camber_offset(i))
             return 1 - target[0][0], -target[0][1], -target[1][0], 1 - target[1][1]
 
         def sticking_residual(fx, fy):
@@ -975,11 +1004,19 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
                     if shaft and clamped:
                         correct_brakes(state)
                         state, end_velocity, clutch, loss, gear_reaction = shared(state)
-                if shaft:
+                if shaft and not use_pacejka52:
                     maximum, brake_error = wheel_residuals(wheel_map, state, end_velocity, forces, modes,
                         deformations, contact_parameters, tire_hardware, rolling, moments_x, moments_y,
                         tire_compliance, None, tuple(frame.steering_lateral_velocity for frame in frames),
                         tuple(camber_offset(i) for i in range(4)) if camber_law else None)
+                elif shaft and use_pacejka52:
+                    maximum = 0.
+                    for i in range(4):
+                        fx, fy, _brake = forces[i]
+                        target, _details = contact(i, state, end_velocity, fx, fy)
+                        maximum = max(maximum, math.hypot(fx - target[0], fy - target[1]))
+                    corrected_brakes = wheel_brake_correction(wheel_map, state, forces, shared_branch, shared_port_index)
+                    brake_error = max(abs(forces[i][2] - corrected_brakes[i][2]) for i in range(4))
                 else:
                     maximum, brake_error = 0., 0.
                     for i in range(4):
