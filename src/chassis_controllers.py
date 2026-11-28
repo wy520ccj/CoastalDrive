@@ -28,7 +28,7 @@ from vehicle_steering import wheel_angles
 
 G = 9.81
 WHEELS = ("fl", "fr", "rl", "rr")
-VALID_STRATEGIES = ("A", "B", "C", "D")
+VALID_STRATEGIES = ("A", "B", "C", "D", "C_cap", "D_no_ellipse", "D_mu_only")
 
 
 @dataclass(frozen=True)
@@ -416,53 +416,105 @@ def solve_box_qp_4(hessian: np.ndarray, grad: np.ndarray,
     return x, kkt_res
 
 
-def allocate_non_coordinated_c(brake_demand: float, mz_des: float, f_cap: tuple[float, ...],
-                               lever_arms: tuple[float, ...], u_abs_max: tuple[float, ...]) -> dict:
-    """C 组底层分配（非协调 ABS + DYC）：独立几何叠加 DYC 力矩后由单轮 ABS 独立限压。"""
-    f_base = tuple(brake_demand * cap for cap in f_cap)
-    denom = sum(c * c for c in lever_arms)
-    f_dyc = []
-    for i in range(4):
-        df = (mz_des * lever_arms[i] / denom) if denom > 1e-9 else 0.0
-        f_dyc.append(max(0.0, min(f_cap[i], f_base[i] + df)))
-    f_cmd = tuple(min(f_dyc[i], u_abs_max[i] * f_cap[i]) for i in range(4))
-    pressures = tuple(max(0.0, min(1.0, f_cmd[i] / max(f_cap[i], 1e-6))) for i in range(4))
-    conflict_wheels = sum(1 for i in range(4) if f_dyc[i] > u_abs_max[i] * f_cap[i] + 1.0)
-    clipped_mz = abs(sum(lever_arms[i] * (f_dyc[i] - f_cmd[i]) for i in range(4)))
-    return {
-        "pressures": pressures,
-        "f_cmd": f_cmd,
-        "f_upper": tuple(u_abs_max[i] * f_cap[i] for i in range(4)),
-        "conflict_wheels": conflict_wheels,
-        "abs_dyc_clipped_nm": clipped_mz,
-        "kkt_residual": 0.0,
-    }
+def compute_friction_circle_limits(inp: ControllerInput, nominal_config,
+                                   params: ControllerParams = DEFAULT_CONTROLLER_PARAMS) -> tuple[np.ndarray, np.ndarray]:
+    """计算四轮摩擦圆峰值附着力 D_i 及考虑联合附着约束后的剩余纵向附着上限 fx_rem_i。
 
-
-def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerInput,
-                           nominal_config, f_cap: tuple[float, ...],
-                           lever_arms: tuple[float, ...], u_abs_max: tuple[float, ...],
-                           params: ControllerParams = DEFAULT_CONTROLLER_PARAMS) -> dict:
-    """D 组底层分配（联合附着约束协调 ABS–DYC）：在剩余摩擦圆 + ABS 上限内做 4 轮 QP 协调分配。"""
-    cos_d = np.array([math.cos(d) for d in inp.wheel_steer_rad], dtype=float)
-    c_m = np.array(lever_arms, dtype=float)
-    f_cap_arr = np.array(f_cap, dtype=float)
-    fb_des = float(brake_demand * np.sum(f_cap_arr * cos_d))
-
-    # 1. 基于摩擦圆计算各轮剩余纵向附着能力 |Fx,i|_max = sqrt(max(0, (eta*D_i)^2 - Fy,i^2))
+    安全裕度 coord_friction_margin (eta) 直接施加在单轮摩擦圆总附着半径上：
+        |Fx,i|_max = sqrt(max(0, (eta * D_i)^2 - Fy,i^2))
+    其中 D_i = tire_grip(Fz_i, mu_est, nominal_config)。
+    """
     d_grip = np.array([
         tire_grip(max(0.0, inp.wheel_fz[i]), max(0.05, inp.mu_est), nominal_config)
         for i in range(4)
     ], dtype=float)
     fy_arr = np.array(inp.wheel_fy, dtype=float)
     fx_rem = np.sqrt(np.maximum(0.0, (params.coord_friction_margin * d_grip) ** 2 - fy_arr ** 2))
+    return d_grip, fx_rem
+
+
+def allocate_non_coordinated_c(brake_demand: float, mz_des: float, f_cap: tuple[float, ...],
+                               lever_arms: tuple[float, ...], u_abs_max: tuple[float, ...],
+                               *, fx_cap_override: np.ndarray | None = None,
+                               d_grip: np.ndarray | None = None,
+                               fx_rem: np.ndarray | None = None) -> dict:
+    """C 组底层分配（非协调 ABS + DYC）：独立几何叠加 DYC 力矩后由单轮 ABS 独立限压。
+
+    当传入 fx_cap_override（C_cap 消融组）时，在单轮限压环节额外叠加与 D 组同口径的联合附着上限，
+    以隔离“单轮保守附着限幅”与“QP 跨轮协调重分配”的各自贡献。
+    """
+    f_base = tuple(brake_demand * cap for cap in f_cap)
+    denom = sum(c * c for c in lever_arms)
+    f_dyc = []
+    for i in range(4):
+        df = (mz_des * lever_arms[i] / denom) if denom > 1e-9 else 0.0
+        f_dyc.append(max(0.0, min(f_cap[i], f_base[i] + df)))
+    f_abs_cap = tuple(u_abs_max[i] * f_cap[i] for i in range(4))
+    if fx_cap_override is not None:
+        f_upper = tuple(min(f_abs_cap[i], float(fx_cap_override[i])) for i in range(4))
+    else:
+        f_upper = f_abs_cap
+    f_cmd = tuple(min(f_dyc[i], f_upper[i]) for i in range(4))
+    pressures = tuple(max(0.0, min(1.0, f_cmd[i] / max(f_cap[i], 1e-6))) for i in range(4))
+    conflict_wheels = sum(1 for i in range(4) if f_dyc[i] > f_abs_cap[i] + 1.0)
+    fx_rem_sat_wheels = (
+        sum(1 for i in range(4) if fx_cap_override is not None and f_cmd[i] >= float(fx_cap_override[i]) - 1.0
+            and f_dyc[i] > float(fx_cap_override[i]) + 1.0)
+        if fx_cap_override is not None else 0
+    )
+    clipped_mz = abs(sum(lever_arms[i] * (f_dyc[i] - f_cmd[i]) for i in range(4)))
+    out = {
+        "pressures": pressures,
+        "f_cmd": f_cmd,
+        "f_upper": f_upper,
+        "conflict_wheels": conflict_wheels,
+        "fx_rem_sat_wheels": fx_rem_sat_wheels,
+        "abs_dyc_clipped_nm": clipped_mz,
+        "kkt_residual": 0.0,
+    }
+    if d_grip is not None:
+        out["d_grip"] = tuple(float(v) for v in d_grip)
+    if fx_rem is not None:
+        out["fx_rem"] = tuple(float(v) for v in fx_rem)
+    return out
+
+
+def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerInput,
+                           nominal_config, f_cap: tuple[float, ...],
+                           lever_arms: tuple[float, ...], u_abs_max: tuple[float, ...],
+                           params: ControllerParams = DEFAULT_CONTROLLER_PARAMS,
+                           *, constraint_mode: str = "ellipse") -> dict:
+    """D 组底层分配（联合附着约束协调 ABS–DYC）：在剩余摩擦圆 + ABS 上限内做 4 轮 QP 协调分配。
+
+    constraint_mode 用于 P2.5 消融对照：
+    - "ellipse"：完整 D 组，约束上限包含 sqrt(max(0, (eta*D_i)^2 - Fy,i^2))；
+    - "mu_only"：仅施加单轮法向载荷附着上限 eta*D_i（关闭 -Fy,i^2 联合附着耦合）；
+    - "none"：关闭全部摩擦圆上限，仅保留硬件容量与共享 ABS 滑移上限（隔离 QP 分配本身贡献）。
+    """
+    cos_d = np.array([math.cos(d) for d in inp.wheel_steer_rad], dtype=float)
+    c_m = np.array(lever_arms, dtype=float)
+    f_cap_arr = np.array(f_cap, dtype=float)
+    fb_des = float(brake_demand * np.sum(f_cap_arr * cos_d))
+
+    # 1. 基于摩擦圆计算各轮剩余纵向附着能力 |Fx,i|_max = sqrt(max(0, (eta*D_i)^2 - Fy,i^2))
+    d_grip, fx_rem = compute_friction_circle_limits(inp, nominal_config, params)
 
     # 低速停车保护（<1.5 m/s）：解除联合附着下压以保证车辆可靠刹停
+    f_abs_cap = np.array([u_abs_max[i] * f_cap[i] for i in range(4)], dtype=float)
     if inp.speed_mps < params.abs_min_speed_mps:
         f_upper = f_cap_arr.copy()
-    else:
-        f_abs_cap = np.array([u_abs_max[i] * f_cap[i] for i in range(4)], dtype=float)
+        active_cap = None
+    elif constraint_mode == "none":
+        f_upper = np.minimum(f_cap_arr, f_abs_cap)
+        active_cap = None
+    elif constraint_mode == "mu_only":
+        active_cap = params.coord_friction_margin * d_grip
+        f_upper = np.minimum(np.minimum(f_cap_arr, f_abs_cap), active_cap)
+    elif constraint_mode == "ellipse":
+        active_cap = fx_rem
         f_upper = np.minimum(np.minimum(f_cap_arr, f_abs_cap), fx_rem)
+    else:
+        raise ValueError(f"未知 constraint_mode={constraint_mode!r}")
 
     # 2. 构造无量纲二次规划目标 J = wb*eb^2 + wM*eM^2 + wt*sum((f_i/D_i)^2)
     f_scale = max(float(np.sum(f_cap_arr)), 1000.0)
@@ -486,6 +538,16 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
     x0 = np.minimum(brake_demand * f_cap_arr, f_upper)
     f_opt, kkt_res = solve_box_qp_4(hessian, grad, np.zeros(4), f_upper, x0=x0)
 
+    # 统计 QP 解实际触及摩擦圆上限的轮数（与“结构性无独立叠加裁剪”区分）
+    fx_rem_sat_wheels = (
+        sum(
+            1 for i in range(4)
+            if active_cap is not None
+            and active_cap[i] < f_abs_cap[i] - 1.0
+            and f_opt[i] >= f_upper[i] - 1.0
+        )
+        if active_cap is not None else 0
+    )
     pressures = tuple(max(0.0, min(1.0, float(f_opt[i]) / max(f_cap[i], 1e-6))) for i in range(4))
     return {
         "pressures": pressures,
@@ -494,6 +556,7 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
         "d_grip": tuple(float(v) for v in d_grip),
         "fx_rem": tuple(float(v) for v in fx_rem),
         "conflict_wheels": 0,
+        "fx_rem_sat_wheels": fx_rem_sat_wheels,
         "abs_dyc_clipped_nm": 0.0,
         "kkt_residual": kkt_res,
     }
@@ -605,8 +668,8 @@ class CourseBrakingController:
             }
             return replace(command, wheel_brakes=self._held_pressures)
 
-        # 上层 DYC 仅对 C、D 启用（且二者调用完全相同的函数与状态更新）
-        if self.strategy in ("C", "D"):
+        # 上层 DYC 对 C/D 及其消融组完全同源启用
+        if self.strategy in ("C", "C_cap", "D", "D_no_ellipse", "D_mu_only"):
             mz_des, yaw_err, _, self._yaw_int = compute_dyc_desired_moment(
                 inp, r_ref, self._yaw_int, self._prev_beta_rad, eff_dt, self.params
             )
@@ -614,8 +677,8 @@ class CourseBrakingController:
             mz_des = 0.0
             yaw_err = r_ref - inp.r_radps
 
-        # 上层 ABS 对 B、C、D 启用（三者调用完全相同的滑移率限幅模块）
-        if self.strategy in ("B", "C", "D"):
+        # 上层 ABS 对 B/C/D 及其消融组完全同源启用
+        if self.strategy in ("B", "C", "C_cap", "D", "D_no_ellipse", "D_mu_only"):
             u_abs_max, abs_act, lam_ref = self.abs_limiter.step(inp.wheel_kappa, inp.speed_mps, inp.mu_est, eff_dt)
         else:
             u_abs_max = (1.0, 1.0, 1.0, 1.0)
@@ -623,8 +686,9 @@ class CourseBrakingController:
             lam_ref = self.abs_limiter.target_slip(inp.mu_est)
 
         self._prev_beta_rad = inp.beta_rad
+        d_grip_diag, fx_rem_diag = compute_friction_circle_limits(inp, self.nominal_config, self.params)
 
-        # 底层分配层：四组策略的唯一有意变量
+        # 底层分配层：各对照与消融组的唯一有意变量
         if self.strategy == "A":
             pressures = (brake_demand,) * 4
             f_cmd = tuple(brake_demand * cap for cap in f_cap)
@@ -632,7 +696,10 @@ class CourseBrakingController:
                 "pressures": pressures,
                 "f_cmd": f_cmd,
                 "f_upper": f_cap,
+                "d_grip": tuple(float(v) for v in d_grip_diag),
+                "fx_rem": tuple(float(v) for v in fx_rem_diag),
                 "conflict_wheels": 0,
+                "fx_rem_sat_wheels": 0,
                 "abs_dyc_clipped_nm": 0.0,
                 "kkt_residual": 0.0,
             }
@@ -643,15 +710,38 @@ class CourseBrakingController:
                 "pressures": pressures,
                 "f_cmd": f_cmd,
                 "f_upper": tuple(u_abs_max[i] * f_cap[i] for i in range(4)),
+                "d_grip": tuple(float(v) for v in d_grip_diag),
+                "fx_rem": tuple(float(v) for v in fx_rem_diag),
                 "conflict_wheels": 0,
+                "fx_rem_sat_wheels": 0,
                 "abs_dyc_clipped_nm": 0.0,
                 "kkt_residual": 0.0,
             }
         elif self.strategy == "C":
-            alloc = allocate_non_coordinated_c(brake_demand, mz_des, f_cap, lever_arms, u_abs_max)
+            alloc = allocate_non_coordinated_c(
+                brake_demand, mz_des, f_cap, lever_arms, u_abs_max,
+                d_grip=d_grip_diag, fx_rem=fx_rem_diag,
+            )
+        elif self.strategy == "C_cap":
+            cap_arr = None if inp.speed_mps < self.params.abs_min_speed_mps else fx_rem_diag
+            alloc = allocate_non_coordinated_c(
+                brake_demand, mz_des, f_cap, lever_arms, u_abs_max,
+                fx_cap_override=cap_arr, d_grip=d_grip_diag, fx_rem=fx_rem_diag,
+            )
+        elif self.strategy == "D_no_ellipse":
+            alloc = allocate_coordinated_d(
+                brake_demand, mz_des, inp, self.nominal_config, f_cap, lever_arms, u_abs_max,
+                self.params, constraint_mode="none",
+            )
+        elif self.strategy == "D_mu_only":
+            alloc = allocate_coordinated_d(
+                brake_demand, mz_des, inp, self.nominal_config, f_cap, lever_arms, u_abs_max,
+                self.params, constraint_mode="mu_only",
+            )
         else:
             alloc = allocate_coordinated_d(
-                brake_demand, mz_des, inp, self.nominal_config, f_cap, lever_arms, u_abs_max, self.params
+                brake_demand, mz_des, inp, self.nominal_config, f_cap, lever_arms, u_abs_max,
+                self.params, constraint_mode="ellipse",
             )
 
         self._held_pressures = alloc["pressures"]
@@ -677,10 +767,12 @@ class CourseBrakingController:
             "fb_alloc_N": fb_alloc,
             "abs_target_slip": lam_ref,
             "abs_dyc_conflict_wheels": alloc["conflict_wheels"],
+            "fx_rem_sat_wheels": alloc.get("fx_rem_sat_wheels", 0),
             "abs_dyc_clipped_nm": alloc["abs_dyc_clipped_nm"],
             "qp_kkt_residual": alloc["kkt_residual"],
             "updated_this_tick": True,
         }
+        d_grip_out = alloc.get("d_grip")
         fx_rem = alloc.get("fx_rem")
         for idx, w in enumerate(WHEELS):
             telem[f"u_abs_{w}"] = u_abs_max[idx]
@@ -690,6 +782,8 @@ class CourseBrakingController:
             telem[f"f_upper_{w}_N"] = alloc["f_upper"][idx]
             telem[f"fz_ctrl_{w}_N"] = inp.wheel_fz[idx]
             telem[f"fy_ctrl_{w}_N"] = inp.wheel_fy[idx]
+            if d_grip_out is not None:
+                telem[f"d_grip_{w}_N"] = d_grip_out[idx]
             if fx_rem is not None:
                 telem[f"fx_rem_{w}_N"] = fx_rem[idx]
         self._last_telemetry = telem

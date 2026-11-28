@@ -10,8 +10,9 @@
 - **Lab 线课程实施顺序**：
   - **P0（已完成并锁入本地提交 `3d133fe3`）**：项目定位收口、双车六项基础模型校核（区分内部一致性 / 独立解析理论 / 外部干地参照）与 `tire_substeps=1/2/4/8` 步长敏感性分析，详见 [COURSE-P0-VALIDATION.md](tasks/COURSE-P0-VALIDATION.md)。
   - **P1（已完成并锁入本地提交 `83512dfe`）**：弯道制动显式状态机（巡航挡位匹配、二阶极点配置闭环入弯、9 项可配置稳态判据、确定性初始态 SHA-256 校验、分级 `brake_demand`）、ISO 8855 坐标出口（含左/右转/制动真实物理方向测试）、有效车速区间($\ge 2\,\text{m/s}$)失稳指标与四类正交结果分类、双车及 GR86 300 ft 归因复测，详见 [COURSE-P1-PROTOCOL.md](tasks/COURSE-P1-PROTOCOL.md)。
-  - **P2（已完成，待用户审阅进入 P3）**：统一底盘控制器接口与 A/B/C/D 四组公平对照架构（共享 2-DOF 参考、DYC 与 ABS 上层，零隐藏底层干扰；严格隔离 `truth` vs `sensor_ekf` 反馈；6 组场景含同车 $\beta_{\text{brake}}$ 控制变量、120/60/40/20 Hz 控制周期敏感性与 EKF 对照全部跑通），详见 [COURSE-P2-CONTROLLERS.md](tasks/COURSE-P2-CONTROLLERS.md)。
-  - **P3（待 P2 确认后启动）**：无头批量实验、多工况指标统计、对照图表、全量保留失败/不可行/不利结果及最小参数失配实验。
+  - **P2（已完成并锁入本地提交 `b43018cc`）**：统一底盘控制器接口与 A/B/C/D 四组公平对照架构（共享 2-DOF 参考、DYC 与 ABS 上层，零隐藏底层干扰；严格隔离 `truth` vs `sensor_ekf` 反馈；6 组场景含同车 $\beta_{\text{brake}}$ 控制变量、120/60/40/20 Hz 控制周期敏感性与 EKF 对照全部跑通），详见 [COURSE-P2-CONTROLLERS.md](tasks/COURSE-P2-CONTROLLERS.md)。
+  - **P2.5（已完成，待用户审阅冻结参数后进入 P3）**：针对 4 组代表性标定工况完成 124 组单变量敏感性（$\eta$ 与 $w_M$）、五策略消融（`C / C_cap / D_no_ellipse / D_mu_only / D`）、Pareto 权衡散点、对称物理指标、指令-实际轮胎力解耦诊断与独立 `truth` vs `sensor_ekf` 对比，定位并验证了 P2 保守制动与外侧前轮削减机理，提出 P3 冻结参数建议（`η=0.98, w_M=0.5`）及标定集/正式评价集隔离方案，详见 [COURSE-P25-ABLATION.md](tasks/COURSE-P25-ABLATION.md)。
+  - **P3（待 P2.5 确认冻结方案后启动）**：无头批量实验、多工况指标统计、对照图表、全量保留失败/不可行/不利结果及最小参数失配实验。
 
 ## 历史恢复路线与已合入基线（至 `f0cda33f`）
 

@@ -476,6 +476,213 @@ def braking_phase_metrics(rows, snapshots, options, reason, *, brake_onset_tick=
     }
 
 
+def braking_control_diagnostics(iso_samples, controller_trace, nominal_config, *,
+                                onset_tick: int | None, valid_min_speed_mps: float = 2.0) -> dict:
+    """统计正式制动段对称物理与控制跟踪指标（同时面向 A/B/C/D 及消融组，区分指令解与实际轮胎输出）。
+
+    说明：不同策略制动时长不同，本函数同时输出累计时长（s）与时长归一化占比/均方根（ratio/RMSE），
+    并在口径上将“后级独立限压冲突”与“摩擦圆约束饱和 / ABS 滑移干预 / 实际力跟踪误差”分开记账。
+    """
+    from chassis_controllers import wheel_yaw_lever_arms_iso
+    from vehicle_steering import wheel_angles
+
+    if onset_tick is None or onset_tick >= len(iso_samples) - 1:
+        return {"available": False}
+
+    b_iso = iso_samples[onset_tick + 1 :]
+    b_tr = controller_trace[onset_tick + 1 :] if controller_trace is not None else [None] * len(b_iso)
+    n_total = min(len(b_iso), len(b_tr))
+    if n_total == 0:
+        return {"available": False}
+
+    dt_step = (
+        float(iso_samples[onset_tick + 1]["time_s"]) - float(iso_samples[onset_tick]["time_s"])
+        if onset_tick + 1 < len(iso_samples) else 1.0 / 120.0
+    )
+    t_tot = float(nominal_config.brake_torque)
+    front_s = float(nominal_config.front_brake_share)
+    rear_s = 1.0 - front_s
+    wheel_t_max = (0.5 * t_tot * front_s, 0.5 * t_tot * front_s, 0.5 * t_tot * rear_s, 0.5 * t_tot * rear_s)
+
+    conflict_ticks = 0
+    fx_rem_sat_ticks = 0
+    abs_active_ticks = 0
+    any_sat_ticks = 0
+    slip_exceed_target_ticks = 0
+    slip_over_20_ticks = 0
+    valid_ticks = 0
+
+    fb_des_list = []
+    fb_alloc_list = []
+    fx_act_list = []
+    fb_cmd_err_sq = []
+    fx_act_vs_des_sq = []
+    fx_act_vs_cmd_sq = []
+    mz_des_sq = []
+    mz_alloc_err_sq = []
+    mz_act_err_sq = []
+    mz_gap_sq = []
+    util_vals = []
+    max_brake_slip = 0.0
+    clipped_nm_vals = []
+    fy_est_err_f_sq = []
+    fy_est_err_r_sq = []
+
+    act_torques_seq = []
+    cmd_pressures_seq = []
+
+    for i in range(n_total):
+        s = b_iso[i]
+        tr = b_tr[i]
+        if not isinstance(tr, dict):
+            continue
+        v_h = float(s["horizontal_speed_mps"])
+        # 实际制动执行器力矩与指令压力序列（全制动段用于转矩变化率统计）
+        cur_t = tuple(float(s[f"pressure_{w}"]) * wheel_t_max[idx] for idx, w in enumerate(WHEELS))
+        cur_p_cmd = tuple(float(tr.get(f"p_cmd_{w}", s[f"pressure_{w}"])) for w in WHEELS)
+        act_torques_seq.append(cur_t)
+        cmd_pressures_seq.append(cur_p_cmd)
+
+        if tr.get("abs_dyc_conflict_wheels", 0) > 0:
+            conflict_ticks += 1
+        if tr.get("fx_rem_sat_wheels", 0) > 0:
+            fx_rem_sat_ticks += 1
+        if any(bool(tr.get(f"abs_act_{w}", False)) for w in WHEELS):
+            abs_active_ticks += 1
+        if tr.get("abs_dyc_conflict_wheels", 0) > 0 or tr.get("fx_rem_sat_wheels", 0) > 0:
+            any_sat_ticks += 1
+        clipped_nm_vals.append(float(tr.get("abs_dyc_clipped_nm", 0.0)))
+
+        if v_h < valid_min_speed_mps:
+            continue
+        valid_ticks += 1
+
+        # 由 ISO 中心前轮转角还原四轮 ISO 转角并计算实际轮胎纵向力与实际差动横摆力矩
+        ack_cd = wheel_angles(-float(s["delta_deg"]), nominal_config)
+        steer_iso = (math.radians(-ack_cd[0]), math.radians(-ack_cd[1]), 0.0, 0.0)
+        lever_arms = wheel_yaw_lever_arms_iso(nominal_config, steer_iso)
+
+        fx_act_w = tuple(-float(s[f"fx_{w}_N"]) for w in WHEELS)
+        fx_act_tot = sum(fx_act_w[idx] * math.cos(steer_iso[idx]) for idx in range(4))
+        mz_fx_act = sum(lever_arms[idx] * fx_act_w[idx] for idx in range(4))
+
+        fb_des = float(tr.get("fb_des_N", 0.0))
+        fb_alloc = float(tr.get("fb_alloc_N", 0.0))
+        mz_des = float(tr.get("mz_des_nm", 0.0))
+        mz_alloc = float(tr.get("mz_alloc_nm", 0.0))
+
+        fb_des_list.append(fb_des)
+        fb_alloc_list.append(fb_alloc)
+        fx_act_list.append(fx_act_tot)
+        fb_cmd_err_sq.append((fb_alloc - fb_des) ** 2)
+        fx_act_vs_des_sq.append((fx_act_tot - fb_des) ** 2)
+        fx_act_vs_cmd_sq.append((fx_act_tot - fb_alloc) ** 2)
+
+        mz_des_sq.append(mz_des ** 2)
+        mz_alloc_err_sq.append((mz_alloc - mz_des) ** 2)
+        mz_act_err_sq.append((mz_fx_act - mz_des) ** 2)
+        mz_gap_sq.append((mz_fx_act - mz_alloc) ** 2)
+
+        lam_ref = float(tr.get("abs_target_slip", 0.12))
+        kappas = [s.get(f"kappa_{w}") for w in WHEELS]
+        slips = [max(0.0, -float(k)) for k in kappas if k is not None]
+        if slips:
+            step_max_slip = max(slips)
+            max_brake_slip = max(max_brake_slip, step_max_slip)
+            if step_max_slip > lam_ref + 0.015:
+                slip_exceed_target_ticks += 1
+            if step_max_slip > 0.20:
+                slip_over_20_ticks += 1
+
+        for idx, w in enumerate(WHEELS):
+            u_val = s.get(f"utilization_{w}")
+            if u_val is not None:
+                util_vals.append(float(u_val))
+            fy_ctrl = tr.get(f"fy_ctrl_{w}_N")
+            if fy_ctrl is not None:
+                # controller_trace[k] 由 tick k-1 快照输入计算，故与前一拍真实 Fy 严格同拍对齐
+                prev_s = iso_samples[onset_tick + i]
+                err_sq = (float(fy_ctrl) - float(prev_s[f"fy_{w}_N"])) ** 2
+                if idx < 2:
+                    fy_est_err_f_sq.append(err_sq)
+                else:
+                    fy_est_err_r_sq.append(err_sq)
+
+    # 制动转矩与指令压力变化量（同时给总变差与时长归一化变化率 RMS）
+    torque_tv = 0.0
+    torque_rate_sq = []
+    cmd_rate_sq = []
+    for prev_t, cur_t in pairwise(act_torques_seq):
+        for a, b in zip(prev_t, cur_t, strict=True):
+            torque_tv += abs(b - a)
+            torque_rate_sq.append(((b - a) / dt_step) ** 2)
+    for prev_p, cur_p in pairwise(cmd_pressures_seq):
+        for a, b in zip(prev_p, cur_p, strict=True):
+            cmd_rate_sq.append(((b - a) / dt_step) ** 2)
+
+    def _rmse(sq_list):
+        return math.sqrt(sum(sq_list) / len(sq_list)) if sq_list else None
+
+    total_dur = len(act_torques_seq) * dt_step
+    valid_dur = valid_ticks * dt_step
+    n_counted = max(len(act_torques_seq), 1)
+    n_valid = max(valid_ticks, 1)
+
+    return {
+        "available": True,
+        "braking_ticks": len(act_torques_seq),
+        "braking_duration_s": total_dur,
+        "valid_speed_ticks": valid_ticks,
+        "valid_speed_duration_s": valid_dur,
+        "valid_min_speed_mps": valid_min_speed_mps,
+        # 冲突与饱和指标（区分独立限压裁剪与摩擦圆上限饱和）
+        "abs_dyc_conflict_ticks": conflict_ticks,
+        "abs_dyc_conflict_duration_s": conflict_ticks * dt_step,
+        "abs_dyc_conflict_ratio": conflict_ticks / n_counted,
+        "mean_abs_dyc_clipped_nm": (sum(clipped_nm_vals) / len(clipped_nm_vals)) if clipped_nm_vals else 0.0,
+        "fx_rem_sat_ticks": fx_rem_sat_ticks,
+        "fx_rem_sat_duration_s": fx_rem_sat_ticks * dt_step,
+        "fx_rem_sat_ratio": fx_rem_sat_ticks / n_counted,
+        "abs_active_ticks": abs_active_ticks,
+        "abs_active_duration_s": abs_active_ticks * dt_step,
+        "abs_active_ratio": abs_active_ticks / n_counted,
+        "any_constraint_sat_ratio": any_sat_ticks / n_counted,
+        # 总制动力跟踪（指令解 vs 实际轮胎输出，v >= valid_min_speed_mps）
+        "fb_des_mean_N": (sum(fb_des_list) / len(fb_des_list)) if fb_des_list else None,
+        "fb_alloc_mean_N": (sum(fb_alloc_list) / len(fb_alloc_list)) if fb_alloc_list else None,
+        "fx_actual_mean_N": (sum(fx_act_list) / len(fx_act_list)) if fx_act_list else None,
+        "fb_cmd_deficit_mean_N": (
+            (sum(fb_des_list) - sum(fb_alloc_list)) / len(fb_des_list) if fb_des_list else None
+        ),
+        "fx_actual_deficit_mean_N": (
+            (sum(fb_des_list) - sum(fx_act_list)) / len(fb_des_list) if fb_des_list else None
+        ),
+        "fb_cmd_rmse_N": _rmse(fb_cmd_err_sq),
+        "fx_actual_vs_des_rmse_N": _rmse(fx_act_vs_des_sq),
+        "fx_actual_vs_cmd_rmse_N": _rmse(fx_act_vs_cmd_sq),
+        # 横摆力矩跟踪（期望 vs QP/分配指令 vs 实际轮胎差动纵向力矩）
+        "mz_des_rms_nm": _rmse(mz_des_sq),
+        "mz_alloc_err_rmse_nm": _rmse(mz_alloc_err_sq),
+        "mz_fx_actual_err_rmse_nm": _rmse(mz_act_err_sq),
+        "mz_alloc_vs_actual_rmse_nm": _rmse(mz_gap_sq),
+        # 滑移率超限与实际摩擦圆利用率
+        "slip_exceed_target_duration_s": slip_exceed_target_ticks * dt_step,
+        "slip_exceed_target_ratio": slip_exceed_target_ticks / n_valid,
+        "slip_over_20pct_duration_s": slip_over_20_ticks * dt_step,
+        "slip_over_20pct_ratio": slip_over_20_ticks / n_valid,
+        "max_brake_slip_valid": max_brake_slip,
+        "mean_actual_utilization": (sum(util_vals) / len(util_vals)) if util_vals else None,
+        "peak_actual_utilization": max(util_vals) if util_vals else None,
+        # 制动转矩/指令波动（总变差与时长归一化变化率 RMS）
+        "brake_torque_tv_total_nm": torque_tv,
+        "brake_torque_rate_rms_nmps": _rmse(torque_rate_sq),
+        "cmd_pressure_rate_rms_per_s": _rmse(cmd_rate_sq),
+        # 侧向力输入误差（truth 模式约 0，sensor_ekf 量化轮荷比例估算假设的前/后轴误差）
+        "fy_input_front_rmse_N": _rmse(fy_est_err_f_sq),
+        "fy_input_rear_rmse_N": _rmse(fy_est_err_r_sq),
+    }
+
+
 def ride_analysis(rows, snapshots, options, reason):
     """单侧凸起的未加权运动与接地描述，不用ISO座椅舒适等级解释质心RMS。"""
     definitions = (("ride.body_rms","簧上垂向RMS","m/s²"),

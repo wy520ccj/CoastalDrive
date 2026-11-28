@@ -14,8 +14,9 @@ from chassis_controllers import (
     wheel_brake_capacities,
 )
 from chassis_observer import ChassisEstimate
+from course_coordinates import samples_to_iso
 from lab_experiment import LabExperiment, LabOptions
-from lab_metrics import braking_phase_metrics
+from lab_metrics import braking_control_diagnostics, braking_phase_metrics
 from vehicle_designs import vehicle_design
 from vehicle_state import FIXED_DT, VehicleCommand
 
@@ -207,3 +208,71 @@ def test_abcd_share_identical_onset_state_and_control_period_zoh_works():
         assert braking_trace[0]["control_hz"] == pytest.approx(40.0)
     finally:
         run_40.close()
+
+
+def test_p25_ablation_variants_share_upper_layer_and_diagnostics_report_physical_metrics():
+    """验证 P2.5 消融变体 C_cap / D_no_ellipse / D_mu_only 与 C/D 共享完全同源上层及对称物理指标。"""
+    opts = LabOptions(
+        maneuver="steady_cornering_braking",
+        speed_kph=60.0,
+        radius_m=80.0,
+        friction=0.6,
+        brake_demand=1.0,
+        duration=6.0,
+        abs_enabled=False,
+        esc_enabled=False,
+    )
+    # 1. 同快照上层一致性校验
+    probe = LabExperiment(opts, controller=make_course_controller("C"))
+    try:
+        while not probe.done and probe.brake_onset_tick is None:
+            probe.step()
+        for _ in range(30):
+            if not probe.done:
+                probe.step()
+        snap0 = probe.snapshots[probe.brake_onset_tick]
+        snap_mid = probe.snapshots[-1]
+        cfg = probe.config
+    finally:
+        probe.close()
+
+    params = ControllerParams(coord_friction_margin=0.95)
+    ctrls = {s: CourseBrakingController(s, params) for s in ("C", "C_cap", "D_no_ellipse", "D_mu_only", "D")}
+    cmd = VehicleCommand(steering=snap_mid.player.steering, brake=1.0, gear=0, clutch=0.0)
+    telems = {}
+    for s, c in ctrls.items():
+        c.reset(cfg, opts, snap0)
+        c.compute(snap_mid, cmd, 0.25, FIXED_DT)
+        telems[s] = c.telemetry()
+
+    ref_t = telems["C"]
+    for s in ("C_cap", "D_no_ellipse", "D_mu_only", "D"):
+        assert telems[s]["r_ref_radps"] == ref_t["r_ref_radps"]
+        assert telems[s]["mz_des_nm"] == ref_t["mz_des_nm"]
+        assert telems[s]["abs_target_slip"] == ref_t["abs_target_slip"]
+        for w in ("fl", "fr", "rl", "rr"):
+            assert telems[s][f"u_abs_{w}"] == ref_t[f"u_abs_{w}"]
+            assert telems[s][f"fx_rem_{w}_N"] == pytest.approx(ref_t[f"fx_rem_{w}_N"], rel=1e-12)
+        # C_cap 与 D 必须严格服从摩擦圆上限
+        if s in ("C_cap", "D"):
+            for w in ("fl", "fr", "rl", "rr"):
+                assert telems[s][f"f_cmd_{w}_N"] <= telems[s][f"fx_rem_{w}_N"] + 1e-6
+
+    # 2. 对称物理诊断指标计算校验
+    run_d = LabExperiment(opts, controller=make_course_controller("D", params=params))
+    try:
+        while not run_d.done:
+            run_d.step()
+        assert run_d.reason == "stopped"
+        iso = samples_to_iso(run_d.samples)
+        diag = braking_control_diagnostics(iso, run_d.controller_trace, run_d.nominal_config,
+                                           onset_tick=run_d.brake_onset_tick)
+        assert diag["available"] is True
+        assert diag["fx_actual_mean_N"] > 0.0
+        assert diag["fx_actual_vs_cmd_rmse_N"] >= 0.0
+        assert diag["mz_fx_actual_err_rmse_nm"] >= 0.0
+        assert diag["brake_torque_rate_rms_nmps"] > 0.0
+        assert 0.0 <= diag["fx_rem_sat_ratio"] <= 1.0
+        assert diag["fy_input_front_rmse_N"] == pytest.approx(0.0, abs=1e-6)
+    finally:
+        run_d.close()
