@@ -1,0 +1,705 @@
+"""课程 P2：统一底盘控制器接口与 A/B/C/D 四组公平对照架构（全量 ISO 8855 口径）。
+
+设计铁律：
+1. A（常规制动）、B（单独 ABS）、C（非协调 ABS+DYC）、D（协调 ABS–DYC）共享完全一致的
+   上层 2-DOF 参考模型（带附着极限）、上层 DYC 横摆力矩求算器、上层 ABS 滑移率限幅器与参数，
+   且均经由同一四轮执行器滞后（Brakes）作用，底层原生 ABS/ESC/TCS 全部强制关闭。
+2. C 与 D 的唯一有意差异在底层制动力分配层：
+   - C：基于最小范数力臂对称叠加 DYC 差分制动力至驾驶员基础制动力，再由单轮 ABS 独立限幅
+        （不感知各轮剩余联合附着能力，也不故意削弱其增益或保护逻辑）；
+   - D：结合各轮垂向载荷 Fz、侧向力需求 Fy 与联合附着摩擦圆剩余纵向能力 |Fx|_max 及共享 ABS 上限，
+        通过 4 维箱式约束二次规划（QP）协调分配四轮制动力。
+3. 明确隔离 feedback_source="truth"（理想仿真真值假设，不代表实车可直接测量）与
+   feedback_source="sensor_ekf"（仅读 EKF 估计运动量、轮速编码器与标称参数，严禁偷读真实 Fz/Fy/μ）。
+4. 支持可配置控制更新周期（control_step_multiple，默认 1 对应 120 Hz），便于开展控制周期敏感性验收。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from course_coordinates import cd_steer_deg_to_iso
+from tire_properties import tire_grip, tire_stiffness
+from vehicle_state import VehicleCommand
+from vehicle_steering import wheel_angles
+
+G = 9.81
+WHEELS = ("fl", "fr", "rl", "rr")
+VALID_STRATEGIES = ("A", "B", "C", "D")
+
+
+@dataclass(frozen=True)
+class ControllerParams:
+    """四组对照共享控制器参数（C 与 D 上层完全同源）。"""
+
+    # 2-DOF 参考模型附着极限安全裕度 |r_ref| <= eta * mu * g / u
+    yaw_adhesion_margin: float = 0.85
+
+    # 上层 DYC 横摆力矩控制参数（C 与 D 共享）
+    dyc_min_speed_mps: float = 2.0
+    yaw_kp: float = 4200.0
+    yaw_ki: float = 800.0
+    yaw_int_limit: float = 0.35
+    beta_deadband_deg: float = 2.0
+    beta_kp: float = 5500.0
+    beta_kd: float = 1200.0
+    max_yaw_moment_nm: float = 6500.0
+
+    # 上层 ABS 滑移率控制参数（B、C、D 共享）
+    abs_min_speed_mps: float = 1.5
+    abs_fixed_target_slip: float | None = None
+    abs_slip_mu_slope: float = 0.16
+    abs_slip_min: float = 0.06
+    abs_slip_max: float = 0.14
+    abs_hysteresis: float = 0.015
+    abs_release_rate: float = 18.0
+    abs_apply_rate: float = 6.0
+    abs_slip_gain: float = 22.0
+
+    # D 组联合附着协调分配权重（对应规划第 5.4 节目标函数 J）
+    coord_friction_margin: float = 0.92
+    weight_brake: float = 1.0
+    weight_yaw: float = 14.0
+    weight_yaw_high_risk: float = 36.0
+    weight_util: float = 0.02
+
+    # 控制周期倍率（1 -> 120 Hz / 8.33 ms；2 -> 60 Hz；3 -> 40 Hz；6 -> 20 Hz）
+    control_step_multiple: int = 1
+
+    def __post_init__(self):
+        if not isinstance(self.control_step_multiple, int) or self.control_step_multiple < 1:
+            raise ValueError("control_step_multiple 须为正整数")
+        if not 0.1 <= self.yaw_adhesion_margin <= 1.0:
+            raise ValueError("yaw_adhesion_margin 须在 [0.1, 1.0]")
+
+
+DEFAULT_CONTROLLER_PARAMS = ControllerParams()
+
+
+@dataclass(frozen=True)
+class ControllerInput:
+    """统一 ISO 8855 口径控制器输入包（+X 前，+Y 左，左转 delta/r/ay/beta > 0）。"""
+
+    feedback_source: str
+    uses_ideal_tire_force_truth: bool
+    u_mps: float
+    v_mps: float
+    speed_mps: float
+    r_radps: float
+    beta_rad: float
+    ax_mps2: float
+    ay_mps2: float
+    delta_rad: float
+    mu_est: float
+    wheel_omega: tuple[float, float, float, float]
+    wheel_kappa: tuple[float, float, float, float]
+    wheel_fz: tuple[float, float, float, float]
+    wheel_fy: tuple[float, float, float, float]
+    wheel_steer_rad: tuple[float, float, float, float]
+
+
+def wheel_positions_iso(config) -> tuple[tuple[float, float], ...]:
+    """返回四轮（FL, FR, RL, RR）在 ISO 车身系下的平面坐标 (x_i, y_i)（+X 前，+Y 左）。"""
+    L = float(config.wheelbase)
+    b = L * float(config.front_weight_share)
+    a = L - b
+    tf, tr = config.wheel_track_widths
+    return (
+        (a, 0.5 * tf),
+        (a, -0.5 * tf),
+        (-b, 0.5 * tr),
+        (-b, -0.5 * tr),
+    )
+
+
+def wheel_brake_capacities(config) -> tuple[float, float, float, float]:
+    """标称配置下四轮最大制动地面力容量 f_cap,i = T_b * share / (2 * R_w) (N)。"""
+    r_w = float(config.wheel_radius)
+    t_tot = float(config.brake_torque)
+    front_s = float(config.front_brake_share)
+    rear_s = 1.0 - front_s
+    f_front = t_tot * front_s / (2.0 * r_w)
+    f_rear = t_tot * rear_s / (2.0 * r_w)
+    return (f_front, f_front, f_rear, f_rear)
+
+
+def wheel_yaw_lever_arms_iso(config, wheel_steer_rad: tuple[float, float, float, float]) -> tuple[float, ...]:
+    """计算四轮制动力幅值 f_i >= 0 对质心的 ISO 横摆力臂 c_M,i = y_i cos(δ_i) - x_i sin(δ_i)。
+
+    直行 δ=0 时：左轮 y_i > 0 -> c_M > 0（左轮制动产生逆时针左转横摆力矩 +Mz），
+    右轮 y_i < 0 -> c_M < 0（右轮制动产生顺时针右转横摆力矩 -Mz）。
+    """
+    positions = wheel_positions_iso(config)
+    return tuple(
+        y * math.cos(d) - x * math.sin(d)
+        for (x, y), d in zip(positions, wheel_steer_rad, strict=True)
+    )
+
+
+def estimate_normal_loads_iso(ax_mps2: float, ay_iso_mps2: float, config) -> tuple[float, float, float, float]:
+    """基于标称参数与纵/横向加速度准静态估算四轮垂向载荷 Fz（ISO 口径：ay_iso > 0 为左转）。"""
+    m = float(config.mass)
+    L = float(config.wheelbase)
+    hg = float(config.center_of_mass_height)
+    tf, tr = config.wheel_track_widths
+    ks = config.suspension_spring_rates
+    karb = config.suspension_antiroll_rates
+    k_phi_f = (ks[0] + ks[1] + 4.0 * karb[0]) * ((0.5 * tf) ** 2)
+    k_phi_r = (ks[2] + ks[3] + 4.0 * karb[1]) * ((0.5 * tr) ** 2)
+    roll_f = k_phi_f / max(k_phi_f + k_phi_r, 1.0)
+
+    total_w = m * G
+    fz_front = max(0.0, min(total_w, total_w * float(config.front_weight_share) - m * hg * ax_mps2 / L))
+    fz_rear = total_w - fz_front
+    # 左转 ay_iso > 0 时右侧为外侧（增载），左侧为内侧（减载）
+    df = m * hg * ay_iso_mps2 * roll_f / tf
+    dr = m * hg * ay_iso_mps2 * (1.0 - roll_f) / tr
+    return (
+        max(0.0, 0.5 * fz_front - df),  # FL
+        max(0.0, 0.5 * fz_front + df),  # FR
+        max(0.0, 0.5 * fz_rear - dr),   # RL
+        max(0.0, 0.5 * fz_rear + dr),   # RR
+    )
+
+
+def extract_controller_input(snapshot, nominal_config, *, feedback_source: str = "truth",
+                             estimate=None) -> ControllerInput:
+    """将仿真快照或 EKF 估计转换为统一 ISO 8855 控制器输入，严防 sensor_ekf 模式偷读真值。"""
+    player = snapshot.player
+    if feedback_source == "sensor_ekf":
+        if estimate is None:
+            # 退化到已适配快照中可观测的车身运动学量 + 轮速编码器，仍严禁读真值 Fz/Fy/road_friction
+            u_mps = float(player.speed)
+            beta_cd = float(player.dynamics.sideslip) if abs(u_mps) > 1.0 else 0.0
+            beta_rad = -math.radians(beta_cd)
+            v_mps = abs(u_mps) * math.tan(beta_rad)
+            r_radps = float(player.dynamics.yaw_rate)
+            ax_mps2 = float(player.acceleration)
+            ay_mps2 = -float(player.lateral_acceleration)
+            mu_est = float(nominal_config.road_friction)
+        else:
+            u_mps = float(estimate.vx_mps)
+            v_mps = -float(estimate.vy_right_mps)
+            r_radps = float(estimate.yaw_rate_radps)
+            beta_rad = -math.radians(float(estimate.sideslip_deg))
+            ax_mps2 = float(estimate.ax_mps2)
+            ay_mps2 = -float(estimate.ay_right_mps2)
+            mu_est = float(estimate.mu_est)
+
+        speed_mps = math.hypot(u_mps, v_mps)
+        delta_iso_deg = cd_steer_deg_to_iso(player.steering)
+        delta_rad = math.radians(delta_iso_deg)
+        ack_cd = wheel_angles(player.steering, nominal_config)
+        steer_iso = (math.radians(-ack_cd[0]), math.radians(-ack_cd[1]), 0.0, 0.0)
+        omegas = tuple(float(w.relative_omega) for w in player.wheel_dynamics)
+        fz_hat = estimate_normal_loads_iso(ax_mps2, ay_mps2, nominal_config)
+        positions = wheel_positions_iso(nominal_config)
+        r_w = float(nominal_config.wheel_radius)
+        v_min = float(nominal_config.slip_speed)
+        total_fz_hat = max(sum(fz_hat), 1.0)
+        total_fy_est = float(nominal_config.mass) * ay_mps2
+
+        kappas_hat = []
+        fys_hat = []
+        for idx, ((x_i, y_i), d_i) in enumerate(zip(positions, steer_iso, strict=True)):
+            vx_b = u_mps - r_radps * y_i
+            vy_b = v_mps + r_radps * x_i
+            c_d, s_d = math.cos(d_i), math.sin(d_i)
+            vx_w = vx_b * c_d + vy_b * s_d
+            denom = max(abs(vx_w), v_min)
+            kappa_i = max(-1.0, min(1.0, (r_w * omegas[idx] - vx_w) / denom))
+            kappas_hat.append(kappa_i)
+            # 由 IMU 横向加速度按估算垂向载荷比例分配估算各轮侧向力（避免放大 EKF 侧偏角噪声），并受附着圆限幅
+            d_cap = tire_grip(fz_hat[idx], max(0.1, mu_est), nominal_config)
+            fy_i = total_fy_est * (fz_hat[idx] / total_fz_hat)
+            fys_hat.append(max(-0.85 * d_cap, min(0.85 * d_cap, fy_i)))
+
+        return ControllerInput(
+            feedback_source="sensor_ekf",
+            uses_ideal_tire_force_truth=False,
+            u_mps=u_mps,
+            v_mps=v_mps,
+            speed_mps=speed_mps,
+            r_radps=r_radps,
+            beta_rad=beta_rad,
+            ax_mps2=ax_mps2,
+            ay_mps2=ay_mps2,
+            delta_rad=delta_rad,
+            mu_est=mu_est,
+            wheel_omega=omegas,
+            wheel_kappa=tuple(kappas_hat),
+            wheel_fz=fz_hat,
+            wheel_fy=tuple(fys_hat),
+            wheel_steer_rad=steer_iso,
+        )
+
+    # feedback_source == "truth"（显式标记为理想仿真真值反馈假设，便于机理分析，不代表实车可直接测量）
+    u_mps = float(player.speed)
+    speed_mps = math.hypot(*player.velocity[:2])
+    beta_cd_deg = float(player.dynamics.sideslip) if speed_mps > 1.0 else 0.0
+    beta_rad = -math.radians(beta_cd_deg)
+    v_mps = abs(u_mps) * math.tan(beta_rad) if speed_mps > 1.0 else 0.0
+    r_radps = float(player.dynamics.yaw_rate)
+    ax_mps2 = float(player.acceleration)
+    ay_mps2 = -float(player.lateral_acceleration)
+    delta_rad = math.radians(cd_steer_deg_to_iso(player.steering))
+    mu_nom = float(nominal_config.road_friction)
+
+    omegas = tuple(float(w.omega) for w in player.wheel_dynamics)
+    kappas = tuple(0.0 if w.kappa is None else float(w.kappa) for w in player.wheel_dynamics)
+    fzs = tuple(max(0.0, float(c.normal_load)) for c in player.wheel_contacts)
+    fys = tuple(-float(w.fy) for w in player.wheel_dynamics)
+    steer_iso = tuple(math.radians(-float(w.steering)) for w in player.wheel_dynamics)
+    return ControllerInput(
+        feedback_source="truth",
+        uses_ideal_tire_force_truth=True,
+        u_mps=u_mps,
+        v_mps=v_mps,
+        speed_mps=speed_mps,
+        r_radps=r_radps,
+        beta_rad=beta_rad,
+        ax_mps2=ax_mps2,
+        ay_mps2=ay_mps2,
+        delta_rad=delta_rad,
+        mu_est=mu_nom,
+        wheel_omega=omegas,
+        wheel_kappa=kappas,
+        wheel_fz=fzs,
+        wheel_fy=fys,
+        wheel_steer_rad=steer_iso,
+    )
+
+
+def compute_2dof_reference(inp: ControllerInput, nominal_config,
+                           params: ControllerParams = DEFAULT_CONTROLLER_PARAMS) -> tuple[float, float, float]:
+    """二自由度线性单轨参考横摆角速度模型（带路面附着极限饱和）。
+
+    返回 (r_ref, r_linear, r_max)（单位 rad/s，ISO 左转为正）。
+    """
+    m = float(nominal_config.mass)
+    L = float(nominal_config.wheelbase)
+    b = L * float(nominal_config.front_weight_share)
+    a = L - b
+    fz_f0 = 0.5 * m * G * (b / L)
+    fz_r0 = 0.5 * m * G * (a / L)
+    _, cy_f = tire_stiffness(fz_f0, nominal_config)
+    rear_cfg = replace(nominal_config, lateral_stiffness=nominal_config.rear_lateral_stiffness)
+    _, cy_r = tire_stiffness(fz_r0, rear_cfg)
+    cf = max(1.0, 2.0 * cy_f)
+    cr = max(1.0, 2.0 * cy_r)
+    k_understeer = (m / L) * (b / cf - a / cr)
+
+    u = max(0.0, inp.u_mps)
+    denom = max(0.25 * L, L + k_understeer * u * u)
+    r_lin = (u / denom) * inp.delta_rad
+    r_max = params.yaw_adhesion_margin * max(0.1, inp.mu_est) * G / max(u, 1.0)
+    r_ref = max(-r_max, min(r_max, r_lin))
+    return r_ref, r_lin, r_max
+
+
+def compute_dyc_desired_moment(inp: ControllerInput, r_ref: float, yaw_int: float,
+                               prev_beta_rad: float, dt: float,
+                               params: ControllerParams = DEFAULT_CONTROLLER_PARAMS) -> tuple[float, float, float, float]:
+    """C 组与 D 组完全共享的上层 DYC 期望附加横摆力矩计算（ISO：+Mz 为逆时针左转）。"""
+    yaw_err = r_ref - inp.r_radps
+    beta_db = math.radians(params.beta_deadband_deg)
+    beta_ex = math.copysign(max(0.0, abs(inp.beta_rad) - beta_db), inp.beta_rad)
+    beta_dot = (inp.beta_rad - prev_beta_rad) / max(dt, 1e-6)
+
+    if inp.speed_mps < params.dyc_min_speed_mps:
+        return 0.0, yaw_err, beta_ex, 0.0
+
+    cand_int = max(-params.yaw_int_limit, min(params.yaw_int_limit, yaw_int + yaw_err * dt))
+    raw_mz = (
+        params.yaw_kp * yaw_err
+        + params.yaw_ki * cand_int
+        + params.beta_kp * beta_ex
+        + params.beta_kd * (beta_dot if abs(inp.beta_rad) > beta_db else 0.0)
+    )
+    clamped_mz = max(-params.max_yaw_moment_nm, min(params.max_yaw_moment_nm, raw_mz))
+    # 抗饱和：已达力矩上限且误差继续推向饱和方向时冻结积分
+    if abs(raw_mz) > params.max_yaw_moment_nm and yaw_err * raw_mz > 0.0:
+        new_int = yaw_int
+    else:
+        new_int = cand_int
+    return clamped_mz, yaw_err, beta_ex, new_int
+
+
+class ABSSlipLimiter:
+    """B、C、D 三组完全共享的滑移率防抱死上层限幅模块。"""
+
+    def __init__(self, params: ControllerParams = DEFAULT_CONTROLLER_PARAMS):
+        self.params = params
+        self.caps = [1.0, 1.0, 1.0, 1.0]
+        self.active = [False, False, False, False]
+
+    def reset(self):
+        self.caps = [1.0, 1.0, 1.0, 1.0]
+        self.active = [False, False, False, False]
+
+    def target_slip(self, mu_est: float) -> float:
+        p = self.params
+        if p.abs_fixed_target_slip is not None:
+            return float(p.abs_fixed_target_slip)
+        return max(p.abs_slip_min, min(p.abs_slip_max, p.abs_slip_mu_slope * max(0.1, mu_est)))
+
+    def step(self, kappas: tuple[float, float, float, float], speed_mps: float,
+             mu_est: float, dt: float) -> tuple[tuple[float, ...], tuple[bool, ...], float]:
+        p = self.params
+        lam_ref = self.target_slip(mu_est)
+        if speed_mps < p.abs_min_speed_mps:
+            self.caps = [1.0, 1.0, 1.0, 1.0]
+            self.active = [False, False, False, False]
+            return tuple(self.caps), tuple(self.active), lam_ref
+
+        for i in range(4):
+            # 制动滑移率 λ = -κ（正值表示车轮慢于车身）
+            lam = max(0.0, -float(kappas[i]))
+            if lam > lam_ref + p.abs_hysteresis:
+                err = lam - lam_ref
+                drop = (p.abs_release_rate + p.abs_slip_gain * err) * dt
+                self.caps[i] = max(0.0, self.caps[i] - drop)
+                self.active[i] = True
+            elif lam < lam_ref - p.abs_hysteresis:
+                self.caps[i] = min(1.0, self.caps[i] + p.abs_apply_rate * dt)
+                if self.caps[i] >= 0.999:
+                    self.active[i] = False
+        return tuple(self.caps), tuple(self.active), lam_ref
+
+
+def solve_box_qp_4(hessian: np.ndarray, grad: np.ndarray,
+                   lower: np.ndarray, upper: np.ndarray,
+                   x0: np.ndarray | None = None, max_iter: int = 40) -> tuple[np.ndarray, float]:
+    """求解 4 维严格凸箱式约束二次规划：min 0.5 x^T H x + g^T x, s.t. l <= x <= u。
+
+    采用无外部依赖的确定性投影坐标/有效集精化，对 4 维正定问题精确收敛至 KKT 残差 < 1e-9。
+    """
+    x = np.clip(np.zeros(4) if x0 is None else np.array(x0, dtype=float), lower, upper)
+    diag = np.maximum(np.diag(hessian), 1e-12)
+    for _ in range(max_iter):
+        prev = x.copy()
+        # 高斯-赛德尔投影步（单调下降、天然保箱式约束）
+        for i in range(4):
+            if upper[i] <= lower[i] + 1e-12:
+                x[i] = lower[i]
+                continue
+            r_i = float(hessian[i] @ x + grad[i])
+            x[i] = float(np.clip(x[i] - r_i / diag[i], lower[i], upper[i]))
+        # 自由变量子空间精确牛顿一步加速收敛
+        g_cur = hessian @ x + grad
+        free = (
+            (upper > lower + 1e-12)
+            & ~((x <= lower + 1e-10) & (g_cur >= 0.0))
+            & ~((x >= upper - 1e-10) & (g_cur <= 0.0))
+        )
+        if np.any(free):
+            idx = np.flatnonzero(free)
+            h_ff = hessian[np.ix_(idx, idx)]
+            try:
+                step_f = -np.linalg.solve(h_ff, g_cur[idx])
+                cand = x.copy()
+                cand[idx] = np.clip(x[idx] + step_f, lower[idx], upper[idx])
+                if float(0.5 * cand @ (hessian @ cand) + grad @ cand) <= float(0.5 * x @ (hessian @ x) + grad @ x):
+                    x = cand
+            except np.linalg.LinAlgError:
+                pass
+        if float(np.max(np.abs(x - prev))) < 1e-11:
+            break
+
+    # 投影梯度 KKT 残差（以无量纲步长尺度衡量）
+    g_end = hessian @ x + grad
+    proj_step = x - np.clip(x - g_end / diag, lower, upper)
+    kkt_res = float(np.max(np.abs(proj_step)))
+    return x, kkt_res
+
+
+def allocate_non_coordinated_c(brake_demand: float, mz_des: float, f_cap: tuple[float, ...],
+                               lever_arms: tuple[float, ...], u_abs_max: tuple[float, ...]) -> dict:
+    """C 组底层分配（非协调 ABS + DYC）：独立几何叠加 DYC 力矩后由单轮 ABS 独立限压。"""
+    f_base = tuple(brake_demand * cap for cap in f_cap)
+    denom = sum(c * c for c in lever_arms)
+    f_dyc = []
+    for i in range(4):
+        df = (mz_des * lever_arms[i] / denom) if denom > 1e-9 else 0.0
+        f_dyc.append(max(0.0, min(f_cap[i], f_base[i] + df)))
+    f_cmd = tuple(min(f_dyc[i], u_abs_max[i] * f_cap[i]) for i in range(4))
+    pressures = tuple(max(0.0, min(1.0, f_cmd[i] / max(f_cap[i], 1e-6))) for i in range(4))
+    conflict_wheels = sum(1 for i in range(4) if f_dyc[i] > u_abs_max[i] * f_cap[i] + 1.0)
+    clipped_mz = abs(sum(lever_arms[i] * (f_dyc[i] - f_cmd[i]) for i in range(4)))
+    return {
+        "pressures": pressures,
+        "f_cmd": f_cmd,
+        "f_upper": tuple(u_abs_max[i] * f_cap[i] for i in range(4)),
+        "conflict_wheels": conflict_wheels,
+        "abs_dyc_clipped_nm": clipped_mz,
+        "kkt_residual": 0.0,
+    }
+
+
+def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerInput,
+                           nominal_config, f_cap: tuple[float, ...],
+                           lever_arms: tuple[float, ...], u_abs_max: tuple[float, ...],
+                           params: ControllerParams = DEFAULT_CONTROLLER_PARAMS) -> dict:
+    """D 组底层分配（联合附着约束协调 ABS–DYC）：在剩余摩擦圆 + ABS 上限内做 4 轮 QP 协调分配。"""
+    cos_d = np.array([math.cos(d) for d in inp.wheel_steer_rad], dtype=float)
+    c_m = np.array(lever_arms, dtype=float)
+    f_cap_arr = np.array(f_cap, dtype=float)
+    fb_des = float(brake_demand * np.sum(f_cap_arr * cos_d))
+
+    # 1. 基于摩擦圆计算各轮剩余纵向附着能力 |Fx,i|_max = sqrt(max(0, (eta*D_i)^2 - Fy,i^2))
+    d_grip = np.array([
+        tire_grip(max(0.0, inp.wheel_fz[i]), max(0.05, inp.mu_est), nominal_config)
+        for i in range(4)
+    ], dtype=float)
+    fy_arr = np.array(inp.wheel_fy, dtype=float)
+    fx_rem = np.sqrt(np.maximum(0.0, (params.coord_friction_margin * d_grip) ** 2 - fy_arr ** 2))
+
+    # 低速停车保护（<1.5 m/s）：解除联合附着下压以保证车辆可靠刹停
+    if inp.speed_mps < params.abs_min_speed_mps:
+        f_upper = f_cap_arr.copy()
+    else:
+        f_abs_cap = np.array([u_abs_max[i] * f_cap[i] for i in range(4)], dtype=float)
+        f_upper = np.minimum(np.minimum(f_cap_arr, f_abs_cap), fx_rem)
+
+    # 2. 构造无量纲二次规划目标 J = wb*eb^2 + wM*eM^2 + wt*sum((f_i/D_i)^2)
+    f_scale = max(float(np.sum(f_cap_arr)), 1000.0)
+    m_scale = max(float(np.sum(f_cap_arr * np.abs(c_m))) * 0.5, 500.0)
+    # 存在较大侧偏/横摆需求时适当抬高横摆权重，体现稳定性与制动距离之间的显式权衡
+    risk = min(1.0, abs(inp.beta_rad) / math.radians(6.0))
+    w_m = params.weight_yaw + (params.weight_yaw_high_risk - params.weight_yaw) * risk
+    w_b = params.weight_brake
+    w_t = params.weight_util
+
+    a_b = cos_d / f_scale
+    b_b = fb_des / f_scale
+    a_m = c_m / m_scale
+    b_m = mz_des / m_scale
+    d_reg = np.maximum(d_grip, 250.0)
+    # 附着利用率项按四轮平均归一化，作为冗余分配时的负荷均衡正则项而不压低总制动力需求
+    reg_diag = (w_t / 4.0) / (d_reg ** 2)
+
+    hessian = 2.0 * (w_b * np.outer(a_b, a_b) + w_m * np.outer(a_m, a_m) + np.diag(reg_diag))
+    grad = -2.0 * (w_b * b_b * a_b + w_m * b_m * a_m)
+    x0 = np.minimum(brake_demand * f_cap_arr, f_upper)
+    f_opt, kkt_res = solve_box_qp_4(hessian, grad, np.zeros(4), f_upper, x0=x0)
+
+    pressures = tuple(max(0.0, min(1.0, float(f_opt[i]) / max(f_cap[i], 1e-6))) for i in range(4))
+    return {
+        "pressures": pressures,
+        "f_cmd": tuple(float(v) for v in f_opt),
+        "f_upper": tuple(float(v) for v in f_upper),
+        "d_grip": tuple(float(v) for v in d_grip),
+        "fx_rem": tuple(float(v) for v in fx_rem),
+        "conflict_wheels": 0,
+        "abs_dyc_clipped_nm": 0.0,
+        "kkt_residual": kkt_res,
+    }
+
+
+class CourseBrakingController:
+    """统一 A/B/C/D 四组课程对照底盘控制器。"""
+
+    def __init__(self, strategy: str = "D", params: ControllerParams = DEFAULT_CONTROLLER_PARAMS,
+                 *, feedback_source: str | None = None):
+        if strategy not in VALID_STRATEGIES:
+            raise ValueError(f"未知控制策略 {strategy!r}，须为 {VALID_STRATEGIES}")
+        self.strategy = strategy
+        self.params = params
+        self._forced_feedback_source = feedback_source
+        self.feedback_source = feedback_source or "truth"
+        self.nominal_config = None
+        self.options = None
+        self.abs_limiter = ABSSlipLimiter(params)
+        self._yaw_int = 0.0
+        self._prev_beta_rad = 0.0
+        self._step_counter = 0
+        self._held_pressures: tuple[float, float, float, float] | None = None
+        self._latest_estimate = None
+        self._last_telemetry: dict = {}
+
+    def set_estimate(self, estimate):
+        """由 LabExperiment 在 sensor_ekf 模式下显式传入当前 EKF 估计，避免控制器偷读真值。"""
+        self._latest_estimate = estimate
+
+    def reset(self, nominal_config, options, initial_snapshot):
+        self.nominal_config = nominal_config
+        self.options = options
+        self.feedback_source = self._forced_feedback_source or options.feedback_source
+        self.abs_limiter.reset()
+        self._yaw_int = 0.0
+        self._step_counter = 0
+        self._held_pressures = None
+        inp = extract_controller_input(
+            initial_snapshot, nominal_config,
+            feedback_source=self.feedback_source, estimate=self._latest_estimate,
+        )
+        self._prev_beta_rad = inp.beta_rad
+        r_ref, r_lin, r_max = compute_2dof_reference(inp, nominal_config, self.params)
+        self._last_telemetry = {
+            "strategy": self.strategy,
+            "feedback_source": inp.feedback_source,
+            "uses_ideal_tire_force_truth": inp.uses_ideal_tire_force_truth,
+            "control_hz": 120.0 / self.params.control_step_multiple,
+            "r_ref_radps": r_ref,
+            "r_lin_radps": r_lin,
+            "r_max_radps": r_max,
+            "yaw_err_radps": r_ref - inp.r_radps,
+            "beta_iso_deg": math.degrees(inp.beta_rad),
+            "mz_des_nm": 0.0,
+            "mz_alloc_nm": 0.0,
+            "fb_des_N": 0.0,
+            "fb_alloc_N": 0.0,
+            "abs_target_slip": self.abs_limiter.target_slip(inp.mu_est),
+            "abs_dyc_conflict_wheels": 0,
+            "abs_dyc_clipped_nm": 0.0,
+            "qp_kkt_residual": 0.0,
+            "updated_this_tick": True,
+        }
+
+    def compute(self, snapshot, command: VehicleCommand, elapsed: float, dt: float) -> VehicleCommand:
+        if self.nominal_config is None:
+            raise RuntimeError("控制器尚未 reset")
+        mult = self.params.control_step_multiple
+        should_update = (self._step_counter % mult == 0) or (self._held_pressures is None)
+        self._step_counter += 1
+
+        if not should_update:
+            self._last_telemetry = {**self._last_telemetry, "updated_this_tick": False}
+            return replace(command, wheel_brakes=self._held_pressures)
+
+        eff_dt = dt * mult
+        inp = extract_controller_input(
+            snapshot, self.nominal_config,
+            feedback_source=self.feedback_source, estimate=self._latest_estimate,
+        )
+        r_ref, r_lin, r_max = compute_2dof_reference(inp, self.nominal_config, self.params)
+        f_cap = wheel_brake_capacities(self.nominal_config)
+        lever_arms = wheel_yaw_lever_arms_iso(self.nominal_config, inp.wheel_steer_rad)
+        brake_demand = max(0.0, min(1.0, float(command.brake)))
+
+        if brake_demand <= 1e-6:
+            self._held_pressures = (0.0, 0.0, 0.0, 0.0)
+            self._prev_beta_rad = inp.beta_rad
+            self._last_telemetry = {
+                "strategy": self.strategy,
+                "feedback_source": inp.feedback_source,
+                "uses_ideal_tire_force_truth": inp.uses_ideal_tire_force_truth,
+                "control_hz": 120.0 / mult,
+                "r_ref_radps": r_ref,
+                "r_lin_radps": r_lin,
+                "r_max_radps": r_max,
+                "yaw_err_radps": r_ref - inp.r_radps,
+                "beta_iso_deg": math.degrees(inp.beta_rad),
+                "mz_des_nm": 0.0,
+                "mz_alloc_nm": 0.0,
+                "fb_des_N": 0.0,
+                "fb_alloc_N": 0.0,
+                "abs_target_slip": self.abs_limiter.target_slip(inp.mu_est),
+                "abs_dyc_conflict_wheels": 0,
+                "abs_dyc_clipped_nm": 0.0,
+                "qp_kkt_residual": 0.0,
+                "updated_this_tick": True,
+            }
+            return replace(command, wheel_brakes=self._held_pressures)
+
+        # 上层 DYC 仅对 C、D 启用（且二者调用完全相同的函数与状态更新）
+        if self.strategy in ("C", "D"):
+            mz_des, yaw_err, _, self._yaw_int = compute_dyc_desired_moment(
+                inp, r_ref, self._yaw_int, self._prev_beta_rad, eff_dt, self.params
+            )
+        else:
+            mz_des = 0.0
+            yaw_err = r_ref - inp.r_radps
+
+        # 上层 ABS 对 B、C、D 启用（三者调用完全相同的滑移率限幅模块）
+        if self.strategy in ("B", "C", "D"):
+            u_abs_max, abs_act, lam_ref = self.abs_limiter.step(inp.wheel_kappa, inp.speed_mps, inp.mu_est, eff_dt)
+        else:
+            u_abs_max = (1.0, 1.0, 1.0, 1.0)
+            abs_act = (False, False, False, False)
+            lam_ref = self.abs_limiter.target_slip(inp.mu_est)
+
+        self._prev_beta_rad = inp.beta_rad
+
+        # 底层分配层：四组策略的唯一有意变量
+        if self.strategy == "A":
+            pressures = (brake_demand,) * 4
+            f_cmd = tuple(brake_demand * cap for cap in f_cap)
+            alloc = {
+                "pressures": pressures,
+                "f_cmd": f_cmd,
+                "f_upper": f_cap,
+                "conflict_wheels": 0,
+                "abs_dyc_clipped_nm": 0.0,
+                "kkt_residual": 0.0,
+            }
+        elif self.strategy == "B":
+            pressures = tuple(min(brake_demand, u_abs_max[i]) for i in range(4))
+            f_cmd = tuple(pressures[i] * f_cap[i] for i in range(4))
+            alloc = {
+                "pressures": pressures,
+                "f_cmd": f_cmd,
+                "f_upper": tuple(u_abs_max[i] * f_cap[i] for i in range(4)),
+                "conflict_wheels": 0,
+                "abs_dyc_clipped_nm": 0.0,
+                "kkt_residual": 0.0,
+            }
+        elif self.strategy == "C":
+            alloc = allocate_non_coordinated_c(brake_demand, mz_des, f_cap, lever_arms, u_abs_max)
+        else:
+            alloc = allocate_coordinated_d(
+                brake_demand, mz_des, inp, self.nominal_config, f_cap, lever_arms, u_abs_max, self.params
+            )
+
+        self._held_pressures = alloc["pressures"]
+        f_cmd = alloc["f_cmd"]
+        fb_des = sum(brake_demand * f_cap[i] * math.cos(inp.wheel_steer_rad[i]) for i in range(4))
+        fb_alloc = sum(f_cmd[i] * math.cos(inp.wheel_steer_rad[i]) for i in range(4))
+        mz_alloc = sum(lever_arms[i] * f_cmd[i] for i in range(4))
+
+        telem = {
+            "strategy": self.strategy,
+            "feedback_source": inp.feedback_source,
+            "uses_ideal_tire_force_truth": inp.uses_ideal_tire_force_truth,
+            "control_hz": 120.0 / mult,
+            "mu_used": inp.mu_est,
+            "r_ref_radps": r_ref,
+            "r_lin_radps": r_lin,
+            "r_max_radps": r_max,
+            "yaw_err_radps": yaw_err,
+            "beta_iso_deg": math.degrees(inp.beta_rad),
+            "mz_des_nm": mz_des,
+            "mz_alloc_nm": mz_alloc,
+            "fb_des_N": fb_des,
+            "fb_alloc_N": fb_alloc,
+            "abs_target_slip": lam_ref,
+            "abs_dyc_conflict_wheels": alloc["conflict_wheels"],
+            "abs_dyc_clipped_nm": alloc["abs_dyc_clipped_nm"],
+            "qp_kkt_residual": alloc["kkt_residual"],
+            "updated_this_tick": True,
+        }
+        fx_rem = alloc.get("fx_rem")
+        for idx, w in enumerate(WHEELS):
+            telem[f"u_abs_{w}"] = u_abs_max[idx]
+            telem[f"abs_act_{w}"] = abs_act[idx]
+            telem[f"p_cmd_{w}"] = self._held_pressures[idx]
+            telem[f"f_cmd_{w}_N"] = f_cmd[idx]
+            telem[f"f_upper_{w}_N"] = alloc["f_upper"][idx]
+            telem[f"fz_ctrl_{w}_N"] = inp.wheel_fz[idx]
+            telem[f"fy_ctrl_{w}_N"] = inp.wheel_fy[idx]
+            if fx_rem is not None:
+                telem[f"fx_rem_{w}_N"] = fx_rem[idx]
+        self._last_telemetry = telem
+        return replace(command, wheel_brakes=self._held_pressures)
+
+    def telemetry(self) -> dict:
+        return self._last_telemetry
+
+
+def make_course_controller(strategy: str, *, params: ControllerParams = DEFAULT_CONTROLLER_PARAMS,
+                           feedback_source: str | None = None) -> CourseBrakingController:
+    """按策略名 A/B/C/D 构造统一公平对照控制器。"""
+    return CourseBrakingController(strategy=strategy, params=params, feedback_source=feedback_source)

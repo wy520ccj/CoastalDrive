@@ -13,6 +13,7 @@ from time import perf_counter
 from panda3d.bullet import BulletBoxShape, BulletRigidBodyNode
 from panda3d.core import BitMask32, TransformState, Vec3
 
+from chassis_controllers import CourseBrakingController, make_course_controller
 from chassis_observer import ChassisObserver, EstimatedNativeStabilityController
 from driving_experiment import DrivingExperiment, ExperimentOptions
 from driving_modes import DrivingMode
@@ -152,6 +153,8 @@ class LabExperiment:
                  precheck_feasibility: bool = True):
         if controller is None and options.controller_mode == "coord_abs_dyc":
             controller = load_coordinated_controller()
+        elif controller is None and options.controller_mode in ("course_A", "course_B", "course_C", "course_D"):
+            controller = make_course_controller(options.controller_mode[-1], feedback_source=options.feedback_source)
         elif (controller is None and options.feedback_source == "sensor_ekf"
               and options.controller_mode == "native"
               and (options.abs_enabled or options.esc_enabled)):
@@ -377,6 +380,8 @@ class LabExperiment:
             if controller_active:
                 if self.observer is not None and not isinstance(self.controller, EstimatedNativeStabilityController):
                     est = self.observer.observe(previous)
+                    if isinstance(self.controller, CourseBrakingController):
+                        self.controller.set_estimate(est)
                     controller_snapshot = self.observer.adapt_snapshot(previous, est)
                 else:
                     controller_snapshot = previous
@@ -425,6 +430,8 @@ class LabExperiment:
                 self.brake_onset_time = self.elapsed
                 self.brake_onset_state_sha256 = snapshot_state_digest(state)
                 if self.controller is not None:
+                    if self.observer is not None and isinstance(self.controller, CourseBrakingController):
+                        self.controller.set_estimate(self.observer.observe(state))
                     self.controller.reset(self.nominal_config, self.options, state)
             elif self.elapsed >= self.steady_criteria.max_entry_s - 1e-9:
                 self.phase = "steady_state_not_reached"

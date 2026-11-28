@@ -9,9 +9,9 @@
 - **旧路线图归档**：原 [lab-long-term-roadmap.md](lab-long-term-roadmap.md) 已标记为**历史归档及非当前执行计划**（完整保留正文及 `docs/research/lab-roadmap-2026/` 调研资料不删）。
 - **Lab 线课程实施顺序**：
   - **P0（已完成并锁入本地提交 `3d133fe3`）**：项目定位收口、双车六项基础模型校核（区分内部一致性 / 独立解析理论 / 外部干地参照）与 `tire_substeps=1/2/4/8` 步长敏感性分析，详见 [COURSE-P0-VALIDATION.md](tasks/COURSE-P0-VALIDATION.md)。
-  - **P1（已完成，待用户审阅进入 P2）**：弯道制动显式状态机（巡航挡位匹配、二阶极点配置闭环入弯、9 项可配置稳态判据、确定性初始态 SHA-256 校验、分级 `brake_demand`）、ISO 8855 坐标出口、`signals_iso.csv`/`controller_trace.csv` 导出、制动段独立指标与双车/GR86 300 ft 定圆归因复测，详见 [COURSE-P1-PROTOCOL.md](tasks/COURSE-P1-PROTOCOL.md)。
-  - **P2（待 P1 确认后启动）**：统一控制器接口、A/B/C/D 四组公平对照架构及代表性控制周期敏感性验收。
-  - **P3（待启动）**：无头批量实验、多工况指标统计、对照图表、全量保留失败/不可行/不利结果及最小参数失配实验。
+  - **P1（已完成并锁入本地提交 `83512dfe`）**：弯道制动显式状态机（巡航挡位匹配、二阶极点配置闭环入弯、9 项可配置稳态判据、确定性初始态 SHA-256 校验、分级 `brake_demand`）、ISO 8855 坐标出口（含左/右转/制动真实物理方向测试）、有效车速区间($\ge 2\,\text{m/s}$)失稳指标与四类正交结果分类、双车及 GR86 300 ft 归因复测，详见 [COURSE-P1-PROTOCOL.md](tasks/COURSE-P1-PROTOCOL.md)。
+  - **P2（已完成，待用户审阅进入 P3）**：统一底盘控制器接口与 A/B/C/D 四组公平对照架构（共享 2-DOF 参考、DYC 与 ABS 上层，零隐藏底层干扰；严格隔离 `truth` vs `sensor_ekf` 反馈；6 组场景含同车 $\beta_{\text{brake}}$ 控制变量、120/60/40/20 Hz 控制周期敏感性与 EKF 对照全部跑通），详见 [COURSE-P2-CONTROLLERS.md](tasks/COURSE-P2-CONTROLLERS.md)。
+  - **P3（待 P2 确认后启动）**：无头批量实验、多工况指标统计、对照图表、全量保留失败/不可行/不利结果及最小参数失配实验。
 
 ## 历史恢复路线与已合入基线（至 `f0cda33f`）
 
@@ -57,7 +57,8 @@
 
 | 任务包 | 状态 | 最新核实事实 | 当前待办 / 阻断 |
 | --- | --- | --- | --- |
-| [COURSE-P1-PROTOCOL](tasks/COURSE-P1-PROTOCOL.md) | `done`（待用户审阅进入 P2） | 2026-11-27 完成弯道制动显式状态机、`SteadyStateCriteria` 9 项判据、巡航挡位同步初始化、分级 `brake_demand`、ISO 8855 坐标出口、`signals_iso.csv`/`controller_trace.csv` 导出与制动段独立指标；P1 11 文件 `ruff` 0 错、P1+试验台 113 passed、游戏 0/17/23 无头 3/3 通过；复测确证 GR86 开环 300 ft 达 `0.984 g`（`+0.39%`），并如实保留 `reference-rwd` 80 km/h 无 ABS 剧烈甩尾临停 `0.18 m/s` 求解器失败案例 | 待用户审阅 P1 协议与结果后启动 P2 |
+| [COURSE-P2-CONTROLLERS](tasks/COURSE-P2-CONTROLLERS.md) | `done`（待用户审阅进入 P3） | 2026-11-27 完成统一 ISO 口径 A/B/C/D 公平对照架构（`src/chassis_controllers.py`）、零隐藏干扰与真值/EKF 严格隔离；P2 4 文件 `ruff` 0 错、P2+P1 13 passed；6 组场景 `all_onset_identical=true`，完成 120/60/40/20 Hz 控制周期敏感性与 `truth vs sensor_ekf` 对照（如实记录 C 组大量 ABS–DYC 冲突与 D 组制动距离-稳定性权衡） | 待用户审阅 P2 结果后启动 P3 |
+| [COURSE-P1-PROTOCOL](tasks/COURSE-P1-PROTOCOL.md) | `done`（已锁入 `83512dfe`） | 2026-11-27 完成弯道制动显式状态机、`SteadyStateCriteria` 9 项判据、巡航挡位同步初始化、分级 `brake_demand`、ISO 8855 坐标出口与真实物理方向测试、有效车速区间失稳指标与四类正交结果分类；113 passed + 12 passed、游戏 0/17/23 无头 3/3 通过 | 已收口提交 `83512dfe` |
 | [COURSE-P0-VALIDATION](tasks/COURSE-P0-VALIDATION.md) | `done`（已锁入 `3d133fe3`） | 2026-11-27 完成项目定位收口、旧路线图归档标注，及 `reference-rwd` 与 `gr86-2022-kc-calibrated` 双车六项基础模型校核与 `substeps=1/2/4/8` 步长敏感性扫描（`ruff` 本阶段文件 0 错、`test_course_model_validation.py` 4 passed、产出于 `logs/course-p0/`） | 已收口提交 `3d133fe3` |
 | [SIM-FIDELITY-02](tasks/SIM-FIDELITY-02.md) | `in_progress`（待人工桌面复核） | 2026-11-26 完成方向 4（M1–M5）全链路深化：余志生《汽车理论》解析基线与准稳态定圆扫点对账、悬架 K&C 运动学与外倾推力 + `coastal-tire-fit-v2`、34 维簧下算子 C 化提速 ~18×（`13.02 ms/step`）+ 能量账闭合 + ISO 8608/2631-1 随机路面平顺性、2022 GR86 二维满秩留出标定（`cond=6.69`，`100–0 mph` 盲测 `-3.69%`、`1/4 mile` 尾速 `101.19 mph`）、15 维传感器 EKF 观测闭环驱动 `ABS+ESC` / `ABS–DYC`；官方 `T1`（全仓 Ruff + 定向 Pytest + 0/17/23 无头）与 5 张离屏实图核对全通 | 待用户通过 `launchers/vehicle-lab.cmd` 桌面体验新工况、四组工程指标与 `sensor_ekf` 闭环对比 |
 | [LAB-M3](tasks/LAB-M3.md) | `done`（人工桌面随时复核） | 2026-11-23 宿主闭环与前端精修全部通过：课程单测 12 passed、五工况闭环及 S2 A/B 读回通过（S2 停距 38.30→32.70 m、侧偏 10.53°→3.64°）、试验台 UI 43 passed、Ruff 与 0/17/23 三种子通过，已修复结果卡压字并补齐 A/B 控制策略标识（16:9/4:3 实图核对） | 无自动阻塞；可随时经 `launchers/vehicle-lab.cmd` 桌面复核 |
