@@ -75,13 +75,18 @@ def test_v4_soft_ellipse_prevents_zero_floor_when_stable_and_tightens_under_risk
     assert np.all(fx_ell < 500.0)  # 硬截断几乎归零
     assert np.all(fx_soft >= 0.50 * 0.98 * dx)  # 软约束保底走廊保持充足制动力空间
 
-    # 真实甩尾高风险状态（β=10.5°）：保底走廊自动收紧回 0，回到严格摩擦椭圆护栏
+    # 真实甩尾高风险状态（β=10.5°）：保底走廊收紧至硬保险下限 soft_floor_min_ratio，而非归零死锁
     inp_risk = replace(inp_stable, beta_rad=math.radians(10.5))
-    _, _, fx_ell_r, fx_soft_r, risk_high = compute_anisotropic_soft_ellipse_limits(
+    dx_r, _, fx_ell_r, fx_soft_r, risk_high = compute_anisotropic_soft_ellipse_limits(
         inp_risk, cfg_p52, V4_CONTROLLER_PARAMS, yaw_err_radps=0.35
     )
     assert risk_high == pytest.approx(1.0)
-    assert np.allclose(fx_soft_r, fx_ell_r, atol=1e-9)
+    expected_floor_r = np.maximum(
+        fx_ell_r,
+        V4_CONTROLLER_PARAMS.soft_floor_min_ratio * V4_CONTROLLER_PARAMS.coord_friction_margin * dx_r,
+    )
+    assert np.allclose(fx_soft_r, expected_floor_r, atol=1e-9)
+    assert np.all(fx_soft_r > 0.0)
 
     # 低激励死区检验：|yaw_err| < 0.0015 且 |beta| < 1.5° 时 v4.0 输出零附加力矩，v3.0 保持原值
     inp_low = replace(inp_stable, beta_rad=math.radians(0.6), r_radps=-0.15)
@@ -187,3 +192,71 @@ def test_lab_experiment_native_three_orthogonal_switches(fb_source, ctrl_ver):
             assert "est_mu_fl" in last_telem
     finally:
         run.close()
+
+
+def test_v4_observer_anisotropy_alignment_high_risk_floor_and_low_speed_stop():
+    """验证 P4-C.6 定点修复：观测器 Fy 各向异性口径对齐、高风险非零保险下限、低速临停不衰减对开 mz_base。"""
+    cfg_p52 = replace(vehicle_design("reference-rwd").config, tire_model="pacejka52")
+    cfg_iso = replace(vehicle_design("reference-rwd").config, tire_model="isotropic_circle")
+
+    # 1. 观测器各向同性 Fy 与 Pac5.2 各向异性 Dy 口径对齐
+    # 构造各向同性饱和侧向力 Fy = 0.96 * d_mean（介于 0.98*Dy 与 0.98*d_mean 之间）
+    base_inp = ControllerInput(
+        feedback_source="truth", uses_ideal_tire_force_truth=True,
+        u_mps=16.0, v_mps=-1.2, speed_mps=16.04, r_radps=-0.22, beta_rad=math.radians(4.3),
+        ax_mps2=-2.0, ay_mps2=-3.0, delta_rad=-0.10, mu_est=0.30,
+        wheel_omega=(45.0,) * 4, wheel_kappa=(-0.02,) * 4,
+        wheel_fz=(4000.0, 2500.0, 3000.0, 2000.0),
+        wheel_fy=(0.0, 0.0, 0.0, 0.0),
+        wheel_steer_rad=(-0.10, -0.10, 0.0, 0.0),
+        wheel_mu=(0.30,) * 4,
+    )
+    dx_ref, dy_ref, _, _, _ = compute_anisotropic_soft_ellipse_limits(base_inp, cfg_p52, V4_CONTROLLER_PARAMS)
+    fy_iso_sat = tuple(float(0.96 * 0.5 * (dx_ref[i] + dy_ref[i])) for i in range(4))
+    inp_obs = replace(base_inp, feedback_source="observer", uses_ideal_tire_force_truth=False, wheel_fy=fy_iso_sat)
+    inp_truth = replace(base_inp, feedback_source="truth", uses_ideal_tire_force_truth=True, wheel_fy=fy_iso_sat)
+    _, _, fx_ell_obs, _, _ = compute_anisotropic_soft_ellipse_limits(inp_obs, cfg_p52, V4_CONTROLLER_PARAMS)
+    _, _, fx_ell_truth, _, _ = compute_anisotropic_soft_ellipse_limits(inp_truth, cfg_p52, V4_CONTROLLER_PARAMS)
+    # 未对齐时 |Fy| > 0.98 * Dy 导致 fx_ell_truth 归零，对齐后 observer 保留非零剩余纵向包络
+    assert np.all(fx_ell_truth == 0.0)
+    assert np.all(fx_ell_obs > 0.0)
+
+    # 各向同性胎（Dx == Dy）时对齐系数自动退化为 1.0，与 truth 严格一致
+    _, _, fx_ell_iso_obs, _, _ = compute_anisotropic_soft_ellipse_limits(inp_obs, cfg_iso, V4_CONTROLLER_PARAMS)
+    _, _, fx_ell_iso_truth, _, _ = compute_anisotropic_soft_ellipse_limits(inp_truth, cfg_iso, V4_CONTROLLER_PARAMS)
+    assert np.allclose(fx_ell_iso_obs, fx_ell_iso_truth, atol=1e-9)
+
+    # 2. 高风险区（risk_stab = 1.0 且 fx_ell = 0）仍保留非零制动力分配，防止全零死锁
+    inp_deadlock = replace(inp_truth, beta_rad=math.radians(10.0))
+    f_cap = wheel_brake_capacities(cfg_p52)
+    arms = wheel_yaw_lever_arms_iso(cfg_p52, inp_deadlock.wheel_steer_rad)
+    alloc_hi = allocate_coordinated_d(
+        1.0, 400.0, inp_deadlock, cfg_p52, f_cap, arms, (1.0,) * 4, V4_CONTROLLER_PARAMS, yaw_err_radps=0.35
+    )
+    assert sum(alloc_hi["f_cmd"]) > 500.0
+
+    # 3. 低速临停（speed < abs_min_speed_mps=1.5）对开路面不再衰减 mz_base，四轮满额可靠刹停
+    inp_split_low = ControllerInput(
+        feedback_source="observer", uses_ideal_tire_force_truth=False,
+        u_mps=1.2, v_mps=0.0, speed_mps=1.2, r_radps=-0.01, beta_rad=0.0,
+        ax_mps2=-0.5, ay_mps2=-0.1, delta_rad=-0.08, mu_est=0.55,
+        wheel_omega=(3.5,) * 4, wheel_kappa=(0.0,) * 4,
+        wheel_fz=(3600.0, 3400.0, 2500.0, 2400.0),
+        wheel_fy=(50.0, 40.0, 30.0, 20.0),
+        wheel_steer_rad=(-0.08, -0.08, 0.0, 0.0),
+        wheel_mu=(0.85, 0.25, 0.85, 0.25),
+    )
+    arms_low = wheel_yaw_lever_arms_iso(cfg_p52, inp_split_low.wheel_steer_rad)
+    alloc_low = allocate_coordinated_d(
+        1.0, 0.0, inp_split_low, cfg_p52, f_cap, arms_low, (1.0,) * 4, V4_CONTROLLER_PARAMS
+    )
+    mz_raw_expected = float(np.array(arms_low, dtype=float) @ np.array(f_cap, dtype=float))
+    assert alloc_low["mz_base_nm"] == pytest.approx(mz_raw_expected, abs=1e-6)
+    assert all(p >= 0.70 for p in alloc_low["pressures"])
+    # 对比高于 abs_min_speed_mps 时仍对对开路面 mz_base 实施平滑抑制
+    inp_split_hi = replace(inp_split_low, u_mps=15.0, speed_mps=15.0, r_radps=-0.20)
+    alloc_split_hi = allocate_coordinated_d(
+        1.0, 0.0, inp_split_hi, cfg_p52, f_cap, arms_low, (1.0,) * 4, V4_CONTROLLER_PARAMS
+    )
+    mz_raw_hi = float(np.array(arms_low, dtype=float) @ np.array(alloc_split_hi["f_upper"], dtype=float))
+    assert abs(alloc_split_hi["mz_base_nm"]) < abs(mz_raw_hi) * 0.90

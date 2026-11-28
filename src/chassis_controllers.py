@@ -87,6 +87,7 @@ class ControllerParams:
     # - "ellipse_soft"：course-ctrl-v4.0（各向异性摩擦椭圆 + 风险自适应软约束松弛 QP + 应急保底制动 + 低激励死区 + 原生分轮 μ_i）。
     constraint_form: str = "circle_hard"
     soft_floor_ratio: float = 0.78
+    soft_floor_min_ratio: float = 0.25
     soft_slack_weight_base: float = 0.03
     soft_slack_weight_high: float = 8.0
     soft_risk_beta_start_deg: float = 3.0
@@ -674,7 +675,13 @@ def compute_anisotropic_soft_ellipse_limits(
 
     margin = params.coord_friction_margin
     fy_arr = np.array(inp.wheel_fy, dtype=float)
-    ratio_y = np.minimum(1.0, np.abs(fy_arr) / np.maximum(margin * d_y, 1e-6))
+    if inp.feedback_source == "observer":
+        # 对齐观测器各向同性 Dugoff 侧向力与控制器各向异性横向半轴 D_y 口径（各向同性胎自动退化为 1.0）
+        d_mean = np.maximum(0.5 * (d_x + d_y), 1e-6)
+        fy_eff = fy_arr * (d_y / d_mean)
+    else:
+        fy_eff = fy_arr
+    ratio_y = np.minimum(1.0, np.abs(fy_eff) / np.maximum(margin * d_y, 1e-6))
     fx_ell = margin * d_x * np.sqrt(np.maximum(0.0, 1.0 - ratio_y * ratio_y))
 
     # 稳定性风险因子 rho_stab ∈ [0, 1]：仅在出现真实侧偏/横摆失稳趋势时收紧保底走廊并抬高松弛惩罚
@@ -683,7 +690,7 @@ def compute_anisotropic_soft_ellipse_limits(
     rho_yaw = max(0.0, min(1.0, (abs(yaw_err_radps) - params.soft_risk_yaw_start_radps) / max(params.soft_risk_yaw_span_radps, 1e-3)))
     risk_stab = max(rho_beta, rho_yaw)
 
-    floor_factor = params.soft_floor_ratio * (1.0 - risk_stab)
+    floor_factor = params.soft_floor_min_ratio + (params.soft_floor_ratio - params.soft_floor_min_ratio) * (1.0 - risk_stab)
     fx_floor = floor_factor * margin * d_x
     fx_soft_cap = np.maximum(fx_ell, fx_floor)
     return d_x, d_y, fx_ell, fx_soft_cap, risk_stab
@@ -796,7 +803,7 @@ def allocate_coordinated_d(brake_demand: float, mz_des: float, inp: ControllerIn
     #        避免浪费外侧干路轮制动力并防止过度外推。
     f_base = np.minimum(brake_demand * f_cap_arr, f_upper)
     mz_raw = float(c_m @ f_base)
-    if use_soft_ellipse:
+    if use_soft_ellipse and inp.speed_mps >= params.abs_min_speed_mps:
         mu_w = inp.wheel_mu if inp.wheel_mu is not None else (inp.mu_est,) * 4
         mu_diff = max(abs(mu_w[0] - mu_w[1]), abs(mu_w[2] - mu_w[3]))
         split_blend = min(1.0, max(0.0, (mu_diff - 0.15) / 0.35))

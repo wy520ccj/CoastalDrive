@@ -18,9 +18,9 @@
 | 针对 P3 / P3-EXT 暴露短板 | `v4.0 (ellipse_soft)` 冻结方案（`V4_CONTROLLER_PARAMS`） |
 |---|---|
 | 1. 正圆摩擦上限低估非圆胎纵向峰值 | 由 `tire_grip_xy` / 各向异性比精确给出各轮独立 $(D_{x,i}, D_{y,i})$ 构成各向异性摩擦椭圆 |
-| 2. `E4` 急打避险硬零底截断致停距翻倍 | 引入失稳风险因子 $\rho_{\text{stab}}(\beta, r-r_{\text{ref}})\in[0,1]$：低风险保留应急保底走廊 $0.78(1-\rho_{\text{stab}})\eta D_{x,i}$ 与轻度软松弛惩罚（`w_s_base=0.03`，与制动追踪同尺度归一），高风险 $\rho_{\text{stab}}\to 1$ 平滑收紧回严格椭圆（`w_s_high=8.0`）；通过 4 维严格凸分段二次求解器 `solve_soft_box_qp_4` 求全局唯一最优（KKT $< 10^{-8}$） |
+| 2. `E4` 急打避险硬零底截断致停距翻倍 | 引入失稳风险因子 $\rho_{\text{stab}}(\beta, r-r_{\text{ref}})\in[0,1]$：低风险保留应急保底走廊 $0.78\,\eta D_{x,i}$ 与轻度软松弛惩罚（`w_s_base=0.03`，与制动追踪同尺度归一），高风险 $\rho_{\text{stab}}\to 1$ 平滑收紧至硬保险下限 `soft_floor_min_ratio=0.25`（P4-C.6 修复，配合 `w_s_high=8.0` 严格约束并彻底杜绝全零制动死锁）；同时在 `feedback_source="observer"` 下按 $D_y / \bar{D}$ 将观测器各向同性 Dugoff $\hat{F}_y$ 对齐至非圆胎横向半轴口径；通过 4 维严格凸分段二次求解器 `solve_soft_box_qp_4` 求全局唯一最优（KKT $< 10^{-8}$） |
 | 3. 低速弱激励区微弱横摆过调 | 在 $|\beta| < 1.5^\circ$ 时施加 $0.0015\,\text{rad/s}$ 温和横摆死区 |
-| 4. 分轮 $\hat{\mu}_i$ 与对开基准冲突 | `ControllerInput.wheel_mu` + 分轮 `ABSSlipLimiter`；仅当同轴左右附着差 $>0.15$ 时平滑抑制由对开不对称附着引入的有害偏航 `mz_base`（均质弯道 100% 保留外侧增载稳定力矩） |
+| 4. 分轮 $\hat{\mu}_i$ 与对开基准冲突 | `ControllerInput.wheel_mu` + 分轮 `ABSSlipLimiter`；仅当 `speed >= abs_min_speed_mps (1.5 m/s)` 且同轴左右附着差 $>0.15$ 时平滑抑制由对开不对称附着引入的有害偏航 `mz_base`（均质弯道 100% 保留外侧增载稳定力矩；低速 `< 1.5 m/s` 临停段直通 `mz_base = mz_raw`，P4-C.6 修复消除对开临停卡滞） |
 
 ---
 
@@ -84,4 +84,8 @@
 ## 四、自动化验证
 
 - `ruff check src/lab_experiment.py src/lab_state_estimator.py src/chassis_controllers.py tests/test_course_p4b_observer.py tests/test_course_p4c_v4.py tools/physics/course_p4b_observer_eval.py tools/physics/course_p4c_v4_eval.py`：`0` 错误；
-- 全套 Lab `pytest` 回归（含 `test_course_model_validation` / `p1` / `p2` / `p3` / `p4a` / `p4b` / `p4c` / `test_lab_experiment` / `test_lab_game_comparison` / `test_vehicle_parameters`）：**60 passed**。
+- P4-C.6 定点修复与回归核验（不触碰冻结 `v3.0 / circle_hard`）：
+  1. `ControllerParams.soft_floor_min_ratio = 0.25` 为高风险区保留非零硬保险走廊下限，彻底消除 `fx_ell = 0` 与 `risk_stab = 1.0` 重叠时的全零制动死锁；
+  2. `compute_anisotropic_soft_ellipse_limits` 在 `feedback_source == "observer"` 时按 $D_y / \bar{D}$ 对齐各向同性 Dugoff 侧向力至非圆胎横向半轴口径（各向同性胎自动退化为 `1.0`）；
+  3. `allocate_coordinated_d` 对开 `mz_base` 抑制门控限定于 `speed_mps >= abs_min_speed_mps (1.5 m/s)`，消除低速临停卡滞；
+  4. 新增 `tests/test_course_p4c_v4.py` 定向回归单测（`11 passed`），并在 P4-D 全量 324 项中复核 `v3.0` 结果逐位不变、M1/M2 三档闭环全部 `7/7` 正常停车且 `0` 失稳、`0` 超时（详见 [COURSE-P4D-DEEP-EVAL.md](./COURSE-P4D-DEEP-EVAL.md)）。

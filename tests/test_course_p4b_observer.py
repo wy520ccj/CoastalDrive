@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pytest
 
 from lab_state_estimator import (
@@ -100,3 +101,34 @@ def test_sensor_model_adds_distortion_when_enabled_and_clean_when_disabled():
     assert m_noisy.ax_mps2 != pytest.approx(-6.0)
     # 1 拍延迟使第一拍轮速仍为初值 50.0 附近而非 48.0
     assert m_noisy.wheel_omega_radps[0] > 49.0
+
+
+def test_channel_c_pure_lateral_saturation_breaks_self_referential_lock():
+    """均匀低附着纯侧向饱和下，通道 C 按准静态 Fz 比例分配 m*ay，不再锁死虚假左右不对称 μ_i。"""
+    cfg = vehicle_design("reference-rwd").config
+    est = LabStateEstimator(cfg, LabEstimatorParams(mu_init=0.85))
+    r_w = float(cfg.wheel_radius)
+    u0, v0, r0 = 18.0, 2.8, -0.22
+    est.reset(u0_mps=u0, v0_mps=v0, r0_radps=r0, mu_init=0.85, initial_omegas=(u0 / r_w,) * 4)
+    # 人为注入虚假左右不对称附着估计（模拟骤降后通道 B 退出时的瞬态偏置）
+    est.mu_w = np.array([0.14, 0.48, 0.14, 0.48], dtype=float)
+    est.mu_var = np.full(4, 0.08, dtype=float)
+
+    dt = 1.0 / 120.0
+    # 纯侧向饱和：无制动（通道 A/B 均不介入），真实均匀路面 μ≈0.30 -> ay≈-2.94 m/s^2，大侧偏角 > 5.5°
+    for _ in range(180):
+        meas = SensorMeasurement(
+            ax_mps2=0.0,
+            ay_mps2=-2.94,
+            yaw_rate_radps=r0,
+            delta_rad=-0.12,
+            wheel_steer_rad=(-0.12, -0.12, 0.0, 0.0),
+            wheel_omega_radps=(u0 / r_w,) * 4,
+            wheel_brake_torque_est_nm=(0.0, 0.0, 0.0, 0.0),
+            wheel_drive_torque_est_nm=(0.0, 0.0, 0.0, 0.0),
+        )
+        out = est.step(meas, dt)
+
+    # 虚假左右不对称被迅速消除，四轮同步收敛至真实低附着区间
+    assert max(out.mu_wheels) - min(out.mu_wheels) < 0.06
+    assert 0.22 < out.mu_mean < 0.42

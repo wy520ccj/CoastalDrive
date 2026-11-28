@@ -674,10 +674,12 @@ class LabStateEstimator:
                     obs_flags[i] = sat_weight
                     continue
 
-            # 通道 C（纯侧向强激励可观性）
+            # 通道 C（纯侧向强激励可观性）：按准静态垂向载荷比例分配实测横向惯性力，打破 fys_est 自指锁死
             abs_alpha_deg = abs(math.degrees(float(alphas[i])))
             if abs_alpha_deg >= 5.5 and abs(self._ay_filt) >= 2.0:
-                mu_obs_y, lin_ratio_y = dugoff_invert_mu(abs(float(fys_est[i])), fz_i, 0.0, float(alphas[i]), cx_i, cy_i)
+                fz_sum = max(float(np.sum(fzs)), 100.0)
+                fy_shared_i = abs(self.m * self._ay_filt) * (fz_i / fz_sum)
+                mu_obs_y, lin_ratio_y = dugoff_invert_mu(fy_shared_i, fz_i, 0.0, float(alphas[i]), cx_i, cy_i)
                 if mu_obs_y is not None and lin_ratio_y <= 0.72:
                     k_gain = self.mu_var[i] / (self.mu_var[i] + p.mu_meas_var_down * 2.5)
                     dmu = max(-max_dmu, min(max_dmu, k_gain * (mu_obs_y - self.mu_w[i])))

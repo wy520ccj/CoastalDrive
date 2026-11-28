@@ -589,6 +589,7 @@ def run_m2_job(job: dict) -> dict:
 
     sub_dt = FIXED_DT / 4.0
     max_s = 22.0 if use_obs else 16.0
+    ax_sens, ay_sens = ax, ay
     for step_idx in range(int(max_s / FIXED_DT)):
         spd = math.hypot(u, v)
         if spd <= 0.15:
@@ -612,8 +613,9 @@ def run_m2_job(job: dict) -> dict:
 
         est_mu_for_ts = (blind_mu,) * 4
         if use_obs:
+            # 传入 4 子步步长平均加速度（抗混叠），避免低速显式子步奇偶拍数值振荡污染 120 Hz IMU 采样
             meas = sensor_model.sample_raw(
-                ax_true_iso=ax, ay_true_iso=ay, yaw_rate_true_iso=r,
+                ax_true_iso=ax_sens, ay_true_iso=ay_sens, yaw_rate_true_iso=r,
                 delta_true_iso_rad=delta_now, wheel_steer_true_iso_rad=steers,
                 wheel_omega_true=tuple(float(x) for x in omegas),
                 brake_cmd_pressures=p_cmd_prev, dt=FIXED_DT,
@@ -689,6 +691,7 @@ def run_m2_job(job: dict) -> dict:
         pressures = pressures + alpha_b * (np.asarray(p_delayed) - pressures)
         torques = pressures * t_max
 
+        ax_sub_sum, ay_sub_sum = 0.0, 0.0
         for _ in range(4):
             fxs, fys, fzs, kappas, steers = eval_forces(u, v, r, omegas, delta_now, ax, ay, mu_plant_4, True)
             fx_b = sum(fxs[i] * math.cos(steers[i]) - fys[i] * math.sin(steers[i]) for i in range(4))
@@ -700,6 +703,8 @@ def run_m2_job(job: dict) -> dict:
             )
             ax = fx_b / m + G * sin_th
             ay = fy_b / m
+            ax_sub_sum += ax
+            ay_sub_sum += ay
             u_new = max(0.0, u + (ax + r * v) * sub_dt)
             v_new = v + (ay - r * u) * sub_dt
             r_new = r + (mz_b / iz) * sub_dt
@@ -708,6 +713,8 @@ def run_m2_job(job: dict) -> dict:
                 omegas[i] = max(0.0, omegas[i] + ((-tb_eff - r_w * fxs[i]) / i_w) * sub_dt)
             dist += math.hypot(u, v) * sub_dt
             u, v, r = u_new, v_new, r_new
+        ax_sens = 0.25 * ax_sub_sum
+        ay_sens = 0.25 * ay_sub_sum
 
         t_b += FIXED_DT
         spd_now = math.hypot(u, v)
