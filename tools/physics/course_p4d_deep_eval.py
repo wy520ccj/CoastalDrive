@@ -61,6 +61,7 @@ from chassis_controllers import (
     allocate_non_coordinated_c,
     compute_2dof_reference,
     compute_dyc_desired_moment,
+    extract_controller_input,
     wheel_brake_capacities,
     wheel_positions_iso,
     wheel_yaw_lever_arms_iso,
@@ -294,6 +295,7 @@ def run_m1_job(job: dict) -> dict:
         brake_t0 = None
         split_r_ref = radius_m
         ts_rows: list[dict] = []
+        m1_yaw_errs: list[float] = []
 
         def dynamic_on_asphalt(wx: float, wy: float) -> bool:
             if not brake_active:
@@ -354,6 +356,22 @@ def run_m1_job(job: dict) -> dict:
 
                 run.step(custom_cmd)
 
+                if brake_active:
+                    t_since_eval = run.elapsed - (brake_t0 or 0.0)
+                    if mu_drop_to is not None:
+                        mu_plant_mean = float(mu_drop_to) if t_since_eval >= mu_drop_delay_s else mu_init
+                    elif split_outer_mu is not None and split_inner_mu is not None:
+                        mu_plant_mean = 0.5 * (float(split_outer_mu) + float(split_inner_mu))
+                    else:
+                        mu_plant_mean = mu_init
+                    eval_nom = replace(plant_cfg, road_friction=mu_plant_mean)
+                    eval_inp = extract_controller_input(
+                        run.current, eval_nom, feedback_source="truth", fixed_mu_override=mu_plant_mean
+                    )
+                    if eval_inp.speed_mps >= 2.0:
+                        r_ref_eval, _, _ = compute_2dof_reference(eval_inp, eval_nom, DEFAULT_CONTROLLER_PARAMS)
+                        m1_yaw_errs.append(abs(eval_inp.r_radps - r_ref_eval))
+
                 if record_ts and brake_active and len(run.samples) % 3 == 0:
                     s = run.samples[-1]
                     t_rel = run.elapsed - (brake_t0 or 0.0)
@@ -404,6 +422,10 @@ def run_m1_job(job: dict) -> dict:
         conflict_mean = float(np.mean(conflict_list)) if conflict_list else 0.0
         conflict_dur_s = sum(1 for c in conflict_list if c > 0) * FIXED_DT
 
+        yaw_rmse_unified = (
+            math.sqrt(sum(e * e for e in m1_yaw_errs) / len(m1_yaw_errs)) if m1_yaw_errs else 0.0
+        )
+
         res = {
             "matrix": job["matrix"],
             "model": "M1_pacejka52",
@@ -419,7 +441,8 @@ def run_m1_job(job: dict) -> dict:
             "physical_instability": bool(bp.get("physical_instability", False)),
             "stopping_m": bp.get("stopping_distance_m"),
             "valid_peak_beta_deg": float(bp.get("valid_speed_peak_abs_beta_deg") or 0.0),
-            "yaw_rmse_radps": float(bp.get("yaw_rate_rmse_radps") or 0.0),
+            "yaw_rmse_radps": yaw_rmse_unified,
+            "yaw_rmse_controller_ref_radps": float(bp.get("yaw_rate_rmse_radps") or 0.0),
             "torque_rate_rms_nm_s": torque_rate_rms,
             "abs_dyc_conflict_wheels_mean": conflict_mean,
             "abs_dyc_conflict_duration_s": conflict_dur_s,
@@ -1231,18 +1254,47 @@ def main() -> None:
             }
         return out
 
-    # 矩阵 2 汇总：计算 observer 相对 blind 改善幅度与逼近 truth 天花板比例
+    # 矩阵 2 汇总：计算 observer 相对 blind 改善幅度、逼近 truth 天花板比例及严格同停配对停距
     fb_summary: dict[str, dict] = {}
+    all_fb_cids = [fc["case_id"] for fc in FEEDBACK_CASES]
+    fb_tier_labels = [tl for tl, _, _, _ in fb_specs]
     for mkey in ("M1_pacejka52", "M2_CarSimPac52"):
-        tier_stats = {}
+        stopped_by_tier = {
+            tl: {
+                r["case_id"]
+                for r in fb_rows
+                if r["model"] == mkey
+                and r["tier_label"] == tl
+                and r["reason"] == "stopped"
+                and r["stopping_m"] is not None
+            }
+            for tl in fb_tier_labels
+        }
+        paired_stopped_cids = [
+            cid for cid in all_fb_cids if all(cid in stopped_by_tier[tl] for tl in fb_tier_labels)
+        ]
+        paired_set = set(paired_stopped_cids)
+        non_stopped_cases = [
+            {"tier_label": r["tier_label"], "case_id": r["case_id"], "reason": r["reason"]}
+            for r in fb_rows
+            if r["model"] == mkey and (r["reason"] != "stopped" or r["stopping_m"] is None)
+        ]
+
+        tier_stats: dict = {
+            "paired_stopped_case_ids": paired_stopped_cids,
+            "non_stopped_cases": non_stopped_cases,
+        }
         for tl, _, _, _ in fb_specs:
             sub = [r for r in fb_rows if r["model"] == mkey and r["tier_label"] == tl]
             stopped = [r for r in sub if r["reason"] == "stopped" and r["stopping_m"] is not None]
+            paired_stops = [r["stopping_m"] for r in stopped if r["case_id"] in paired_set]
             tier_stats[tl] = {
                 "n_total": len(sub),
                 "n_stopped": len(stopped),
                 "instab_count": sum(1 for r in sub if r["physical_instability"]),
                 "mean_stop_m": round(float(np.mean([r["stopping_m"] for r in stopped])), 3) if stopped else None,
+                "paired_n_stopped": len(paired_stops),
+                "paired_mean_stop_m": round(float(np.mean(paired_stops)), 3) if paired_stops else None,
                 "mean_peak_beta_deg": round(float(np.mean([r["valid_peak_beta_deg"] for r in sub])), 3),
                 "mean_yaw_rmse": round(float(np.mean([r["yaw_rmse_radps"] for r in sub])), 5),
             }
@@ -1300,8 +1352,8 @@ def main() -> None:
         "matrix", "pool", "tier_label", "tier_id", "model", "case_id", "category",
         "strategy", "feedback_source", "tau_b_ms", "delay_ms", "reason", "onset_sha256",
         "physical_instability", "stopping_m", "valid_peak_beta_deg", "yaw_rmse_radps",
-        "torque_rate_rms_nm_s", "abs_dyc_conflict_wheels_mean", "abs_dyc_conflict_duration_s",
-        "step_compute_us",
+        "yaw_rmse_controller_ref_radps", "torque_rate_rms_nm_s",
+        "abs_dyc_conflict_wheels_mean", "abs_dyc_conflict_duration_s", "step_compute_us",
     ]
     for fname, subset in [
         ("p4d_matrix1_generation.csv", m1_gen + m2_gen),
