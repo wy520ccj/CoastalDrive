@@ -132,3 +132,30 @@ def test_tagged_rotated_slabs_keep_exact_witnesses_and_skip_distant_boxes(monkey
         world.removeRigidBody(distant)
         world.removeRigidBody(bump)
         world.removeRigidBody(ground)
+
+
+def test_cached_radial_frames_follow_an_updated_real_transform():
+    from suspension_contacts import static_support_shapes
+
+    world, ground, bump, context = contact_case()
+    try:
+        body = BulletRigidBodyNode("query")
+        packet = static_support_shapes(world, body, BitMask32.bit(0), cache={}, packet_cache={})
+        first = RadialRoads(world, body, REFERENCE_DESIGN, packet)
+        again = RadialRoads(world, body, REFERENCE_DESIGN, packet)
+        assert all(a is b for a, b in zip(first.surfaces, again.surfaces, strict=True))
+
+        bump.setTransform(TransformState.makePosHpr(Vec3(-0.82, 0.3, 0.01), Vec3(0.0, 2.0, 0.0)))
+        updated = RadialRoads(world, body, REFERENCE_DESIGN, packet)
+        fresh = RadialRoads(world, body, REFERENCE_DESIGN)
+        up = np.array((0., 0., 1.))
+        axes = np.tile((1., 0., 0.), (4, 1))
+        reused = updated.query(context.centers, up, axes)
+        reference = fresh.query(context.centers, up, axes)
+        assert reused.hits == reference.hits
+        assert reused.deflection.tobytes() == reference.deflection.tobytes()
+        assert reused.normals.tobytes() == reference.normals.tobytes()
+        assert reused.offsets.tobytes() == reference.offsets.tobytes()
+    finally:
+        world.removeRigidBody(bump)
+        world.removeRigidBody(ground)

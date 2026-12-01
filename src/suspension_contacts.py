@@ -49,6 +49,7 @@ class StaticSupportShapes(tuple):
         value.joint_supported = all(supported for _body, supported, _parts in groups)
         value.hulls = {}
         value.hull_parts = {}
+        value.radial_frames = {}
         return value
 
     def install_hulls(self, hulls):

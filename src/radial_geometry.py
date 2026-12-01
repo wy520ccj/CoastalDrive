@@ -150,6 +150,19 @@ def _numpy_matvec_matches_box_kernel():
 _NATIVE_BOX_MATVEC = _numpy_matvec_matches_box_kernel()
 
 
+def _supported_radial_frame(road, part, body_pose, shape_pose):
+    _inverse, _frame, _translation, half, margin, plane, triangles, _bounds = part
+    body_rotation = quaternion_rotation(body_pose.getQuat())
+    rotation = body_rotation @ quaternion_rotation(shape_pose.getQuat())
+    position = np.asarray(tuple(body_pose.getPos())) + body_rotation @ np.asarray(tuple(shape_pose.getPos()))
+    frame, translation = rotation.T, -rotation.T @ position
+    vertices = tuple(product(*((-h,h) for h in half))) if half else ()
+    frame.flags.writeable = translation.flags.writeable = position.flags.writeable = False
+    surface = RadialSurface(road, frame, translation, vertices, plane, triangles, margin, half)
+    extent = np.abs(rotation) @ half if half and not margin else None
+    return surface, position, extent
+
+
 class RadialRoads:
     """当前子步真实静态几何的只读描述，不拥有另一套物体或积分状态。"""
 
@@ -161,6 +174,7 @@ class RadialRoads:
         car_y = float(body.getTransform().getPos().y)
         max_reach = config.wheelbase + config.wheel_radius + config.suspension_travel + 1.0
         surfaces, bounds = [], []
+        radial_frames = groups.radial_frames if isinstance(groups, StaticSupportShapes) else None
         has_bounds = False
         # 把板元真实世界包围盒扩张为可容纳轮胎包围球的轮心区间。
         reach = hypot(config.wheel_radius, config.wheel_width / 2)
@@ -169,20 +183,22 @@ class RadialRoads:
             y_span = road.getPythonTag("y_span")
             if y_span is not None and (car_y + max_reach < y_span[0] or car_y - max_reach > y_span[1]):
                 continue
+            body_pose = road.getTransform() if supported else None
             for index,part in enumerate(parts):
                 _inverse,_frame,_translation,half,margin,plane,triangles,_bounds = part
                 extent = None
                 if supported:
-                    body_pose,shape_pose = road.getTransform(),road.getShapeTransform(index)
-                    body_rotation = quaternion_rotation(body_pose.getQuat())
-                    rotation = body_rotation@quaternion_rotation(shape_pose.getQuat())
-                    position = np.asarray(tuple(body_pose.getPos()))+body_rotation@np.asarray(tuple(shape_pose.getPos()))
-                    vertices = tuple(product(*((-h,h) for h in half))) if half else ()
-                    surfaces.append(RadialSurface(road,rotation.T,-rotation.T@position,
-                        vertices,plane,triangles,margin,half))
+                    shape_pose = road.getShapeTransform(index)
+                    cached = radial_frames.get(id(part)) if radial_frames is not None else None
+                    if cached is None or cached[0] != body_pose or cached[1] != shape_pose:
+                        surface, position, local_extent = _supported_radial_frame(road, part, body_pose, shape_pose)
+                        if radial_frames is not None:
+                            radial_frames[id(part)] = body_pose, shape_pose, surface, position, local_extent
+                    else:
+                        surface, position, local_extent = cached[2:]
+                    surfaces.append(surface)
                     if y_span is not None and half and margin==0. and plane is None and triangles is None:
-                        extent = np.abs(rotation) @ half
-                        extent += reach + rounding * (np.abs(position) + extent + reach + 1.)
+                        extent = local_extent + (reach + rounding * (np.abs(position) + local_extent + reach + 1.))
                         bounds.append(tuple(position - extent) + tuple(position + extent))
                         has_bounds = True
                 elif isinstance(groups,StaticSupportShapes) and road in groups.hulls:
