@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import product
+from math import hypot
 
 import numpy as np
 from panda3d.core import BitMask32
@@ -131,18 +132,25 @@ class RadialSurface:
 class RadialRoads:
     """当前子步真实静态几何的只读描述，不拥有另一套物体或积分状态。"""
 
+    box_bounds = None
+
     def __init__(self, world, body, config, static_shapes=None):
         groups = (static_support_shapes(world,body,BitMask32.bit(0),packet_cache={})
                   if static_shapes is None else static_shapes)
         car_y = float(body.getTransform().getPos().y)
         max_reach = config.wheelbase + config.wheel_radius + config.suspension_travel + 1.0
-        surfaces = []
+        surfaces, bounds = [], []
+        has_bounds = False
+        # 把板元真实世界包围盒扩张为可容纳轮胎包围球的轮心区间。
+        reach = hypot(config.wheel_radius, config.wheel_width / 2)
+        rounding = 64 * np.finfo(float).eps
         for road,supported,parts in groups:
             y_span = road.getPythonTag("y_span")
             if y_span is not None and (car_y + max_reach < y_span[0] or car_y - max_reach > y_span[1]):
                 continue
             for index,part in enumerate(parts):
                 _inverse,_frame,_translation,half,margin,plane,triangles,_bounds = part
+                extent = None
                 if supported:
                     body_pose,shape_pose = road.getTransform(),road.getShapeTransform(index)
                     body_rotation = quaternion_rotation(body_pose.getQuat())
@@ -151,6 +159,11 @@ class RadialRoads:
                     vertices = tuple(product(*((-h,h) for h in half))) if half else ()
                     surfaces.append(RadialSurface(road,rotation.T,-rotation.T@position,
                         vertices,plane,triangles,margin,half))
+                    if y_span is not None and half and margin==0. and plane is None and triangles is None:
+                        extent = np.abs(rotation) @ half
+                        extent += reach + rounding * (np.abs(position) + extent + reach + 1.)
+                        bounds.append(tuple(position - extent) + tuple(position + extent))
+                        has_bounds = True
                 elif isinstance(groups,StaticSupportShapes) and road in groups.hulls:
                     hull = groups.hull_parts[id(part)]
                     rotation_body = quaternion_rotation(hull.body_pose[3:])
@@ -160,7 +173,10 @@ class RadialRoads:
                         hull.vertices,None,None,hull.margin))
                 else:
                     raise ValueError(f"独立轮心有符号接触尚不支持该静态形状：{road.getName()}")
+                if extent is None:
+                    bounds.append((float("-inf"),) * 3 + (float("inf"),) * 3)
         self.surfaces,self.config = tuple(surfaces),config
+        self.box_bounds = np.asarray(bounds) if has_bounds else None
 
     def query(self, centers, up, axes, *, surface_cache=None):
         """缓存仅供持有本描述/配置的有限接触对象使用，下一子步必须重建。"""
@@ -178,9 +194,11 @@ class RadialRoads:
                            for surface,cache in zip(self.surfaces,surface_cache,strict=True))
         touch,distances = np.zeros(count),np.zeros(count)
         points,hit_normals = np.zeros((count,3)),np.zeros((count,3))
+        # 旧检查点和独立几何描述可以只提供 surfaces。
+        bounds = getattr(self, "box_bounds", None) if centers.dtype == np.float64 else None
         hits = radial_query_hits((self.surfaces,planes,centers,axes,keys,surface_cache,config,RadialHit,
                                   config.wheel_radius+config.suspension_travel),
-                                 (touch,distances,points,hit_normals),count)
+                                 (touch,distances,points,hit_normals),count,bounds)
         delta = np.empty(count)
         offsets,normals,tangents,laterals,normal_offsets = (np.empty((count,3)) for _ in range(5))
         radial_contact_frames((centers,axes,up,touch,distances,points,hit_normals),

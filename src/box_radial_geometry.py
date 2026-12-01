@@ -10,6 +10,7 @@ from wheel_contact_kernels import (
     box_edge_frames,
     box_edge_proof,
     box_face_candidates,
+    box_section as _native_box_section,
 )
 
 from unsprung_dynamics import small_norm
@@ -67,8 +68,20 @@ def box_section(center,axis,half,config):
     center_native,axis_native = np.asarray(center,dtype=float),np.asarray(axis,dtype=float)
     parameters = config.wheel_radius,config.wheel_width/2,config.wheel_shoulder_radius,config.wheel_crown_height,np.pi/2
     tolerance = 128*np.finfo(float).eps*max(1.,small_norm(center),max(half))
-    axis_normals,axis_wheels = np.empty((6,3)),np.empty((6,3))
     half_native = np.asarray(half,dtype=float)
+    if center.dtype==axis.dtype==half.dtype==np.float64:
+        dtype, bits = axis.dtype.str, axis.tobytes()
+        parameter_bits = struct.pack('=4d',*parameters[:4])
+
+        def curvature(free):
+            return _axis_curvature(dtype,bits,*parameters[:4],parameter_bits,free)
+
+        result = _native_box_section((center_native,axis_native,half_native),*parameters,tolerance,curvature,np.cos,np.sin)
+        if result is None:
+            return None
+        distance,normal,wheel,road,plane = result
+        return distance,np.asarray(normal),np.asarray(wheel),np.asarray(road),plane
+    axis_normals,axis_wheels = np.empty((6,3)),np.empty((6,3))
     face_distances,face_roads,face_eligible = np.empty(6),np.empty((6,3)),np.empty(6)
     box_face_candidates((center_native,axis_native,half_native),
                         (axis_normals,axis_wheels,face_distances,face_roads,face_eligible),

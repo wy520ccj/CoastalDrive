@@ -89,3 +89,46 @@ def test_same_plane_small_motion_keeps_analytic_pressure_gradient_without_cancel
         assert result.contacts.normal[:,[0,1]].max()==0.
     finally:
         world.removeRigidBody(bump);world.removeRigidBody(ground)
+
+
+def test_tagged_rotated_slabs_keep_exact_witnesses_and_skip_distant_boxes(monkeypatch):
+    from radial_geometry import RadialSurface
+
+    world, ground, bump, context = contact_case()
+    bump.setPythonTag("y_span", (0.0, 0.9))
+    bump.setTransform(TransformState.makePosHpr(Vec3(-0.84, 0.45, 0.005), Vec3(0.0, 1.5, 0.0)))
+    distant = BulletRigidBodyNode("distant-shoulder")
+    shape = BulletBoxShape(Vec3(0.24, 0.45, 0.005))
+    shape.setMargin(0.0)
+    distant.addShape(shape)
+    distant.setTransform(TransformState.makePos(Vec3(3.0, 0.45, 0.005)))
+    distant.setPythonTag("y_span", (0.0, 0.9))
+    distant.setIntoCollideMask(BitMask32.bit(0))
+    world.attachRigidBody(distant)
+    try:
+        roads = RadialRoads(world, BulletRigidBodyNode("query"), REFERENCE_DESIGN)
+        assert roads.box_bounds is not None
+        queried = []
+        original = RadialSurface.query
+
+        def count(surface, *args):
+            queried.append(surface.body)
+            yield from original(surface, *args)
+
+        monkeypatch.setattr(RadialSurface, "query", count)
+        centers = context.centers.copy()
+        centers[0, 1] = 0.15
+        axes = np.tile((1.0, 0.0, 0.0), (4, 1))
+        up = np.array((0.0, 0.0, 1.0))
+        actual = roads.query(centers, up, axes)
+        assert distant not in queried
+        roads.box_bounds = None
+        reference = roads.query(centers, up, axes)
+        assert distant in queried
+        assert actual.hits == reference.hits
+        for field in ("deflection", "offsets", "normals", "tangents", "laterals", "normal_offsets"):
+            assert getattr(actual, field).tobytes() == getattr(reference, field).tobytes()
+    finally:
+        world.removeRigidBody(distant)
+        world.removeRigidBody(bump)
+        world.removeRigidBody(ground)
