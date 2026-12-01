@@ -488,14 +488,14 @@ class Vehicle:
                     normals.append(tuple(contact.getContactNormalWs()))
         return contact_grade(heading, normals)
 
-    def after_step(self, previous_velocity):
+    def after_step(self, previous_velocity, *, static_shapes=None):
         self._contact_ready = True
         self._contact_tick += 1
         if not self.coupled_suspension:
             self._wheel_contacts = read_wheel_contacts(self._vehicle, self.on_asphalt)
         if self.config.unsprung_enabled:
             previous = self._unsprung_observation
-            current = observe_unsprung(self,self._contact_tick)
+            current = observe_unsprung(self,self._contact_tick,static_shapes=static_shapes)
             # 完成步速度差提供惯性加速度；不把车身坐标分量的变化误当成加速度。
             self._unsprung_observation = replace(current,
                 sprung_acceleration=tuple((v-old)/FIXED_DT for v,old in zip(current.sprung_velocity,previous_velocity)),

@@ -141,4 +141,7 @@ def advance_world(world, cars, *, substeps, observe=None, static_cache=None, pac
         if observe is not None:
             observe(before, index == substeps - 1)
     for (car, _action), velocity in zip(cars, velocities):
-        car.after_step(velocity)
+        if car.config.unsprung_enabled and packet_cache is not None:
+            car.after_step(velocity, static_shapes=static_shapes)
+        else:
+            car.after_step(velocity)

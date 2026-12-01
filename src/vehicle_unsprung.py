@@ -300,12 +300,13 @@ def publish_tires(car, source, result):
     car.tires.states = tuple(states)
 
 
-def observe_unsprung(car, tick):
+def observe_unsprung(car, tick, *, static_shapes=None):
     """只读真实车身/轮心与已积分轴速，采样不修改自由度。"""
     angles = tuple(s.steering for s in (car.tires.states if car.config.suspension_kc_enabled else car.tires.states[:2]))
     position,rotation,centers,speeds,q,u,_xy,v = read_kinematics(car)
     axes = wheel_axes(rotation,angles)
-    geometry = read_unsprung_geometry(car._world,car._chassis,centers,rotation[:,2],axes,car.config)
+    geometry = read_unsprung_geometry(car._world,car._chassis,centers,rotation[:,2],axes,car.config,
+        static_shapes=static_shapes)
     pending = car._unsprung_pending
     loads = np.array([s.normal_load for s in car.tires.states]) if pending is None else pending[1].normal.normal_force
     axial = np.array([s.suspension_force for s in car._wheel_contacts]) if pending is None and car._wheel_contacts else (
