@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from course_coordinates import cd_steer_deg_to_iso
+from mechanical_kernels import soft_qp_coordinates
 from tire_properties import tire_grip, tire_grip_xy, tire_stiffness
 from vehicle_state import VehicleCommand
 from vehicle_steering import wheel_angles
@@ -572,12 +573,6 @@ def solve_box_qp_4(hessian: np.ndarray, grad: np.ndarray,
     return x, kkt_res
 
 
-def _clip_scalar(value: float, lower: float, upper: float) -> float:
-    if lower > upper or value > upper:
-        return upper
-    return max(value, lower)
-
-
 def solve_soft_box_qp_4(
     hessian: np.ndarray,
     grad: np.ndarray,
@@ -596,32 +591,9 @@ def solve_soft_box_qp_4(
     """
     x = np.clip(np.zeros(4) if x0 is None else np.array(x0, dtype=float), lower, upper)
     diag = np.maximum(np.diag(hessian), 1e-12)
-    for _ in range(max_iter):
-        prev = x.copy()
-        for i in range(4):
-            lo, hi = float(lower[i]), float(upper[i])
-            if hi <= lo + 1e-12:
-                x[i] = lo
-                continue
-            h_ii = float(diag[i])
-            # 去掉对角项后的线性偏导常数项 r_other = sum_{j!=i} H_ij x_j + g_i
-            r_other = float(hessian[i] @ x - h_ii * x[i] + grad[i])
-            s_i = float(soft_limit[i])
-            lam_i = float(slack_penalty[i])
-            if hi <= s_i + 1e-12 or lam_i <= 0.0:
-                x[i] = _clip_scalar(-r_other / h_ii, lo, hi)
-                continue
-            # 区间 1: [lo, min(hi, s_i)]（无松弛）
-            hi1 = min(hi, s_i)
-            x1 = _clip_scalar(-r_other / h_ii, lo, hi1) if hi1 >= lo else lo
-            # 区间 2: [max(lo, s_i), hi]（启用松弛惩罚）
-            lo2 = max(lo, s_i)
-            x2 = _clip_scalar((lam_i * s_i - r_other) / (h_ii + lam_i), lo2, hi)
-            v1 = 0.5 * h_ii * x1 * x1 + r_other * x1 + 0.5 * lam_i * max(0.0, x1 - s_i) ** 2
-            v2 = 0.5 * h_ii * x2 * x2 + r_other * x2 + 0.5 * lam_i * max(0.0, x2 - s_i) ** 2
-            x[i] = x1 if v1 <= v2 else x2
-        if float(np.max(np.abs(x - prev))) < 1e-11:
-            break
+    x = np.array(soft_qp_coordinates(
+        hessian, grad, lower, upper, soft_limit, slack_penalty, diag, x, max_iter
+    ))
 
     g_soft = hessian @ x + grad + slack_penalty * np.maximum(0.0, x - soft_limit)
     eff_diag = diag + np.where(x > soft_limit, slack_penalty, 0.0)

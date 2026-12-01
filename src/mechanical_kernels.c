@@ -2613,6 +2613,53 @@ static int rolling_root_values(ForceEvaluation evaluate,void *context,double gri
     }
     rolling_root_failure("轮胎滚动隐式积分超过20次迭代：残差 ",error); return 0;
 }
+static double clip_qp(double value,double lower,double upper) {
+    if (lower>upper || value>upper) return upper;
+    return value<lower ? lower : value;
+}
+
+static double soft_qp_objective(double h,double r,double limit,double penalty,double force) {
+    double slack=fmax(0.,force-limit);
+    return .5*h*force*force+r*force+.5*penalty*pow(slack,2.);
+}
+
+static PyObject *soft_qp_coordinates(PyObject *self,PyObject *args) {
+    PyObject *hessian,*gradient,*lower,*upper,*soft,*penalty,*diagonal,*initial;
+    int max_iter;
+    if (!PyArg_ParseTuple(args,"OOOOOOOOi",&hessian,&gradient,&lower,&upper,&soft,&penalty,
+        &diagonal,&initial,&max_iter)) return NULL;
+    double h[16],g[4],lo[4],hi[4],s[4],lambda[4],diag[4],x[4];
+    if (!matrix_values(hessian,h,4,4) || !vector(gradient,g,4) || !vector(lower,lo,4) ||
+        !vector(upper,hi,4) || !vector(soft,s,4) || !vector(penalty,lambda,4) ||
+        !vector(diagonal,diag,4) || !vector(initial,x,4)) return NULL;
+    for (int iteration=0;iteration<max_iter;++iteration) {
+        double change=0.;
+        for (int i=0;i<4;++i) {
+            double old=x[i],force=lo[i];
+            if (hi[i]>lo[i]+1e-12) {
+                const double *row=h+4*i;
+                double dot=((row[0]*x[0]+row[1]*x[1])+row[2]*x[2])+row[3]*x[3];
+                double r=dot-diag[i]*old+g[i];
+                double unconstrained=-r/diag[i];
+                if (hi[i]<=s[i]+1e-12 || lambda[i]<=0.) {
+                    force=clip_qp(unconstrained,lo[i],hi[i]);
+                } else {
+                    double hi1=fmin(hi[i],s[i]);
+                    double x1=hi1>=lo[i] ? clip_qp(unconstrained,lo[i],hi1) : lo[i];
+                    double lo2=fmax(lo[i],s[i]);
+                    double x2=clip_qp((lambda[i]*s[i]-r)/(diag[i]+lambda[i]),lo2,hi[i]);
+                    force=soft_qp_objective(diag[i],r,s[i],lambda[i],x1)<=
+                          soft_qp_objective(diag[i],r,s[i],lambda[i],x2) ? x1 : x2;
+                }
+            }
+            x[i]=force;
+            change=fmax(change,fabs(force-old));
+        }
+        if (change<1e-11) break;
+    }
+    return Py_BuildValue("(dddd)",x[0],x[1],x[2],x[3]);
+}
+
 static PyObject *rolling_force_solution(PyObject *self,PyObject *args) {
     CallbackForce context;
     PyObject *initial,*hypot_function;
@@ -3225,6 +3272,7 @@ static PyMethodDef methods[] = {
     {"wheel_residuals", (PyCFunction)wheel_residuals, METH_VARARGS, "同一末状态四轮接触与制动残差"},
     {"wheel_brake_correction", (PyCFunction)wheel_brake_correction, METH_VARARGS, "同一端口分区四轮制动联合修正"},
     {"suspension_residuals", (PyCFunction)suspension_residuals, METH_VARARGS, "原法向/几何共轭残差"},
+    {"soft_qp_coordinates", (PyCFunction)soft_qp_coordinates, METH_VARARGS, "四维软约束制动力分配的坐标迭代"},
     {"pacejka52_parameters", (PyCFunction)pacejka52_parameters, METH_VARARGS, "编译轮胎的固定参数包"},
     {"loaded_wheel_force_solution", (PyCFunction)loaded_wheel_force_solution, METH_VARARGS, "当前跨轮自由状态与原轮力求根共入口"},
     {"wheel_free_state", (PyCFunction)wheel_free_state, METH_VARARGS, "当前跨轮/法向载荷直接组合局部自由状态"},
