@@ -677,39 +677,49 @@ static int lab_box_section_value(const LabBoxCone *cone,double angle,double norm
     return lab_box_section_trig(cone,angle,trig) && lab_box_from_trig(cone,trig[0],trig[1],normal,wheel,values);
 }
 
-static PyObject *box_section_native(PyObject *self,PyObject *args) {
-    PyObject *inputs,*curvature;
-    LabBoxCone cone;
-    double ceiling,tolerance;
-    if (!PyArg_ParseTuple(args,"OddddddOOO",&inputs,&cone.radius,&cone.half_width,&cone.shoulder,&cone.crown,
-        &ceiling,&tolerance,&curvature,&cone.cosine,&cone.sine)) return NULL;
-    const Py_ssize_t shape[1]={3};
-    Py_buffer v[3]={{0}};
-    if (!PyTuple_Check(inputs) || PyTuple_GET_SIZE(inputs)!=3) {
-        PyErr_SetString(PyExc_ValueError,"Box剖面须提供轮心、轴向和半边长");
-        return NULL;
-    }
-    for (int i=0;i<3;++i)
-        if (!lab_array(PyTuple_GET_ITEM(inputs,i),&v[i],1,shape,0)) {lab_release(v,3);return NULL;}
-    double half[3],normals[6][3],wheels[6][3];
-    for (int j=0;j<3;++j) {
-        cone.center[j]=lab_get(v,j,0);cone.axis[j]=lab_get(v+1,j,0);half[j]=lab_get(v+2,j,0);
-    }
-    lab_release(v,3);
+
+/* 同一已验证的双精度 Box 本构，直接在轮心批量遍历中调用。 */
+static int lab_fast_box_curvature(const LabBoxCone *cone,int axis,double values[3]) {
+    double sum=0.;
+    for (int j=0;j<3;++j)
+        if (j!=axis) sum+=cone->axis[j]*cone->axis[j];
+    double rho=sqrt(sum);
+    if (rho>=1.) return 0;
+    double q=sqrt(1.-rho*rho);
+    double radius=cone->radius-cone->shoulder,width=cone->half_width-cone->shoulder;
+    double coefficient=width*width/(4.*cone->crown);
+    double q3=pow(q,3.);
+    double first=radius*rho/q+coefficient*(2.*rho/q+pow(rho,3.)/q3);
+    double second=radius/q3+coefficient*(2.+rho*rho)/pow(q,5.);
+    if (rho>2.*cone->crown/sqrt(width*width+4.*cone->crown*cone->crown))
+        first=fmax(first,width+radius*rho/q);
+    values[0]=first*rho;
+    values[1]=second*rho*rho+first*rho;
+    values[2]=(radius-cone->crown)*q+cone->shoulder;
+    return 1;
+}
+static int lab_box_section_values(PyObject *self,LabBoxCone cone,const double half[3],double ceiling,
+    double tolerance,PyObject *curvature,LabBoxWitness *witness) {
+    double normals[6][3],wheels[6][3];
     if (!lab_box_axis_values(self,cone.center,cone.axis,cone.radius,cone.half_width,cone.shoulder,cone.crown,normals,wheels))
-        return NULL;
+        return -1;
     double trig_lo[2],trig_hi[2];
     int trig_ready=0;
     for (int free_axis=0;free_axis<3;++free_axis) {
         double clearance=fmin(half[free_axis]-wheels[2*free_axis][free_axis],wheels[2*free_axis+1][free_axis]+half[free_axis]);
         if (clearance<=0.) continue;
-        PyObject *constraints=PyObject_CallFunction(curvature,"i",free_axis);
-        if (!constraints) return NULL;
-        if (constraints==Py_None) {Py_DECREF(constraints);continue;}
-        double first,second,lower_support;
-        int parsed=PyArg_ParseTuple(constraints,"ddd",&first,&second,&lower_support);
-        Py_DECREF(constraints);
-        if (!parsed) return NULL;
+        double values[3];
+        if (curvature==NULL) {
+            if (!lab_fast_box_curvature(&cone,free_axis,values)) continue;
+        } else {
+            PyObject *constraints=PyObject_CallFunction(curvature,"i",free_axis);
+            if (!constraints) return -1;
+            if (constraints==Py_None) {Py_DECREF(constraints);continue;}
+            int parsed=PyArg_ParseTuple(constraints,"ddd",values,values+1,values+2);
+            Py_DECREF(constraints);
+            if (!parsed) return -1;
+        }
+        double first=values[0],second=values[1],lower_support=values[2];
         int fixed[2],count=0;
         LabBoxWitness best={0};
         for (int index=0;index<3;++index) {
@@ -726,7 +736,7 @@ static PyObject *box_section_native(PyObject *self,PyObject *args) {
             }
         }
         if (!trig_ready) {
-            if (!lab_box_section_trig(&cone,0.,trig_lo) || !lab_box_section_trig(&cone,ceiling,trig_hi)) return NULL;
+            if (!lab_box_section_trig(&cone,0.,trig_lo) || !lab_box_section_trig(&cone,ceiling,trig_hi)) return -1;
             trig_ready=1;
         }
         double max_bound=-INFINITY;
@@ -742,7 +752,7 @@ static PyObject *box_section_native(PyObject *self,PyObject *args) {
             }
             double normal[3],wheel[3],at_lo[2],at_hi[2],bounds[3];
             if (!lab_box_from_trig(&cone,trig_lo[0],trig_lo[1],normal,wheel,at_lo) ||
-                !lab_box_from_trig(&cone,trig_hi[0],trig_hi[1],normal,wheel,at_hi)) return NULL;
+                !lab_box_from_trig(&cone,trig_hi[0],trig_hi[1],normal,wheel,at_hi)) return -1;
             double upper=fmax(at_lo[0],at_hi[0]);
             box_edge_bounds_values(delta[0],delta[1],first,bounds);
             double critical=bounds[0],minimum_dot=bounds[1],maximum_dot=bounds[2];
@@ -751,10 +761,10 @@ static PyObject *box_section_native(PyObject *self,PyObject *args) {
                     double lo=0.,hi=ceiling,values[2];
                     for (int iteration=0;iteration<52;++iteration) {
                         double middle=(lo+hi)/2.;
-                        if (!lab_box_section_value(&cone,middle,normal,wheel,values)) return NULL;
+                        if (!lab_box_section_value(&cone,middle,normal,wheel,values)) return -1;
                         if (values[1]>0.) lo=middle;else hi=middle;
                     }
-                    if (!lab_box_section_value(&cone,(lo+hi)/2.,normal,wheel,values)) return NULL;
+                    if (!lab_box_section_value(&cone,(lo+hi)/2.,normal,wheel,values)) return -1;
                     double distance=values[0],road[3],squared=0.;
                     upper=fmax(upper,distance);
                     memcpy(road,cone.edge,sizeof(road));road[free_axis]=wheel[free_axis];
@@ -771,9 +781,35 @@ static PyObject *box_section_native(PyObject *self,PyObject *args) {
             max_bound=fmax(max_bound,upper);
         }
         if (best.found && (best.distance>=0. || (-best.distance<clearance && max_bound<=best.distance+tolerance)))
-            return lab_box_witness_object(&best);
+            {*witness=best;return 1;}
     }
-    Py_RETURN_NONE;
+    return 0;
+}
+
+static PyObject *box_section_native(PyObject *self,PyObject *args) {
+    PyObject *inputs,*curvature;
+    LabBoxCone cone;
+    double ceiling,tolerance;
+    if (!PyArg_ParseTuple(args,"OddddddOOO",&inputs,&cone.radius,&cone.half_width,&cone.shoulder,&cone.crown,
+        &ceiling,&tolerance,&curvature,&cone.cosine,&cone.sine)) return NULL;
+    const Py_ssize_t shape[1]={3};
+    Py_buffer v[3]={{0}};
+    if (!PyTuple_Check(inputs) || PyTuple_GET_SIZE(inputs)!=3) {
+        PyErr_SetString(PyExc_ValueError,"Box剖面须提供轮心、轴向和半边长");
+        return NULL;
+    }
+    for (int i=0;i<3;++i)
+        if (!lab_array(PyTuple_GET_ITEM(inputs,i),&v[i],1,shape,0)) {lab_release(v,3);return NULL;}
+    double half[3];
+    for (int j=0;j<3;++j) {
+        cone.center[j]=lab_get(v,j,0);cone.axis[j]=lab_get(v+1,j,0);half[j]=lab_get(v+2,j,0);
+    }
+    lab_release(v,3);
+    LabBoxWitness witness;
+    int result=lab_box_section_values(self,cone,half,ceiling,tolerance,curvature,&witness);
+    if (result<0) return NULL;
+    if (result==0) Py_RETURN_NONE;
+    return lab_box_witness_object(&witness);
 }
 
 /* 仍按原轮心/表面次序调用真实查询；只有完整成功的候选元组才进入本子步缓存。 */
@@ -834,10 +870,70 @@ static PyObject *radial_selected_hit(PyObject *best,PyObject *hit_type,Py_buffer
     PyObject *hit=PyObject_CallFunctionObjArgs(hit_type,PyTuple_GET_ITEM(best,3),point_tuple,normal_tuple,PyTuple_GET_ITEM(best,4),NULL);
     Py_DECREF(point_tuple); Py_DECREF(normal_tuple); return hit;
 }
+
+/* 0 是范围外，1 是已证明的见证点，2 交给原精确凸体路径，-1 是错误。 */
+static int lab_radial_box_candidate(PyObject *module,const Py_buffer *packet,int index,
+    const double center[3],const double axis[3],const double tire[4],double max_distance,PyObject **result) {
+#ifndef _WIN32
+    return 2;
+#else
+    double f[3][3],translation[3],half[3],local_center[3],local_axis[3];
+    for (int j=0;j<3;++j) {
+        for (int k=0;k<3;++k) f[j][k]=lab_get(packet,index,3*j+k);
+        translation[j]=lab_get(packet,index,9+j);
+        half[j]=lab_get(packet,index,12+j);
+        local_center[j]=lab_dot(f[j],center)+translation[j];
+        local_axis[j]=lab_dot(f[j],axis);
+    }
+    LabBoxCone cone={.radius=tire[0],.half_width=tire[1],.shoulder=tire[2],.crown=tire[3]};
+    double normals[6][3],wheels[6][3];
+    if (!lab_box_axis_values(module,local_center,local_axis,tire[0],tire[1],tire[2],tire[3],normals,wheels))
+        return -1;
+    double gap_squared=0.;
+    for (int j=0;j<3;++j) {
+        double gap=fmax(0.,fmax(wheels[2*j+1][j]-half[j],-half[j]-wheels[2*j][j]));
+        gap_squared+=gap*gap;
+    }
+    if (sqrt(gap_squared)>max_distance) return 0;
+    if (!(cone.crown>0.)) return 2;
+
+    double axis_length=sqrt(lab_dot(local_axis,local_axis));
+    for (int j=0;j<3;++j) {
+        cone.center[j]=local_center[j];
+        cone.axis[j]=local_axis[j]/axis_length;
+    }
+    double scale=fmax(1.,sqrt(lab_dot(local_center,local_center)));
+    for (int j=0;j<3;++j) scale=fmax(scale,half[j]);
+    const double ceiling=1.5707963267948966;
+    LabBoxWitness witness;
+    int status=lab_box_section_values(module,cone,half,ceiling,128.*DBL_EPSILON*scale,NULL,&witness);
+    if (status<0) return -1;
+    if (status==0) return 2;
+
+    double normal[3],point[3],delta[3];
+    for (int j=0;j<3;++j) delta[j]=witness.road[j]-translation[j];
+    for (int j=0;j<3;++j) {
+        /* 当前 NumPy 对行主序 3×3 使用这个 FMA 顺序。 */
+        normal[j]=fma(f[2][j],witness.normal[2],fma(f[0][j],witness.normal[0],f[1][j]*witness.normal[1]));
+        point[j]=fma(f[2][j],delta[2],fma(f[0][j],delta[0],f[1][j]*delta[1]));
+    }
+    double normal_length=sqrt(lab_dot(normal,normal));
+    for (int j=0;j<3;++j) normal[j]/=normal_length;
+    PyObject *plane=witness.plane
+        ? Py_BuildValue("((ddd)d)",normal[0],normal[1],normal[2],witness.plane_offset-lab_dot(witness.normal,translation))
+        : Py_NewRef(Py_None);
+    if (!plane) return -1;
+    PyObject *candidate=Py_BuildValue("(d(ddd)(ddd)N)",witness.distance,normal[0],normal[1],normal[2],point[0],point[1],point[2],plane);
+    if (!candidate) return -1;
+    *result=PyTuple_Pack(1,candidate);
+    Py_DECREF(candidate);
+    return *result ? 1 : -1;
+#endif
+}
 static PyObject *radial_query_hits_native(PyObject *self,PyObject *args) {
-    PyObject *objects,*outputs,*bounds=Py_None;
+    PyObject *objects,*outputs,*bounds=Py_None,*boxes=Py_None,*tire_input=Py_None;
     Py_ssize_t count;
-    if (!PyArg_ParseTuple(args,"OOn|O",&objects,&outputs,&count,&bounds)) return NULL;
+    if (!PyArg_ParseTuple(args,"OOn|OOO",&objects,&outputs,&count,&bounds,&boxes,&tire_input)) return NULL;
     if (!PyTuple_Check(objects) || PyTuple_GET_SIZE(objects)!=9 || count<0 || count>INT_MAX) {
         PyErr_SetString(PyExc_ValueError,"真实接触遍历参数数量或轮心数不符"); return NULL;
     }
@@ -847,7 +943,11 @@ static PyObject *radial_query_hits_native(PyObject *self,PyObject *args) {
     PyObject *empty=PyTuple_New(0);
     const int dimensions[4]={1,1,2,2};
     const Py_ssize_t shapes[4][3]={{count},{count},{count,3},{count,3}};
-    Py_buffer v[4]={{0}},bounds_view={0},center_view={0};
+    Py_buffer v[4]={{0}},bounds_view={0},center_view={0},box_view={0},axis_view={0};
+    double tire[4];
+    if (boxes!=Py_None && bounds==Py_None) {
+        PyErr_SetString(PyExc_ValueError,"板元参数须配合轮心边界");goto error;
+    }
     if (!empty || !lab_buffers(empty,outputs,v,0,4,dimensions,shapes,-1,-1)) goto error;
     Py_CLEAR(empty);
     surfaces=PySequence_Fast(PyTuple_GET_ITEM(objects,0),"真实表面须为序列");
@@ -861,6 +961,18 @@ static PyObject *radial_query_hits_native(PyObject *self,PyObject *args) {
         const Py_ssize_t bounds_shape[2]={surface_count,6},center_shape[2]={count,3};
         if (!lab_array(bounds,&bounds_view,2,bounds_shape,0) ||
             !lab_array(PyTuple_GET_ITEM(objects,2),&center_view,2,center_shape,0)) goto error;
+    }
+    if (boxes!=Py_None) {
+        const Py_ssize_t box_shape[2]={surface_count,15},axis_shape[2]={count,3};
+        if (!lab_array(boxes,&box_view,2,box_shape,0) || !lab_array(PyTuple_GET_ITEM(objects,3),&axis_view,2,axis_shape,0)
+            || !PyTuple_Check(tire_input) || PyTuple_GET_SIZE(tire_input)!=4) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"轮胎尺寸须为四项");
+            goto error;
+        }
+        for (int i=0;i<4;++i) {
+            tire[i]=PyFloat_AsDouble(PyTuple_GET_ITEM(tire_input,i));
+            if (PyErr_Occurred()) goto error;
+        }
     }
     PyObject *keys=PyTuple_GET_ITEM(objects,4),*cache_input=PyTuple_GET_ITEM(objects,5);
     PyObject *config=PyTuple_GET_ITEM(objects,6),*hit_type=PyTuple_GET_ITEM(objects,7),*limit=PyTuple_GET_ITEM(objects,8);
@@ -888,7 +1000,8 @@ static PyObject *radial_query_hits_native(PyObject *self,PyObject *args) {
         if (!center) { if (PyErr_Occurred()) goto error; break; }
         axis=PyIter_Next(axes);
         if (!axis) { if (PyErr_Occurred()) goto error; Py_CLEAR(center); break; }
-        double xyz[3],distance_limit=max_distance;
+        double xyz[3],direction[3],distance_limit=max_distance;
+        if (boxes!=Py_None) lab_row(&axis_view,row,direction);
         if (bounds!=Py_None) lab_row(&center_view,row,xyz);
         for (Py_ssize_t index=0;index<surface_count;++index) {
             if (bounds!=Py_None && (
@@ -902,7 +1015,20 @@ static PyObject *radial_query_hits_native(PyObject *self,PyObject *args) {
             PyObject *surface=PySequence_Fast_GET_ITEM(surfaces,index),*values=PySequence_Fast_GET_ITEM(planes,index);
             PyObject *cache=caches ? PySequence_Fast_GET_ITEM(caches,index) : Py_None;
             PyObject *key=caches ? PyTuple_GET_ITEM(keys,row) : Py_None;
-            candidates=radial_surface_candidates(surface,values,row,center,axis,config,cache,key,query_name);
+            if (boxes!=Py_None && lab_get(&box_view,(int)index,12)>0.) {
+                if (cache!=Py_None) {
+                    PyObject *cached=PyDict_GetItemWithError(cache,key);
+                    if (cached && cached!=Py_None) candidates=Py_NewRef(cached);
+                    if (PyErr_Occurred()) goto error;
+                }
+                if (!candidates) {
+                    int status=lab_radial_box_candidate(self,&box_view,(int)index,xyz,direction,tire,max_distance,&candidates);
+                    if (status<0) goto error;
+                    if (status==0) continue;
+                    if (status==1 && cache!=Py_None && PyDict_SetItem(cache,key,candidates)<0) goto error;
+                }
+            }
+            if (!candidates) candidates=radial_surface_candidates(surface,values,row,center,axis,config,cache,key,query_name);
             if (!candidates) goto error;
             iterator=PyObject_GetIter(candidates); Py_CLEAR(candidates);
             if (!iterator) goto error;
@@ -927,11 +1053,13 @@ static PyObject *radial_query_hits_native(PyObject *self,PyObject *args) {
         Py_CLEAR(best); Py_CLEAR(center); Py_CLEAR(axis);
     }
     lab_release(&bounds_view,1); lab_release(&center_view,1);
+    lab_release(&box_view,1); lab_release(&axis_view,1);
     lab_release(v,4); Py_DECREF(surfaces); Py_DECREF(planes); Py_XDECREF(caches);
     Py_DECREF(centers); Py_DECREF(axes); Py_DECREF(slope); Py_DECREF(vertical);
     Py_DECREF(query_name); Py_DECREF(body_name); return hits;
 error:
     lab_release(&bounds_view,1); lab_release(&center_view,1);
+    lab_release(&box_view,1); lab_release(&axis_view,1);
     lab_release(v,4); Py_XDECREF(empty); Py_XDECREF(surfaces); Py_XDECREF(planes); Py_XDECREF(caches);
     Py_XDECREF(centers); Py_XDECREF(axes); Py_XDECREF(center); Py_XDECREF(axis); Py_XDECREF(candidates);
     Py_XDECREF(iterator); Py_XDECREF(candidate); Py_XDECREF(best); Py_XDECREF(hits); Py_XDECREF(slope); Py_XDECREF(vertical);

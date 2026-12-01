@@ -1,9 +1,10 @@
 """唯一世界静态道路的连续有符号接触；轮心/轮轴可为共同求解的试探末构型。"""
 
+import sys
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import product
-from math import hypot
+from math import fma, hypot
 
 import numpy as np
 from panda3d.core import BitMask32
@@ -129,6 +130,26 @@ class RadialSurface:
             yield distance,normal,self.frame.T@(np.asarray(point)-self.translation),world_plane
 
 
+def _numpy_matvec_matches_box_kernel():
+    if sys.platform != "win32":
+        return False
+    matrix = np.array(((.392, 2.6, -.43292), (-.1293181, .48792, .7382), (-.847, -.253, .992)))
+    vector = (1.89237, 2.011832, -1.136)
+    matches_column = matrix.T @ vector
+    matches_row = matrix @ vector
+    expected_col = []
+    expected_row = []
+    for j in range(3):
+        a, b, c = map(float, matrix[j])
+        expected_row.append(fma(c, vector[2], fma(a, vector[0], b * vector[1])))
+        a, b, c = map(float, matrix[:, j])
+        expected_col.append((a * vector[0] + b * vector[1]) + c * vector[2])
+    return tuple(matches_column) == tuple(expected_col) and tuple(matches_row) == tuple(expected_row)
+
+
+_NATIVE_BOX_MATVEC = _numpy_matvec_matches_box_kernel()
+
+
 class RadialRoads:
     """当前子步真实静态几何的只读描述，不拥有另一套物体或积分状态。"""
 
@@ -178,6 +199,16 @@ class RadialRoads:
         self.surfaces,self.config = tuple(surfaces),config
         self.box_bounds = np.asarray(bounds) if has_bounds else None
 
+    @cached_property
+    def native_boxes(self):
+        return np.asarray(tuple(
+            (*surface.frame.flat, *surface.translation, *surface.half)
+            if surface.half and surface.margin == 0. and surface.plane is None and surface.triangles is None
+            and surface.frame.flags.f_contiguous and surface.frame.dtype == np.float64
+            else (0.,) * 15
+            for surface in self.surfaces
+        ))
+
     def query(self, centers, up, axes, *, surface_cache=None):
         """缓存仅供持有本描述/配置的有限接触对象使用，下一子步必须重建。"""
         config = self.config
@@ -196,9 +227,15 @@ class RadialRoads:
         points,hit_normals = np.zeros((count,3)),np.zeros((count,3))
         # 旧检查点和独立几何描述可以只提供 surfaces。
         bounds = getattr(self, "box_bounds", None) if centers.dtype == np.float64 else None
+        use_native_boxes = (
+            _NATIVE_BOX_MATVEC and bounds is not None and axes.dtype == np.float64
+            and centers.flags.c_contiguous and axes.flags.c_contiguous
+        )
+        boxes = self.native_boxes if use_native_boxes else None
+        tire = (config.wheel_radius, config.wheel_width / 2, config.wheel_shoulder_radius, config.wheel_crown_height)
         hits = radial_query_hits((self.surfaces,planes,centers,axes,keys,surface_cache,config,RadialHit,
                                   config.wheel_radius+config.suspension_travel),
-                                 (touch,distances,points,hit_normals),count,bounds)
+                                 (touch,distances,points,hit_normals),count,bounds,boxes,tire)
         delta = np.empty(count)
         offsets,normals,tangents,laterals,normal_offsets = (np.empty((count,3)) for _ in range(5))
         radial_contact_frames((centers,axes,up,touch,distances,points,hit_normals),
