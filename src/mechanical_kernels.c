@@ -2671,6 +2671,7 @@ static PyObject *rolling_force_solution(PyObject *self,PyObject *args) {
 }
 
 #include "pacejka52_native.h"
+#include "course_m2_kernels.h"
 
 /* 本次轮端方程的固定输入；暖分区仍逐次写回原list。 */
 typedef struct {
@@ -3273,6 +3274,10 @@ static PyMethodDef methods[] = {
     {"wheel_brake_correction", (PyCFunction)wheel_brake_correction, METH_VARARGS, "同一端口分区四轮制动联合修正"},
     {"suspension_residuals", (PyCFunction)suspension_residuals, METH_VARARGS, "原法向/几何共轭残差"},
     {"soft_qp_coordinates", (PyCFunction)soft_qp_coordinates, METH_VARARGS, "四维软约束制动力分配的坐标迭代"},
+    {"course_m2_prepare", (PyCFunction)course_m2_prepare, METH_VARARGS, "七自由度模型的整车和轮胎参数"},
+    {"course_m2_balance", (PyCFunction)course_m2_balance, METH_VARARGS, "七自由度入弯预平衡"},
+    {"course_m2_sample", (PyCFunction)course_m2_sample, METH_VARARGS, "七自由度四轮反馈"},
+    {"course_m2_advance", (PyCFunction)course_m2_advance, METH_VARARGS, "七自由度闭环四个力学子步"},
     {"pacejka52_parameters", (PyCFunction)pacejka52_parameters, METH_VARARGS, "编译轮胎的固定参数包"},
     {"loaded_wheel_force_solution", (PyCFunction)loaded_wheel_force_solution, METH_VARARGS, "当前跨轮自由状态与原轮力求根共入口"},
     {"wheel_free_state", (PyCFunction)wheel_free_state, METH_VARARGS, "当前跨轮/法向载荷直接组合局部自由状态"},

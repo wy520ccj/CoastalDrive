@@ -45,7 +45,6 @@ if str(ROOT / "tools" / "physics") not in sys.path:
 
 from course_p2v_external_validation import (
     CARSIM_DATA,
-    pacejka52_combined_iso,
     parse_carsim_pac52,
 )
 from course_p3_extreme_stress import EXTREME_CASES
@@ -74,6 +73,13 @@ from lab_state_estimator import (
     AutomotiveSensorModel,
     LabEstimatorParams,
     LabStateEstimator,
+)
+from mechanical_kernels import (
+    course_m2_advance,
+    course_m2_balance,
+    course_m2_prepare,
+    course_m2_sample,
+    pacejka52_parameters,
 )
 from tire_pacejka52 import CARSIM_PAC52_101, PAC52_ANISOTROPY_RATIO, PAC52_NOMINAL_MU
 from vehicle_designs import vehicle_design
@@ -508,59 +514,12 @@ def run_m2_job(job: dict) -> dict:
         else DEFAULT_CONTROLLER_PARAMS
     )
 
-    def wheel_loads(ax_val: float, ay_val: float, use_grade: bool) -> np.ndarray:
-        c_g = cos_th if use_grade else 1.0
-        s_g = sin_th if use_grade else 0.0
-        w_tot = m * G * c_g
-        fz_f = max(0.0, min(w_tot, w_tot * float(cfg.front_weight_share) + m * hg * (G * s_g - ax_val) / L))
-        fz_r = w_tot - fz_f
-        df = m * hg * ay_val * roll_f / tf
-        dr = m * hg * ay_val * (1.0 - roll_f) / tr
-        return np.array([max(50.0, 0.5 * fz_f - df), max(50.0, 0.5 * fz_f + df),
-                         max(50.0, 0.5 * fz_r - dr), max(50.0, 0.5 * fz_r + dr)])
-
-    def eval_forces(u, v, r, omegas, delta, ax_prev, ay_prev, mu_w, use_grade):
-        fzs = wheel_loads(ax_prev, ay_prev, use_grade)
-        steers = (delta, delta, 0.0, 0.0)
-        fxs, fys, kappas = np.zeros(4), np.zeros(4), np.zeros(4)
-        for i in range(4):
-            xi, yi = positions[i]
-            di = steers[i]
-            vx_b, vy_b = u - r * yi, v + r * xi
-            cd, sd = math.cos(di), math.sin(di)
-            vx_w, vy_w = vx_b * cd + vy_b * sd, -vx_b * sd + vy_b * cd
-            denom = max(abs(vx_w), 1.0)
-            kap = max(-1.0, min(1.0, (r_w * omegas[i] - vx_w) / denom))
-            alp = math.atan2(vy_w, denom)
-            fx_i, fy_i = pacejka52_combined_iso(kap, alp, fzs[i], pac52, mu_scale=mu_w[i] / PAC52_NOMINAL_MU)
-            fxs[i], fys[i], kappas[i] = fx_i, fy_i, kap
-        return fxs, fys, fzs, kappas, steers
-
-    # 1. 稳态预平衡
-    u_target = speed_kph / 3.6
-    r_target = -u_target / radius_m
-    delta_ss = -L / radius_m
-    u, v, r = u_target, 0.0, r_target
-    omegas = np.full(4, u_target / r_w)
-    ax, ay = 0.0, u_target * r_target
+    tire = pacejka52_parameters({"LCX": 1.0, "LCY": 1.0, **pac52}, PAC52_NOMINAL_MU)
+    plant = course_m2_prepare(tire, positions, (
+        m, L, float(cfg.front_weight_share), hg, tf, tr, roll_f, r_w, i_w, iz, sin_th, cos_th, G, FIXED_DT,
+    ))
     mu_init_4 = (mu_init,) * 4
-    for _ in range(400):
-        fxs, fys, _, _, steers = eval_forces(u, v, r, omegas, delta_ss, ax, ay, mu_init_4, False)
-        fx_b = sum(fxs[i] * math.cos(steers[i]) - fys[i] * math.sin(steers[i]) for i in range(4))
-        fy_b = sum(fxs[i] * math.sin(steers[i]) + fys[i] * math.cos(steers[i]) for i in range(4))
-        mz_b = sum(
-            positions[i][0] * (fxs[i] * math.sin(steers[i]) + fys[i] * math.cos(steers[i]))
-            - positions[i][1] * (fxs[i] * math.cos(steers[i]) - fys[i] * math.sin(steers[i]))
-            for i in range(4)
-        )
-        t_drv = max(0.0, min(1800.0, 220.0 * (u_target - u) - 0.5 * fx_b * r_w))
-        delta_ss = max(-0.45, min(-0.005, delta_ss + 0.04 * (r_target - r) * FIXED_DT))
-        u += (fx_b / m + r * v + 2.0 * (u_target - u)) * FIXED_DT
-        v += (fy_b / m - r * u) * FIXED_DT
-        r += (mz_b / iz) * FIXED_DT
-        for i in range(4):
-            omegas[i] = max(0.0, omegas[i] + (((0.5 * t_drv if i >= 2 else 0.0) - r_w * fxs[i]) / i_w) * FIXED_DT)
-        ax, ay = fx_b / m, fy_b / m
+    u, v, r, omegas, ax, ay, delta_ss = course_m2_balance(plant, speed_kph / 3.6, radius_m, mu_init)
 
     # 2. 制动段
     abs_lim = ABSSlipLimiter(params)
@@ -572,7 +531,8 @@ def run_m2_job(job: dict) -> dict:
     dist = 0.0
     t_b = 0.0
     valid_betas: list[float] = []
-    yaw_errs: list[float] = []
+    yaw_error_squared = 0.0
+    yaw_count = 0
     p_cmd_hist: list[tuple[float, float, float, float]] = []
     conflict_list: list[int] = []
     step_times_s: list[float] = []
@@ -588,7 +548,6 @@ def run_m2_job(job: dict) -> dict:
         sensor_model.reset(om0)
         estimator.reset(u0_mps=u, v0_mps=v, r0_radps=r, mu_init=blind_mu, initial_omegas=om0)
 
-    sub_dt = FIXED_DT / 4.0
     max_s = 22.0 if use_obs else 16.0
     ax_sens, ay_sens = ax, ay
     for step_idx in range(int(max_s / FIXED_DT)):
@@ -609,7 +568,8 @@ def run_m2_job(job: dict) -> dict:
         else:
             delta_now = delta_ss
 
-        fxs, fys, fzs, kappas, steers = eval_forces(u, v, r, omegas, delta_now, ax, ay, mu_plant_4, True)
+        fxs, fys, fzs, kappas = course_m2_sample(plant, u, v, r, omegas, delta_now, ax, ay, mu_plant_4)
+        steers = (delta_now, delta_now, 0.0, 0.0)
         beta_true = math.atan2(v, max(abs(u), 1.0)) if spd > 1.0 else 0.0
 
         est_mu_for_ts = (blind_mu,) * 4
@@ -689,31 +649,9 @@ def run_m2_job(job: dict) -> dict:
         pressures = pressures + alpha_b * (np.asarray(p_delayed) - pressures)
         torques = pressures * t_max
 
-        ax_sub_sum, ay_sub_sum = 0.0, 0.0
-        for substep in range(4):
-            if substep:
-                fxs, fys, fzs, kappas, steers = eval_forces(u, v, r, omegas, delta_now, ax, ay, mu_plant_4, True)
-            fx_b = sum(fxs[i] * math.cos(steers[i]) - fys[i] * math.sin(steers[i]) for i in range(4))
-            fy_b = sum(fxs[i] * math.sin(steers[i]) + fys[i] * math.cos(steers[i]) for i in range(4))
-            mz_b = sum(
-                positions[i][0] * (fxs[i] * math.sin(steers[i]) + fys[i] * math.cos(steers[i]))
-                - positions[i][1] * (fxs[i] * math.cos(steers[i]) - fys[i] * math.sin(steers[i]))
-                for i in range(4)
-            )
-            ax = fx_b / m + G * sin_th
-            ay = fy_b / m
-            ax_sub_sum += ax
-            ay_sub_sum += ay
-            u_new = max(0.0, u + (ax + r * v) * sub_dt)
-            v_new = v + (ay - r * u) * sub_dt
-            r_new = r + (mz_b / iz) * sub_dt
-            for i in range(4):
-                tb_eff = torques[i] if omegas[i] > 0.05 else min(torques[i], max(0.0, -r_w * fxs[i]))
-                omegas[i] = max(0.0, omegas[i] + ((-tb_eff - r_w * fxs[i]) / i_w) * sub_dt)
-            dist += math.hypot(u, v) * sub_dt
-            u, v, r = u_new, v_new, r_new
-        ax_sens = 0.25 * ax_sub_sum
-        ay_sens = 0.25 * ay_sub_sum
+        u, v, r, omegas, ax, ay, dist, ax_sens, ay_sens = course_m2_advance(
+            plant, u, v, r, omegas, delta_now, ax, ay, mu_plant_4, torques, fxs, fys, dist,
+        )
 
         t_b += FIXED_DT
         spd_now = math.hypot(u, v)
@@ -742,7 +680,9 @@ def run_m2_job(job: dict) -> dict:
                 cfg_p52,
                 DEFAULT_CONTROLLER_PARAMS,
             )
-            yaw_errs.append(abs(r - r_ref_eval))
+            yaw_error = r - r_ref_eval
+            yaw_error_squared += yaw_error * yaw_error
+            yaw_count += 1
 
     p_eff = np.asarray(p_cmd_hist[delay_ticks:], dtype=float)
     if len(p_eff) >= 2:
@@ -767,7 +707,7 @@ def run_m2_job(job: dict) -> dict:
         "physical_instability": bool(peak_b >= 15.0),
         "stopping_m": dist if reason == "stopped" else None,
         "valid_peak_beta_deg": peak_b,
-        "yaw_rmse_radps": math.sqrt(sum(e * e for e in yaw_errs) / len(yaw_errs)) if yaw_errs else 0.0,
+        "yaw_rmse_radps": math.sqrt(yaw_error_squared / yaw_count) if yaw_count else 0.0,
         "torque_rate_rms_nm_s": torque_rate_rms,
         "abs_dyc_conflict_wheels_mean": float(np.mean(conflict_list)) if conflict_list else 0.0,
         "abs_dyc_conflict_duration_s": sum(1 for c in conflict_list if c > 0) * FIXED_DT,

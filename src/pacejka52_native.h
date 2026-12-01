@@ -49,14 +49,13 @@ static PyObject *pacejka52_parameters(PyObject *self,PyObject *args) {
     return capsule;
 }
 
-static void pacejka52_prepare(Pacejka52Contact *c,const Pacejka52Parameters *p,double fz,
+static void pacejka52_prepare_scaled(Pacejka52Contact *c,const Pacejka52Parameters *p,double fz,
     double mu,double camber,int rolling) {
     c->parameters=p;
     if (fz<=1.) return;
     double dfz=(fz-p->fz0)/p->fz0;
     c->kx=fz*(p->pkx1+p->pkx2*dfz)*exp(p->pkx3*dfz);
     c->ky=fabs(p->pky1)*p->fz0*sin(2.*atan(fz/fmax(p->pky2*p->fz0,1.)));
-    if (mu<=0.) return;
     double mu_scale=mu/p->nominal_mu;
     c->dx=fmax(0.05,(p->pdx1+p->pdx2*dfz)*mu_scale)*fz;
     c->dy=fmax(0.05,(fabs(p->pdy1)-p->pdy2*dfz)*mu_scale)*fz;
@@ -75,6 +74,16 @@ static void pacejka52_prepare(Pacejka52Contact *c,const Pacejka52Parameters *p,d
     c->camber=camber!=0. ? camber/fmax(c->ky,1e-6) : 0.;
 }
 
+static void pacejka52_prepare(Pacejka52Contact *c,const Pacejka52Parameters *p,double fz,
+    double mu,double camber,int rolling) {
+    if (mu<=0.) {
+        pacejka52_prepare_scaled(c,p,fz,mu,0.,0);
+        c->dx=c->dy=0.;
+        return;
+    }
+    pacejka52_prepare_scaled(c,p,fz,mu,camber,rolling);
+}
+
 static double pacejka52_angle(double scaled_slip,double shape,double curvature) {
     return shape*atan(scaled_slip-curvature*(scaled_slip-atan(scaled_slip)));
 }
@@ -85,16 +94,20 @@ static double pacejka52_weight(double b,double c,double e,double shift,double sl
     return fmax(0.,fmin(1.,weight));
 }
 
-static void pacejka52_force(const Pacejka52Contact *c,double kappa,double alpha,double out[2]) {
+static void pacejka52_force_with_sign(const Pacejka52Contact *c,double kappa,double alpha,int positive,double out[2]) {
     const Pacejka52Parameters *p=c->parameters;
     double tan_alpha=tan(fmax(-1.4,fmin(1.4,alpha)));
-    double ex=kappa>=0. ? c->ex_positive : c->ex_negative;
+    double ex=positive ? c->ex_positive : c->ex_negative;
     double fx=c->dx*sin(pacejka52_angle(c->bx*kappa,c->cx,ex));
     double fy=-c->dy*sin(pacejka52_angle(c->by*(tan_alpha-c->camber),c->cy,c->ey));
     double bxa=p->rbx1*cos(atan(p->rbx2*kappa));
     double byk=p->rby1*cos(atan(p->rby2*(tan_alpha-p->rby3)));
     out[0]=fx*pacejka52_weight(bxa,p->rcx1,c->exa,p->rhx1,tan_alpha);
     out[1]=fy*pacejka52_weight(byk,p->rcy1,c->eyk,c->shyk,kappa);
+}
+
+static void pacejka52_force(const Pacejka52Contact *c,double kappa,double alpha,double out[2]) {
+    pacejka52_force_with_sign(c,kappa,alpha,kappa>=0.,out);
 }
 
 static int pacejka52_residual(const Pacejka52Contact *c,const double force[2],double vx,double slip[2],
