@@ -57,12 +57,35 @@ static int joint_mechanical_plans(SharedBranch *branch,double capacity,double br
     return 1;
 }
 
+static int joint_synchronizer_plans(SharedBranch *branch,double capacity,double synchronizer,double brake) {
+    const int modes[3]={0,1,-1};
+    double columns[8][3][3];
+    int prepared[8]={0};
+    branch->plan_count=0;
+    for (int i=capacity!=0. ? 0 : 1;i<3;++i)
+        for (int j=synchronizer!=0. ? 0 : 1;j<3;++j)
+            for (int k=brake!=0. ? 0 : 1;k<3;++k) {
+                const int selected[3]={i,j,k};
+                int mask=(i==0)+2*(j==0)+4*(k==0);
+                if (!prepared[mask]) {
+                    double rows[3][3];
+                    for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+                        rows[a][b]=selected[a]==0 ? branch->port_response[a][b] : (double)(a==b);
+                    if (!joint_plan_inverse(rows,columns[mask])) return 0;
+                    prepared[mask]=1;
+                }
+                SharedPortPlan *plan=&branch->plans[branch->plan_count++];
+                for (int a=0;a<3;++a) plan->modes[a]=modes[selected[a]];
+                memcpy(plan->columns,columns[mask],sizeof(plan->columns));
+            }
+    return 1;
+}
+
 static PyObject *joint_mechanical_prepare(PyObject *self,PyObject *args) {
     PyObject *workspace,*mass_object,*spin_object,*base,*load_object,*ports,*differential,*damping,*limits,*responses,*rolling,*bias,*brake_gradients,*brakes;
     double dt,capacity,efficiency,synchronizer;int hard;
     if(!PyArg_ParseTuple(args,"OOOOOOOOOOddddpOOOO",&workspace,&mass_object,&spin_object,&base,&load_object,
         &ports,&differential,&damping,&limits,&responses,&dt,&capacity,&efficiency,&synchronizer,&hard,&rolling,&bias,&brake_gradients,&brakes))return NULL;
-    if(!hard){PyErr_SetString(PyExc_ValueError,"此准备阶段使用实际已挂挡四端口");return NULL;}
     if(!tuple_fields(workspace,2))return NULL;
     SharedMap *data=PyCapsule_GetPointer(PyTuple_GET_ITEM(workspace,0),shared_map_name);
     WheelMap *wheel=PyCapsule_GetPointer(PyTuple_GET_ITEM(workspace,1),wheel_map_name);
@@ -130,16 +153,25 @@ static PyObject *joint_mechanical_prepare(PyObject *self,PyObject *args) {
         shared_projection(branch,branch->offset);
         memcpy(branch->mc,port_response[0],9*sizeof(double));shared_projection(branch,branch->mc);
         memcpy(branch->mg,port_response[1],9*sizeof(double));shared_projection(branch,branch->mg);
-        memcpy(branch->ml,port_response[2],9*sizeof(double));shared_projection(branch,branch->ml);
+        if (hard) {
+            memcpy(branch->ml,port_response[2],9*sizeof(double));
+            shared_projection(branch,branch->ml);
+        }
         for(int i=0;i<4;++i){WheelBranch *local=&wheel->local[4*index+i];memset(local,0,sizeof(*local));
             double projected[3][9];for(int j=0;j<3;++j){memcpy(projected[j],load->responses+27*i+9*j,9*sizeof(double));shared_projection(branch,projected[j]);}
             memcpy(local->force_responses,projected,18*sizeof(double));memcpy(local->ports.mc,projected[2],9*sizeof(double));
-            const double *g[4]={data->ports[0],data->ports[1],data->ports[2],wheel->brake_gradients[i]};
-            const double *r[4]={branch->mc,branch->mg,branch->ml,projected[2]};
-            for(int a=0;a<4;++a)for(int b=0;b<4;++b)local->ports.port_response[a][b]=joint_mechanical_dot(g[a],r[b]);
-            if(!joint_mechanical_plans(&local->ports,capacity,wheel->brakes[i],efficiency))goto failed;
+            const double *g[4]={data->ports[0],data->ports[1],
+                hard ? data->ports[2] : wheel->brake_gradients[i],wheel->brake_gradients[i]};
+            const double *r[4]={branch->mc,branch->mg,hard ? branch->ml : projected[2],projected[2]};
+            int n=hard ? 4 : 3;
+            for(int a=0;a<n;++a)for(int b=0;b<n;++b)local->ports.port_response[a][b]=joint_mechanical_dot(g[a],r[b]);
+            int planned=hard ? joint_mechanical_plans(&local->ports,capacity,wheel->brakes[i],efficiency)
+                : joint_synchronizer_plans(&local->ports,capacity,synchronizer,wheel->brakes[i]);
+            if(!planned)goto failed;
             if(i==0){memcpy(branch->port_response,local->ports.port_response,sizeof(branch->port_response));
-                if(!joint_mechanical_plans(branch,capacity,0.,efficiency))goto failed;}}
+                planned=hard ? joint_mechanical_plans(branch,capacity,0.,efficiency)
+                    : joint_synchronizer_plans(branch,capacity,synchronizer,0.);
+                if(!planned)goto failed;}}
     }
     return Py_NewRef(workspace);
 failed:

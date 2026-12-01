@@ -353,7 +353,7 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
               and all(plane is None or type(plane.surface).__name__ in ('WorldSurface', 'FrozenWorldSurface')
                       for plane in suspension.kinematics))
     geometry = native_contact_geometry(suspension, velocity=velocity, angular=angular, dt=dt) if native else None
-    prepared_native = geometry is not None and hard_gear
+    prepared_native = geometry is not None and (hard_gear or native_p52)
 
     def load_parameters():
         # 轮荷刷新时重算本构参数，后续力/Jacobian试探共用同一组数值。
@@ -518,7 +518,8 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
     if prepared_native:
         shared_map, wheel_map = joint_mechanical_prepare(
             native_mechanical_workspace(config, get_ident()), mobility_coefficients, spin_coefficients,
-            free_base, wheel_coefficients, (clutch_gradient, shaft_gear_gradient, gear_gradient, brake_gradients[0]),
+            free_base, wheel_coefficients, (clutch_gradient, shaft_gear_gradient, gear_gradient, brake_gradients[0])
+            if hard_gear else (clutch_gradient, shaft_gear_gradient, brake_gradients[0]),
             differential, damping, limits, differential_responses, dt, capacity, efficiency,
             synchronizer_capacity, hard_gear, (radii, rolling_coefficients, config.rolling_transition_speed),
             (ratio, config.front_drive_share, config.final_drive, config.axle_torque_bias_ratios,
