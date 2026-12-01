@@ -12,6 +12,9 @@ typedef struct {
     double hardware[20],law[28],parameters[12],normal[4],gradients[24],touching[4],alignment[4];
     double responses[36],mobility[16],road[4],active[3],bias_ports[2];
     double camber_law[8],camber[4];
+    const Pacejka52Parameters *pacejka52;
+    double p52_mu[4];
+    Pacejka52Contact p52_contacts[4];
     double maximum,brake_error,normal_error,geometry_error;
     JointGeometryRecord geometry_cache[512];
 } JointWork;
@@ -67,6 +70,14 @@ static void joint_load_parameters(JointWork *w) {
         w->parameters[3*i+1]=p[3]*pow(ratio,p[4]);w->parameters[3*i+2]=p[5]*pow(ratio,p[6]);
         w->camber[i]=w->camber_law[2*i]!=0.&&load>0.
             ? w->camber_law[2*i]*pow(ratio,w->camber_law[2*i+1]) : 0.;
+        if (w->pacejka52) {
+            Pacejka52Contact *contact=w->p52_contacts+i;
+            memset(contact,0,sizeof(*contact));
+            pacejka52_prepare(contact,w->pacejka52,load,w->p52_mu[i],w->camber[i],w->rolling[i]!=0.);
+            w->parameters[3*i]=0.5*(contact->dx+contact->dy);
+            w->parameters[3*i+1]=fmax(0.,contact->kx);
+            w->parameters[3*i+2]=fmax(0.,contact->ky);
+        }
     }
 }
 static void joint_normal_loads(JointWork *w) {
@@ -121,7 +132,12 @@ static int joint_wheel(JointWork *w,int i,const double gyro[3]) {
     memcpy(c.parameters,w->parameters+3*i,sizeof(c.parameters));memcpy(c.hardware,w->hardware+5*i,sizeof(c.hardware));c.radius=data->radii[i];
     c.lateral_bias=w->lateral_bias[i];
     int predict=w->sweep==0&&c.rolling&&w->loads[i]>0.;
-    if (c.rolling && w->camber[i]!=0.) {
+    if (w->pacejka52) {
+        c.pacejka52=w->p52_contacts+i;
+        c.camber=w->camber[i];
+        c.parameters[0]=1.05*fmax(c.pacejka52->dx,c.pacejka52->dy);
+        if (!joint_wheel_force_result(&c,.0001,force,predict,&brake)) return 0;
+    } else if (c.rolling && w->camber[i]!=0.) {
         JointCamberWheel context={&c,w->camber[i]};
         double error,state[9],end_velocity[3];
         int branch,mode;
@@ -133,8 +149,24 @@ static int joint_wheel(JointWork *w,int i,const double gyro[3]) {
 }
 static int joint_contact_errors(JointWork *w,double *errors) {
     SharedMap *data=w->map->shared;w->maximum=0.;w->brake_error=0.;
+    double corrected_brakes[4][3];
+    if (w->pacejka52) {
+        memcpy(corrected_brakes,w->forces,sizeof(corrected_brakes));
+        if (!joint_brake_values(w->map,w->state,corrected_brakes,w->shared_branch,w->shared_port)) return 0;
+    }
     for(int i=0;i<4;++i){const double *p=w->parameters+3*i,*h=w->hardware+5*i;double speed[2],slip[2],target[2],deformation[2],rate[2],patch[2],kappa,alpha,terms[9];const char *mode;
         wheel_velocity_values(w->state,w->velocity,i+5,w->map->load.tangents+3*i,w->map->load.axles+3*i,w->moment_x+3*i,w->moment_y+3*i,data->radii[i],speed,slip);
+        if (w->pacejka52) {
+            double residual[4];
+            pacejka52_residual(w->p52_contacts+i,w->forces[i],speed[0],slip,NULL,0,w->previous+2*i,
+                h,data->dt,w->rolling[i]!=0.,w->lateral_bias[i],residual);
+            double error=hypot_two(residual[0],residual[1]);
+            if(errors){errors[2*i]=residual[0];errors[2*i+1]=residual[1];}
+            if(error>w->maximum)w->maximum=error;
+            double brake_error=fabs(w->forces[i][2]-corrected_brakes[i][2]);
+            if(brake_error>w->brake_error)w->brake_error=brake_error;
+            continue;
+        }
         speed[1]+=w->lateral_bias[i];slip[1]-=w->lateral_bias[i];
         double denominator=fabs(speed[0])>h[0]?fabs(speed[0]):h[0];
         if(!tire_contact_camber_values(w->forces[i],w->previous+2*i,slip,denominator,w->rolling[i]!=0.,p[0],p[1],p[2],data->dt,h[1],h[2],h[3],h[4],Py_None,target,deformation,rate,patch,&kappa,&alpha,&mode,w->camber[i]))return 0;
@@ -299,13 +331,14 @@ static int joint_iterate_game(JointWork *w) {
 static int joint_iterate(JointWork *w) {
     joint_projection(w);joint_load_parameters(w);
     if(w->game)return joint_iterate_game(w);
-    for(w->sweep=0;w->sweep<20;++w->sweep) {
+    int limit=w->pacejka52 ? 35 : 20;
+    for(w->sweep=0;w->sweep<limit;++w->sweep) {
         if(!joint_sweep(w))return 0;
         if(w->maximum<.001&&w->brake_error<1e-9&&w->normal_error<1e-10&&w->geometry_error<1e-12)return 1;
-        if(w->sweep>=8&&(w->maximum>=.001||w->geometry_error>=1e-12)&&!joint_correct_contacts(w))return 0;
+        if(w->sweep>=8&&(w->maximum>=.001||w->geometry_error>=1e-12||(w->pacejka52&&w->brake_error>=1e-9))&&!joint_correct_contacts(w))return 0;
         if(w->sweep>=8&&w->maximum<.001&&(w->normal_error>=1e-10||w->geometry_error>=1e-12)&&!joint_correct_suspension(w))return 0;
     }
-    char message[256];PyOS_snprintf(message,sizeof(message),"连续原生共同求解超过20轮：力%.9g，制动%.9g，法向%.9g，几何%.9g",w->maximum,w->brake_error,w->normal_error,w->geometry_error);
+    char message[256];PyOS_snprintf(message,sizeof(message),"连续原生共同求解超过%d轮：力%.9g，制动%.9g，法向%.9g，几何%.9g",limit,w->maximum,w->brake_error,w->normal_error,w->geometry_error);
     PyErr_SetString(PyExc_ArithmeticError,message);return 0;
 }
 static PyObject *joint_vector_object(const double *data,int n) {
@@ -317,9 +350,9 @@ static PyObject *joint_matrix_object(const double *data,int rows,int columns) {
     for(int i=0;i<rows;++i){PyObject *row=joint_vector_object(data+i*columns,columns);if(!row){Py_DECREF(result);return NULL;}PyTuple_SET_ITEM(result,i,row);}return result;
 }
 static PyObject *joint_solve(PyObject *self,PyObject *args) {
-    PyObject *workspace,*wheel,*suspension,*contacts,*input,*camber=Py_None;
+    PyObject *workspace,*wheel,*suspension,*contacts,*input,*camber=Py_None,*p52=Py_None,*mu=Py_None;
     int game=0;
-    if(!PyArg_ParseTuple(args,"OOOOO|pO",&workspace,&wheel,&suspension,&contacts,&input,&game,&camber))return NULL;
+    if(!PyArg_ParseTuple(args,"OOOOO|pOOO",&workspace,&wheel,&suspension,&contacts,&input,&game,&camber,&p52,&mu))return NULL;
     JointWork *w=PyCapsule_GetPointer(workspace,"CoastalDrive.joint_workspace.v1");if(!w)return NULL;
     if(w->busy){PyErr_SetString(PyExc_RuntimeError,"同一原生共同求解工作区被重入");return NULL;}
     w->map=PyCapsule_GetPointer(wheel,wheel_map_name);w->suspension=PyCapsule_GetPointer(suspension,suspension_coefficients_name);
@@ -342,6 +375,11 @@ static PyObject *joint_solve(PyObject *self,PyObject *args) {
         ||!vector(PyTuple_GET_ITEM(input,14),w->lateral_bias,4))return NULL;
     memset(w->camber_law,0,sizeof(w->camber_law));
     if(camber!=Py_None&&!matrix_values(camber,w->camber_law,4,2))return NULL;
+    w->pacejka52=NULL;
+    if (p52!=Py_None) {
+        w->pacejka52=PyCapsule_GetPointer(p52,pacejka52_parameter_name);
+        if(!w->pacejka52||!vector(mu,w->p52_mu,4))return NULL;
+    }
     memset(w->normal,0,sizeof(w->normal));memset(w->road,0,sizeof(w->road));memset(w->bias_ports,0,sizeof(w->bias_ports));memset(w->warm_branches,0,sizeof(w->warm_branches));
     for(int i=0;i<27;++i)for(int j=0;j<4;++j)w->warm_modes[i][j]=-1;
     w->cache_count=0;w->shared_branch=0;w->shared_port=-1;w->busy=1;w->game=game;

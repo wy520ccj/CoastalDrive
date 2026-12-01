@@ -24,12 +24,13 @@ def tire_grip(normal_load, mu, config):
     return mu * normal_load * ratio ** (config.tire_peak_load_exponent - 1)
 
 
-def tire_stiffness(normal_load, config):
+def tire_stiffness(normal_load, config, *, rear=False):
     if config.tire_model == "pacejka52":
         return pacejka52_stiffness(normal_load)
     ratio = normal_load / config.tire_reference_load
+    lateral_stiffness = config.rear_lateral_stiffness if rear else config.lateral_stiffness
     return (config.longitudinal_stiffness * ratio ** config.longitudinal_load_exponent,
-            config.lateral_stiffness * ratio ** config.lateral_load_exponent)
+            lateral_stiffness * ratio ** config.lateral_load_exponent)
 
 
 def tire_camber_stiffness(normal_load, config) -> float:

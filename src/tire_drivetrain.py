@@ -6,6 +6,13 @@ from functools import lru_cache
 from struct import pack
 from threading import get_ident
 
+from differential import (
+    differential_branches,
+    differential_gradients,
+    differential_torques,
+    torque_bias_capacities,
+    viscous_projection,
+)
 from mechanical_kernels import (
     dot,
     drivetrain_prepare,
@@ -18,6 +25,7 @@ from mechanical_kernels import (
     load_coefficients,
     loaded_wheel_force_solution,
     mass_response_prepared,
+    pacejka52_parameters,
     rotor_spin_prepared,
     shared_load_solution,
     shared_map_coefficients,
@@ -36,20 +44,6 @@ from mechanical_kernels import (
     wheel_map_state,
     wheel_residuals,
 )
-from wheel_contact_kernels import (
-    joint_contact_prepare,
-    joint_contact_queries_world,
-    joint_contact_query_prepare,
-    joint_surface_prepare,
-)
-
-from differential import (
-    differential_branches,
-    differential_gradients,
-    differential_torques,
-    torque_bias_capacities,
-    viscous_projection,
-)
 from rolling_resistance import rolling_torques
 from rotor_dynamics import bearing_torques, cross
 from shaft_transmission import (
@@ -61,6 +55,8 @@ from suspension_kinematics import finite_contact_system
 from tire_compliance import energy_terms
 from tire_forces import combined_force, slip_state
 from tire_pacejka52 import (
+    CARSIM_PAC52_101,
+    PAC52_NOMINAL_MU,
     pacejka52_combined,
     pacejka52_contact_force,
     pacejka52_contact_jacobian,
@@ -73,7 +69,15 @@ from transmission_ports import (
     clutch_brake_state,
     transmission_state,
 )
+from wheel_contact_kernels import (
+    joint_contact_prepare,
+    joint_contact_queries_world,
+    joint_contact_query_prepare,
+    joint_surface_prepare,
+)
 from wheel_dynamics import WheelStep, _solve_force, _solve_rolling_force
+
+_PAC52_PARAMETERS = pacejka52_parameters(CARSIM_PAC52_101, PAC52_NOMINAL_MU)
 
 
 @dataclass(frozen=True)
@@ -341,8 +345,10 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
     tire_compliance = (config.tire_compliance, config.tire_compliance,
                        rear_config.tire_compliance, rear_config.tire_compliance)
     use_pacejka52 = any(c.tire_model == "pacejka52" for c in configurations)
+    native_p52 = (not game and use_pacejka52
+                  and all(c.tire_model == "pacejka52" for c in configurations))
 
-    native = (not use_pacejka52 and shaft and all(tire_compliance) and suspension is not None
+    native = ((not use_pacejka52 or native_p52) and shaft and all(tire_compliance) and suspension is not None
               and suspension.kinematics is not None
               and all(plane is None or type(plane.surface).__name__ in ('WorldSurface', 'FrozenWorldSurface')
                       for plane in suspension.kinematics))
@@ -662,7 +668,9 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
         grip = (max(pacejka52_peak_limits(wheel_loads[i], frame.mu)) * 1.05
                 if is_p52 else contact_parameters[i][0])
         force_limit = grip if game else None
-        if shaft and car.tire_compliance and not is_p52:
+        if shaft and car.tire_compliance and (not is_p52 or not game):
+            args = (game, camber_offset(i), _PAC52_PARAMETERS, wheel_loads[i], frame.mu) if is_p52 else (
+                (game, camber_offset(i)) if camber_law else game_option)
             fx, fy, brake, _error = loaded_wheel_force_solution(wheel_map, i, forces, velocity,
                 normal_forces if suspension is not None else None, normal_responses,
                 suspension.gradients if suspension is not None else None, gyro,
@@ -670,8 +678,7 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
                 moments_x[i], moments_y[i], deformations[i], contact_parameters[i], tire_hardware[i],
                 rolling[i], wheel_tolerance, forces[i][:2],
                 suspension is not None and sweep == 0 and rolling[i] and wheel_loads[i] > 0, None,
-                frame.steering_lateral_velocity,
-                *((game, camber_offset(i)) if camber_law else game_option))
+                frame.steering_lateral_velocity, *args)
             return (fx, fy, brake), "magic-formula" if wheel_loads[i] > 0 else "airborne"
         if shaft:
             free_base_wheel, velocity_base = wheel_free_state(wheel_map, forces, velocity,
@@ -942,6 +949,10 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
         release_query_lock = query_lock is not None and (
             not joint_contact_queries_world(geometry) or _numeric_hull_world_query(suspension)
         )
+        joint_options = (
+            (game, camber_law or None, _PAC52_PARAMETERS, tuple(frame.mu for frame in frames))
+            if native_p52 else (game, camber_law) if camber_law else game_option
+        )
         if release_query_lock:
             query_lock.release()
         try:
@@ -955,7 +966,7 @@ def advance_drivetrain(velocity, angular, omega, engine_omega, frames, deformati
                  suspension.gradients, suspension.touching,
                  tuple(0. if value is None else value for value in suspension.alignment),
                  tuple(frame.steering_lateral_velocity for frame in frames)),
-                *((game, camber_law) if camber_law else game_option))
+                *joint_options)
         finally:
             if release_query_lock:
                 query_lock.acquire()

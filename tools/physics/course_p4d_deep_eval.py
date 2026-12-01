@@ -498,6 +498,7 @@ def run_m2_job(job: dict) -> dict:
     t_max = _wheel_brake_max_torques(cfg)
     tau_b = (float(tau_b_ms) / 1000.0) if tau_b_ms is not None else float(cfg.braking.response_time)
     f_cap = wheel_brake_capacities(cfg)
+    alpha_b = 1.0 - math.exp(-FIXED_DT / tau_b) if tau_b > 0 else 1.0
     grade_rad = math.atan(downhill_grade_pct / 100.0) if downhill_grade_pct > 0.0 else 0.0
     sin_th, cos_th = math.sin(grade_rad), math.cos(grade_rad)
 
@@ -632,7 +633,6 @@ def run_m2_job(job: dict) -> dict:
                 wheel_fz=est.wheel_fz_N, wheel_fy=est.wheel_fy_N,
                 wheel_steer_rad=est.wheel_steer_rad, wheel_mu=est.mu_wheels,
             )
-            nom_now = replace(cfg_p52, road_friction=est.mu_mean)
         else:
             if fb_source == "truth" and mu_awareness == "aware":
                 mu_ctrl_4 = mu_plant_4
@@ -652,7 +652,6 @@ def run_m2_job(job: dict) -> dict:
                 wheel_steer_rad=steers,
                 wheel_mu=mu_ctrl_4 if strategy == "D_v4" else (mu_ctrl_s,) * 4,
             )
-            nom_now = replace(cfg_p52, road_friction=mu_ctrl_s)
 
         t0_c = perf_counter()
         conflict_w = 0
@@ -662,17 +661,17 @@ def run_m2_job(job: dict) -> dict:
             u_abs, _, _ = abs_lim.step(inp.wheel_kappa, inp.speed_mps, inp.mu_est, FIXED_DT)
             p_cmd = tuple(min(brake_demand, float(u_abs[i])) for i in range(4))
         else:
-            r_ref, _, _ = compute_2dof_reference(inp, nom_now, params)
+            r_ref, _, _ = compute_2dof_reference(inp, cfg_p52, params)
             mz_des, yaw_err, _, yaw_int = compute_dyc_desired_moment(inp, r_ref, yaw_int, prev_beta, FIXED_DT, params)
             prev_beta = inp.beta_rad
             abs_mu = inp.wheel_mu if (strategy == "D_v4" and inp.wheel_mu is not None) else inp.mu_est
             u_abs, _, _ = abs_lim.step(inp.wheel_kappa, inp.speed_mps, abs_mu, FIXED_DT)
-            arms = wheel_yaw_lever_arms_iso(nom_now, inp.wheel_steer_rad)
+            arms = wheel_yaw_lever_arms_iso(cfg_p52, inp.wheel_steer_rad)
             if strategy == "C":
                 alloc = allocate_non_coordinated_c(brake_demand, mz_des, f_cap, arms, u_abs)
             else:
                 alloc = allocate_coordinated_d(
-                    brake_demand, mz_des, inp, nom_now, f_cap, arms, u_abs, params, yaw_err_radps=yaw_err
+                    brake_demand, mz_des, inp, cfg_p52, f_cap, arms, u_abs, params, yaw_err_radps=yaw_err
                 )
             p_cmd = alloc["pressures"]
             conflict_w = int(alloc.get("conflict_wheels", 0))
@@ -687,13 +686,13 @@ def run_m2_job(job: dict) -> dict:
         p_cmd_prev = p_delayed
         p_cmd_hist.append(p_delayed)
 
-        alpha_b = 1.0 - math.exp(-FIXED_DT / tau_b) if tau_b > 0 else 1.0
         pressures = pressures + alpha_b * (np.asarray(p_delayed) - pressures)
         torques = pressures * t_max
 
         ax_sub_sum, ay_sub_sum = 0.0, 0.0
-        for _ in range(4):
-            fxs, fys, fzs, kappas, steers = eval_forces(u, v, r, omegas, delta_now, ax, ay, mu_plant_4, True)
+        for substep in range(4):
+            if substep:
+                fxs, fys, fzs, kappas, steers = eval_forces(u, v, r, omegas, delta_now, ax, ay, mu_plant_4, True)
             fx_b = sum(fxs[i] * math.cos(steers[i]) - fys[i] * math.sin(steers[i]) for i in range(4))
             fy_b = sum(fxs[i] * math.sin(steers[i]) + fys[i] * math.cos(steers[i]) for i in range(4))
             mz_b = sum(
@@ -740,7 +739,7 @@ def run_m2_job(job: dict) -> dict:
                     wheel_omega=(0.0,) * 4, wheel_kappa=(0.0,) * 4, wheel_fz=(0.0,) * 4,
                     wheel_fy=(0.0,) * 4, wheel_steer_rad=steers,
                 ),
-                replace(cfg_p52, road_friction=float(np.mean(mu_plant_4))),
+                cfg_p52,
                 DEFAULT_CONTROLLER_PARAMS,
             )
             yaw_errs.append(abs(r - r_ref_eval))

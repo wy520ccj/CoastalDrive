@@ -2623,6 +2623,8 @@ static PyObject *rolling_force_solution(PyObject *self,PyObject *args) {
     return Py_BuildValue("(ddd)",force[0],force[1],error);
 }
 
+#include "pacejka52_native.h"
+
 /* 本次轮端方程的固定输入；暖分区仍逐次写回原list。 */
 typedef struct {
     WheelMap *map;
@@ -2630,6 +2632,8 @@ typedef struct {
     double base[9],velocity[3],active[3],tangent[3],axle[3],moment_x[3],moment_y[3];
     double radius,previous[2],parameters[3],hardware[5],lateral_bias,camber;
     PyObject *warm_branches,*warm_modes,*hypot;
+    int pacejka52;
+    Pacejka52Contact p52;
 } WheelForce;
 
 static int wheel_force_state(WheelForce *data,double fx,double fy,double state[9],double velocity[3],
@@ -2680,6 +2684,10 @@ static int wheel_force_values(void *context,double fx,double fy,int jacobian,dou
         wheel_velocity_values(state,velocity,data->wheel+5,data->tangent,data->axle,
             data->moment_x,data->moment_y,data->radius,speed,slip);
     }
+    if (data->pacejka52) {
+        return pacejka52_residual(&data->p52, force, speed[0], slip, gradients, jacobian,
+            data->previous, data->hardware, data->map->shared->dt, data->rolling, data->lateral_bias, result);
+    }
     return wheel_constitutive_values(force,speed,slip,gradients,jacobian,data->previous,data->parameters,
         data->hardware,data->map->shared->dt,data->rolling,data->lateral_bias,data->hypot,data->camber,result);
 }
@@ -2726,6 +2734,7 @@ static PyObject *wheel_force_result(WheelForce *context,double tolerance,double 
             for (int b=0;b<2;++b) matrix[2*a+b]=(double)(a==b)-slopes[a]*(gradients[b][a]-(double)(a==b)/impedance);
         }
         double rhs_x=slopes[0]*patch[0],rhs_y=slopes[1]*patch[1];
+        if (context->pacejka52 && context->camber!=0.) rhs_y+=context->camber;
         double determinant=matrix[0]*matrix[3]-matrix[1]*matrix[2];
         if (determinant==0.&&!context->game) { PyErr_SetString(PyExc_ZeroDivisionError,"轮胎初值切线行列式为零"); return NULL; }
         if(!context->game||(isfinite(determinant)&&fabs(determinant)>1e-12)) {
@@ -2762,12 +2771,20 @@ static PyObject *loaded_wheel_force_solution(PyObject *self,PyObject *args) {
     WheelForce context={0};
     PyObject *coefficients,*forces,*velocity,*normal_forces,*normal_responses,*gradients,*gyro_object,*road_object;
     PyObject *active,*moment_x,*moment_y,*previous,*parameters,*hardware,*initial;
-    double tolerance,force[2],angular[9],normal[9],gyro[3],road[4];
+    double tolerance,force[2],angular[9],normal[9],gyro[3],road[4],load=0.,mu=0.;
+    PyObject *pacejka52=Py_None;
     int predict;
-    if (!PyArg_ParseTuple(args,"Oi" "OOOOOOOOOOOOOOO" "pdOpO|dpd",&coefficients,&context.wheel,
+    if (!PyArg_ParseTuple(args,"Oi" "OOOOOOOOOOOOOOO" "pdOpO|dpdOdd",&coefficients,&context.wheel,
         &forces,&velocity,&normal_forces,&normal_responses,&gradients,&gyro_object,&road_object,&active,
         &context.warm_branches,&context.warm_modes,&moment_x,&moment_y,&previous,&parameters,&hardware,
-        &context.rolling,&tolerance,&initial,&predict,&context.hypot,&context.lateral_bias,&context.game,&context.camber)) return NULL;
+        &context.rolling,&tolerance,&initial,&predict,&context.hypot,&context.lateral_bias,&context.game,
+        &context.camber,&pacejka52,&load,&mu)) return NULL;
+    if (pacejka52!=Py_None) {
+        const Pacejka52Parameters *parameters52=PyCapsule_GetPointer(pacejka52,pacejka52_parameter_name);
+        if (!parameters52) return NULL;
+        context.pacejka52=1;
+        pacejka52_prepare(&context.p52,parameters52,load,mu,context.camber,context.rolling);
+    }
     context.map=PyCapsule_GetPointer(coefficients,wheel_map_name);
     if (!context.map) return NULL;
     if (context.wheel<0 || context.wheel>=4) { PyErr_SetString(PyExc_IndexError,"轮端索引越界"); return NULL; }
@@ -2785,6 +2802,7 @@ static PyObject *loaded_wheel_force_solution(PyObject *self,PyObject *args) {
         context.axle[a]=context.map->load.axles[3*context.wheel+a];
     }
     context.radius=data->radii[context.wheel];
+    if (context.pacejka52) context.parameters[0]=1.05*fmax(context.p52.dx,context.p52.dy);
     return wheel_force_result(&context,tolerance,force,predict);
 }
 
@@ -3207,6 +3225,7 @@ static PyMethodDef methods[] = {
     {"wheel_residuals", (PyCFunction)wheel_residuals, METH_VARARGS, "同一末状态四轮接触与制动残差"},
     {"wheel_brake_correction", (PyCFunction)wheel_brake_correction, METH_VARARGS, "同一端口分区四轮制动联合修正"},
     {"suspension_residuals", (PyCFunction)suspension_residuals, METH_VARARGS, "原法向/几何共轭残差"},
+    {"pacejka52_parameters", (PyCFunction)pacejka52_parameters, METH_VARARGS, "编译轮胎的固定参数包"},
     {"loaded_wheel_force_solution", (PyCFunction)loaded_wheel_force_solution, METH_VARARGS, "当前跨轮自由状态与原轮力求根共入口"},
     {"wheel_free_state", (PyCFunction)wheel_free_state, METH_VARARGS, "当前跨轮/法向载荷直接组合局部自由状态"},
     {"shared_load_solution", (PyCFunction)shared_load_solution, METH_VARARGS, "当前四轮/法向载荷直接接共同求根"},

@@ -151,6 +151,8 @@ typedef struct {
     double base[9],velocity[3],active[3],tangent[3],axle[3],moment_x[3],moment_y[3];
     double radius,previous[2],parameters[3],hardware[5],lateral_bias;
     int *warm_branches; int (*warm_modes)[4]; PyObject *hypot;
+    const Pacejka52Contact *pacejka52;
+    double camber;
 } JointWheelForce;
 
 
@@ -176,6 +178,9 @@ static int joint_wheel_force_values(void *context,double fx,double fy,int jacobi
         wheel_velocity_values(state,velocity,data->wheel+5,data->tangent,data->axle,
             data->moment_x,data->moment_y,data->radius,speed,slip);
     }
+    if (data->pacejka52)
+        return pacejka52_residual(data->pacejka52,force,speed[0],slip,gradients,jacobian,data->previous,
+            data->hardware,data->map->shared->dt,data->rolling,data->lateral_bias,result);
     speed[1]+=data->lateral_bias;slip[1]-=data->lateral_bias;
     double denominator=fabs(speed[0]);
     if (data->hardware[0]>denominator) denominator=data->hardware[0];
@@ -244,6 +249,7 @@ static int joint_wheel_force_result(JointWheelForce *context,double tolerance,do
             for (int b=0;b<2;++b) matrix[2*a+b]=(double)(a==b)-slopes[a]*(gradients[b][a]-(double)(a==b)/impedance);
         }
         double rhs_x=slopes[0]*patch[0],rhs_y=slopes[1]*patch[1];
+        if (context->pacejka52 && context->camber!=0.) rhs_y+=context->camber;
         double determinant=matrix[0]*matrix[3]-matrix[1]*matrix[2];
         if (determinant==0.&&!context->game) { PyErr_SetString(PyExc_ZeroDivisionError,"轮胎初值切线行列式为零"); return 0; }
         if(!context->game||(isfinite(determinant)&&fabs(determinant)>1e-12)) {

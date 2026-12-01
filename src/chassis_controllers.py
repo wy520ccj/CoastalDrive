@@ -369,8 +369,7 @@ def compute_2dof_reference(inp: ControllerInput, nominal_config,
     fz_f0 = 0.5 * m * G * (b / L)
     fz_r0 = 0.5 * m * G * (a / L)
     _, cy_f = tire_stiffness(fz_f0, nominal_config)
-    rear_cfg = replace(nominal_config, lateral_stiffness=nominal_config.rear_lateral_stiffness)
-    _, cy_r = tire_stiffness(fz_r0, rear_cfg)
+    _, cy_r = tire_stiffness(fz_r0, nominal_config, rear=True)
     cf = max(1.0, 2.0 * cy_f)
     cr = max(1.0, 2.0 * cy_r)
     k_understeer = (m / L) * (b / cf - a / cr)
@@ -573,6 +572,12 @@ def solve_box_qp_4(hessian: np.ndarray, grad: np.ndarray,
     return x, kkt_res
 
 
+def _clip_scalar(value: float, lower: float, upper: float) -> float:
+    if lower > upper or value > upper:
+        return upper
+    return max(value, lower)
+
+
 def solve_soft_box_qp_4(
     hessian: np.ndarray,
     grad: np.ndarray,
@@ -604,14 +609,14 @@ def solve_soft_box_qp_4(
             s_i = float(soft_limit[i])
             lam_i = float(slack_penalty[i])
             if hi <= s_i + 1e-12 or lam_i <= 0.0:
-                x[i] = float(np.clip(-r_other / h_ii, lo, hi))
+                x[i] = _clip_scalar(-r_other / h_ii, lo, hi)
                 continue
             # 区间 1: [lo, min(hi, s_i)]（无松弛）
             hi1 = min(hi, s_i)
-            x1 = float(np.clip(-r_other / h_ii, lo, hi1)) if hi1 >= lo else lo
+            x1 = _clip_scalar(-r_other / h_ii, lo, hi1) if hi1 >= lo else lo
             # 区间 2: [max(lo, s_i), hi]（启用松弛惩罚）
             lo2 = max(lo, s_i)
-            x2 = float(np.clip((lam_i * s_i - r_other) / (h_ii + lam_i), lo2, hi))
+            x2 = _clip_scalar((lam_i * s_i - r_other) / (h_ii + lam_i), lo2, hi)
             v1 = 0.5 * h_ii * x1 * x1 + r_other * x1 + 0.5 * lam_i * max(0.0, x1 - s_i) ** 2
             v2 = 0.5 * h_ii * x2 * x2 + r_other * x2 + 0.5 * lam_i * max(0.0, x2 - s_i) ** 2
             x[i] = x1 if v1 <= v2 else x2
