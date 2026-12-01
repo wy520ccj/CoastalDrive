@@ -678,6 +678,34 @@ static int lab_box_section_value(const LabBoxCone *cone,double angle,double norm
 }
 
 
+
+/* 先用有括区间的割线收窄驻点。原二分的采样点保留，只跳过已能确认符号的点。 */
+static int lab_box_root_hint(const LabBoxCone *cone,double ceiling,double left_value,double right_value,
+    double minimum_curvature,double *lower_hint,double *upper_hint) {
+    double a=0.,b=ceiling,fa=left_value,fb=right_value;
+    int moved=0;
+    double normal[3],wheel[3],values[2];
+    for (int i=0;i<12;++i) {
+        double point=a+(b-a)*(fa/(fa-fb));
+        if (!(a<point && point<b)) break;
+        if (!lab_box_section_value(cone,point,normal,wheel,values)) return 0;
+        if (values[1]>0.) {
+            a=point;fa=values[1];
+            if (moved==1) fb*=.5;
+            moved=1;
+        } else {
+            b=point;fb=values[1];
+            if (moved==-1) fa*=.5;
+            moved=-1;
+        }
+        if (b-a<4e-14) break;
+    }
+    double scale=1.+fabs(left_value)+fabs(right_value)+cone->radius+cone->half_width;
+    double guard=128.*DBL_EPSILON*(1.+scale/minimum_curvature);
+    *lower_hint=fmax(0.,a-guard);
+    *upper_hint=fmin(ceiling,b+guard);
+    return 1;
+}
 /* 同一已验证的双精度 Box 本构，直接在轮心批量遍历中调用。 */
 static int lab_fast_box_curvature(const LabBoxCone *cone,int axis,double values[3]) {
     double sum=0.;
@@ -758,9 +786,13 @@ static int lab_box_section_values(PyObject *self,LabBoxCone cone,const double ha
             double critical=bounds[0],minimum_dot=bounds[1],maximum_dot=bounds[2];
             if (critical>second && minimum_dot>-critical) {
                 if (at_lo[1]>0. && at_hi[1]<0.) {
-                    double lo=0.,hi=ceiling,values[2];
+                    double lo=0.,hi=ceiling,values[2],lower_hint=0.,upper_hint=ceiling;
+                    if (curvature==NULL && !lab_box_root_hint(&cone,ceiling,at_lo[1],at_hi[1],
+                        critical-second,&lower_hint,&upper_hint)) return -1;
                     for (int iteration=0;iteration<52;++iteration) {
                         double middle=(lo+hi)/2.;
+                        if (middle<lower_hint) {lo=middle;continue;}
+                        if (middle>upper_hint) {hi=middle;continue;}
                         if (!lab_box_section_value(&cone,middle,normal,wheel,values)) return -1;
                         if (values[1]>0.) lo=middle;else hi=middle;
                     }
