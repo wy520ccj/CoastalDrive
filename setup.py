@@ -52,7 +52,6 @@ setup(
     options={
         "build_apps": {
             "gui_apps": {"coastaldrive": "src/main.py"},
-            "console_apps": {"coastaldrive-check": "tools/release_check.py"},
             "icons": {"coastaldrive": ["assets/game/ui/coastal-drive.ico"]},
             "platforms": ["win_amd64"],
             "log_filename": "$USER_APPDATA/CoastalDrive/coastaldrive.log",
@@ -73,14 +72,6 @@ setup(
                 "assets/game/**/*.jpg",
                 "assets/game/**/*.wav",
                 "assets/game/**/*.json",
-                "assets/game/environment/shaders/*.vert",
-                "assets/game/environment/shaders/*.frag",
-                "assets/game/environment/shaders/*.glsl",
-                "assets/game/environment/career-coast/water.vert",
-                "assets/game/environment/career-coast/water.frag",
-                "assets/game/expressway/shaders/*.frag",
-                "assets/game/expressway/shaders/*.vert",
-                "assets/game/expressway/shaders/*.glsl",
                 "assets/game/shaders/*.glsl",
                 "assets/game/**/License.txt",
                 "assets/game/**/*.txt",

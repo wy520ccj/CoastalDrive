@@ -19,7 +19,7 @@ def test_font_covers_current_interface_and_matches_pinned_source():
     font = theme.load_font()
     characters = set()
     files = [ROOT / f"src/{name}.py" for name in
-             ("application", "session", "race", "highway_run", "settings", "skins")]
+             ("lab_application", "session", "race", "highway_run", "settings", "skins")]
     files.extend((ROOT / "src/ui").glob("*.py"))
     for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -76,32 +76,18 @@ def test_distribution_includes_font_license_and_icon(monkeypatch):
         assert (ROOT / relative).is_file()
         assert any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns), relative
     for relative in ('assets/game/shaders/garage-clearcoat.glsl',
+                     'assets/game/shaders/lab-asphalt-material.glsl',
                      'assets/game/vehicles/lotus_elise.bam', 'assets/game/vehicles/Lotus-Elise-License.txt',
                      'assets/game/vehicles/gr86_community.bam', 'assets/game/vehicles/GR86-Community-License.txt',
                      'assets/game/vehicles/porsche_930.bam', 'assets/game/vehicles/Porsche-930-License.txt',
-                     'assets/game/expressway/shaders/asphalt-material.glsl',
                      'assets/game/materials/asphalt_03_diff_2k.jpg',
                      'assets/game/materials/asphalt_03_nor_gl_2k.jpg',
                      'assets/game/materials/asphalt_03_rough_2k.jpg',
                      'assets/game/materials/leafy_grass_diff_2k.jpg',
                      'assets/game/materials/leafy_grass_nor_gl_2k.jpg',
                      'assets/game/materials/leafy_grass_rough_2k.jpg',
-                     'assets/game/environment/shaders/ground-material.glsl',
-                     'assets/game/environment/shaders/sunset-sky.frag',
-                     'assets/game/environment/coastal-sunset/daylight-sky.hdr',
-                     'assets/game/environment/coastal-sunset/daylight.env',
-                     'assets/game/environment/coastal-sunset/daylight-manifest.json',
-                     'assets/game/environment/coastal-sunset/wave-normals.txo.pz',
-                     'assets/game/environment/coastal-sunset/LICENSE.txt',
                      'assets/game/environment/daylight/daylight.env',
                      'assets/game/environment/daylight/daylight-manifest.json',
-                     'assets/game/expressway/photographed-vegetation.bam',
-                     'assets/game/expressway/vegetation-manifest.json',
-                     'assets/game/expressway/License-Vegetation.txt',
-                     'assets/game/expressway/daylight-sky.hdr',
-                     'assets/game/expressway/daylight.env',
-                     'assets/game/expressway/daylight-manifest.json',
-                     'assets/game/expressway/License-Daylight.txt',
                      'assets/game/materials/License-Road-Surfaces.txt'):
         assert (ROOT / relative).is_file()
         assert any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns)

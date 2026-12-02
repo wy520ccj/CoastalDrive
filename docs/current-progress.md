@@ -1,10 +1,123 @@
 # 当前进度
 
-更新：2026-11-28。历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
+更新：2026-12-02。历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
+
+## 工作库整理与历史产物归档（2026-12-02）
+
+1. **归档过时与冗余产物至 `archive/2026-12-02/`（共 78 项，约 12.4 GB）**：将废弃离线原型 `prototypes/`（4.37 GB）、已移除 Panda3D 环境/界面美术源（`art/expressway`、`art/coastal`、`art/ui` 及 `art/vehicles/*.blend1`）、零引用旧资产（`assets/game/Textures`、`player-car.bam/.glb`）、旧 Inno Setup `packaging/`、`build/lib.win-amd64-cpython-314`、16 项失效旧游戏/发行/一次性原型脚本、5 份失效旧 Panda3D 测试、7 份已收口/旧游戏任务包及 27 个历史与 UE5 调试日志目录（含清理 1 处失效目录联接）统一归入 `archive/2026-12-02/`（详见 [archive/2026-12-02/README.md](../archive/2026-12-02/README.md) 与本地 `moves.json`）；保留全部 `logs/course-*` 课程研究证据、现行 `art/vehicles/`、`build/road-edge-sdk` 与 `build/sim-double-runtime`。
+2. **修复旧游戏清理后的遗留引用**：将 `tools/endurance_check.py` 的 `application` 导入改为延迟加载以恢复无头工具链（`curve_drive_check.py`、`traffic_gap_diagnostic.py`、`validate.py`），同步更新 `tests/test_ui_theme.py`、`setup.py`、`archive/README.md` 与 `launchers/README.md`。
+3. **验证与推送**：执行 `ruff check`、全量 `pytest --collect-only` 零报错检查与定向回归测试通过后，按职责分批提交并推送至 `origin/main`。
+
+## UE5 赛季挑战地图路标提示补齐与全 8 图草花侵占沥青路面修复（2026-12-02）
+
+1. **根治全 8 图草/野花/灌木长到沥青路面与护栏内侧**：
+   1. 定位根因为 `UE5-VISUAL-OVERHAUL-V3` 中 `upgrade_ue5_world_overhaul.py` 随机 360° 偏移 95–290 cm 增密 HISM 植被时未校验距路面边缘的水平净空，导致全 8 张地图共有 **1,398 处草花直接落在沥青面上、21,675 处侵入护栏/路缘净空**；
+   2. 新增 `B:\AI agent\CoastalDriveUE5\Tools\fix_foliage_road_clearance.py`（支持 6 张静态赛道样条与 2 张无限高速全瓦片局部解析中心线，计入网格包围盒半径与缩放），原地剔除全部 21,675 处越界实例（保留 199,513 处护栏外健康植被），二次只读复查确认全 8 图 **`on_asphalt = 0 / in_clear_zone = 0`**，并在 `upgrade_ue5_world_overhaul.py` 末尾接入自动净空校验防回归。
+2. **补齐全部 6 场赛季挑战权威 3D 地图提示、3D 锚定中文浮牌与 HUD/小地图导引**：
+   1. 扩展 `tools/ue5/ue5_game_host.py`：`STATE` 透传权威 `gates`、`gate_half_width`、`start_progress`，`SNAP` 向后兼容追加字段 36–39（`career_start_progress`、`career_gate_mask`、带符号停车误差、停稳进度）；
+   2. 在 `B:\AI agent\CoastalDriveUE5\Source\CoastalCareerUE\CareerBridgeGameMode.h/.cpp` 新增无碰撞、曝光不变（复用 `M_Veh_DynLens`）的 3D 赛季路标系统：
+      1. `稳稳停下`（`parking` 200 m）：100 m / 50 m 提前减速路边提示 + 外圈青色一星区（±20 m）/ 中圈银色二星区（±10 m）/ 核心金色三星区（±3 m）地面框线 + 精确 200 m 白色停止线与跨路龙门，进区实时变绿提示停稳；
+      2. `穿过海风`（`slalom` 5 道宽门）：按权威 `(140/-3.2, 210/+3.2, 280/-3.2, 350/+3.2, 420/0.0)` 与净空 `±2.6 m` 绘制 5 座带地面门线、边轨与高门梁的宽门，实时按过门状态变色（当前琥珀 / 后续青色 / 已过翡翠绿 / 漏门珊瑚红）；
+      3. `海岸初驶`（400 m）与 `山脊穿行`（1000 m）补齐精确权威终点棋盘线、跨路终点门架与 100 m 预告柱；`沿海冲刺`（900 m）与 `海岸杯决赛`（1800 m）在权威终点位置补齐精确棋盘线与双侧发光标柱；
+   3. 在 `CoastalAtelierUI.cpp` 新增全屏 3D 投影中文浮牌层 `SCareerWorldCallouts`（显示停车区中心/减速距离、下一门与再下一门编号方向、终点线距离），升级左上角 HUD（停车区实时误差与停稳进度、绕桩 5 门状态徽章）及右上角小地图（`停车区导引` 三层色带与 `绕桩门位` 实位门线）。
+3. **构建与实拍验收（工作区保留本地未提交状态）**：
+   1. `ruff check tools/ue5/ue5_game_host.py` 0 错；UE5 Shipping 独立版（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）C++ 0 错 0 警告、全 8 图重 Cook 打包通过，**8/8 地图隔离 Sim 全通（`0.126–0.280 ms/tick`）**；
+   2. 全部 7 组 1600×900 实机截图落盘 `logs/ue5-career-cues-grass-fix/shots/`（`parking_approach`、`parking_inside`、`slalom_gates`、`first_drive_finish`、`ridge_run_finish`、`coast_sprint_road`、`amber_road_clear`）逐张肉眼审验通过。待用户运行 `launchers/game-ue5-standalone.cmd` 上机实测确认。
+
+## UE5 全图水体/云海泛白专项修复与全 8 图高清封面更新替换（2026-12-02）
+
+1. **根治全图海面、溪流与山谷云海异常泛白**：
+   1. 重写 `B:\AI agent\CoastalDriveUE5\Tools\upgrade_ue5_art_quality.py` 中 `OCEAN_WATER_HLSL` 与 `upgrade_ocean_material`（支持 `-wateronly` 快速重编）：恢复电介质真水 PBR（`Metallic=0.0`、`Specular=0.18–0.26` 对应 `IOR=1.333`）、接入 `MP_AMBIENT_OCCLUSION`（分图 `sky_refl_ao=0.24–0.44`）精准平衡高倍 `SkyLight` 下的水面天光镜面过曝并保留直射阳光波光、移除漫反射 `HorizonTint * 0.36` 泛白叠加与过高浅海线性反照率、保留掠射角涌浪法线，彻底消除暮金红岩高速、晴晨滨海高速、碧海白崖环岛、熔金晚霞海岬、沿海冲刺与翡翠晨雾幽谷水面发白/荧光白问题；
+   2. 新增 `CLOUD_SEA_HLSL` 与 `upgrade_cloud_sea_material` 升级 `M_RidgeClub_CloudSea` 与 `M_EmeraldValley_CloudSea`，替代原先纯色高自发光平板，呈现自然柔和的暖秋云海与晨雾谷底，消除山谷刺眼纯白切面。
+2. **全 8 张地图高清封面更新替换与默认涂装对齐**：
+   1. 将 `B:\AI agent\CoastalDriveUE5\Source\CoastalCareerUE\CareerBridgeGameMode.h` 中 `CurrentPaintColor` 启动默认对齐为海湾蓝 `(0.04, 0.36, 0.90)`，与车库默认 GR86 一致；
+   2. 基于修复水体后的 UE5 Shipping 实机渲染，在 8 张地图标志性机位拍摄 1280×720 无 HUD 实景图并替换 `B:\AI agent\CoastalDriveUE5\Content\UI\maps\` 全部 8 张地图封面（由旧版 480×270 Panda3D 截图升级为 1280×720 UE5 高清实拍），同步替换 `Content\UI\career\` 全部 9 张回退封面，彻底清理旧版 Panda3D 封面残留。
+3. **打包与实拍验收（工作区保留本地未提交状态）**：
+   1. `tools/ue5/build_standalone_ue5_game.py --config Shipping` C++ 0 错 0 警告打包通过，**8/8 地图隔离 Sim 全通（`0.103–0.267 ms/tick`）**；
+   2. 着色器冷/热启校验通过（冷启 `2.692 s`，`bundled_compiled=379 / assets_warmed=262 / remaining=0`；热启 `0.001 s` 秒跳）；
+   3. 实拍验收落盘 `logs/ue5-water-covers/`（`final_covers/` 全 8 张 1280×720 封面、`shots_r1/` 与 `shots_scout/` 共 19 组水体/地标实景、`shots_final_verify/` 共 7 组 1600×900 自由探索/生涯/无限高速界面与暮金/晴晨/环岛/山脊实机驾驶 HUD 截图）逐张肉眼审验通过。待用户运行 `launchers/game-ue5-standalone.cmd` 上机体验确认。
+
+## UE5 游戏界面文案清理、去重与 UI 控件逻辑/交互 Bug 专项修复（2026-12-02）
+
+1. **全面清理防御性 / 加工期 / 开发技术期文案**：移除 `CoastalAtelierUI.cpp`、`CareerBridgeGameMode.cpp`、`tools/ue5/ue5_game_host.py` 中全部 `当前场景 · 立即出赛` / `跨图出赛 · 自动切图` / `赛段制作中` / `敬请期待` / `点击切换关卡` / `切换场景并发车` / `切换地图并自由驾驶` / `120 Hz 物理车流` / `990 m C² 无缝拼接` / `120 Hz 权威物理引擎` / `非线性减振器力速曲线` / `前往工坊` / `永不重置` / `第0章赛事` / `出厂原厂` 等文案，改为自然简洁的玩家文案；同步将首次启动着色器预编译界面改为玩家友好提示，并修正设置页 `帧率上限` 默认值标注（`120 FPS`）、`快速静音` 状态文案（`开启`/`关闭`）与暂停页标题按模式区分。
+2. **去除重复选项与冗余入口**：主页顶栏精简为唯一一级功能页（`主页 | 海岸车库 | 系统设置`），移除与右侧卡片重复的顶栏入口及左缘孤立悬浮设置按钮；主页右侧精简为 3 张互斥游玩模式卡（`生涯赛事` / `无限高速` / `自由探索`），移除重复的第 4 张 `沿海冲刺` 卡片与重复场景摘要，底部 CTA 明确显示 `快速出赛 · <推荐赛事>`；移除自由探索页冗余的 `预览此场景` 按钮、车库左侧冗余的 `←/→ 按住转向` 大条以及从简报/高速进车库时右上角重复的返回按钮；设置中心 4 分类重整为 `画面设置`（5 项）、`声音设置`（7 项）、`驾驶辅助`（4 项）、`镜头与界面`（4 项，归并默认视角与 FOV）。
+3. **根治 UI 控件逻辑与交互 Bug**：
+   1. 修复主页模式卡右侧误导性单选圆点改为 `›` 跳转箭头，键盘上下切换同步为 3 项；
+   2. 修复无限高速页修改车流密度或静音后 `STATE` 回包静默把 `5 公里无碰撞挑战` 覆写回 `无限自由巡航` 的竞态 Bug；
+   3. 修复 `parking`（稳稳停下）赛事在生涯板与 HUD 被错标为 `金牌 3 s` / `三星目标 3 秒 [余 2.9 秒]` 的单位逻辑 Bug（接入 `EventKind` 准确显示 `距中心 ≤ 3 米` 并隐藏无效倒计时胶囊）；
+   4. 修复生涯板破纪录后列表不刷新、进出赛事/结算章节与所选赛事失配、以及自由探索页左侧地图网格缓存键未包含图名/主题导致与右侧预览不一致的刷新 Bug；
+   5. 修复车库切车时不重建 `SetupFields` 锁定态、切换子页签共享滚动条不回顶、锁定减振器/已装配套件/边界步进箭头仍可点击及 `SProgressBar` 宽度对齐问题；从自由探索进车库点击试跑改为启动所选地图 `SelectedMapId`；
+   6. 修复设置页无边框全屏下分辨率箭头假可点、切换分类/重进设置时右侧说明不重置、暂停菜单进设置 `Q/E` 切分类失效、`默认驾驶视角` 跨关卡与重启丢失（持久化至 `GGameUserSettingsIni`），以及暂停/车库折叠项双倍留白与结算页非生涯模式误显 `+0 积分`/赛季进度条问题。
+4. **构建与实拍验收（工作区保留本地未提交状态）**：`ruff check tools/ue5/ue5_game_host.py` 0 错；UE5 Shipping 独立版（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）C++ 0 错 0 警告增量打包，**8/8 地图隔离 Sim 全通（`0.105–0.212 ms/tick`）**；全部 8 组 1600×900 实机页面截图（`logs/ue5-ui-cleanup/shots/`：主页、生涯板、简报、自由探索、无限高速、车库车辆/调校、系统设置）逐张肉眼审验通过。待用户运行 `launchers/game-ue5-standalone.cmd` 上机实测交互体验。
+
+## UE5 第一人称（3D 驾驶舱）视角高度升级与 8 车型独立坐姿高度适配（2026-12-02）
+
+1. **8 车型独立坐姿高度与 `CockpitRoot` 一体联动**：在 `B:\AI agent\CoastalDriveUE5\Source\CoastalCareerUE\CareerBridgeGameMode.h/.cpp` 新增统一驾驶舱根节点 `CockpitRoot`（挂载壳体、方向盘、双圆仪表指针、换挡灯与室内补光灯，换车时同步垂直偏移零错位），并将原先全车固定 `114.5 cm` 偏低眼位升级为按真实车高与坐姿风格分级的 `FCockpitViewProfile`（总眼高 `117.5–142.0 cm`：远航 GT `117.5`、Lotus Elise `118.5`、Porsche 911 Turbo `125.0`、GR86 `126.0`、Subaru BRZ `127.0`、BMW 1M Coupé `134.0`、Hyundai i20 `137.0`、Subaru WRX STI `142.0 cm`），零改动 120 Hz 物理与追车三档镜位。
+2. **高风挡净空与右上角零遮挡精修**：在 `B:\AI agent\CoastalDriveUE5\Tools\generate_cockpit_assets.py` 上移车顶前缘横梁与无框后视镜至 `Z = 139.8–147.8 cm`，并通过 `import_cockpit_assets.py`（`COASTAL_COCKPIT_SHELL_ONLY=1`）仅重导 `SM_Cockpit_Shell` 网格、完整保留既有材质与 PSO，彻底消除抬高眼位后右上角后视镜黑块与暂停/雷达 HUD 重叠。
+3. **构建与实拍验收（工作区保留本地未提交状态）**：UE5 Shipping 独立版（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）零错增量打包，**8/8 地图隔离 Sim 通过（`0.105–0.244 ms/tick`）**；全部 **5 组 1600×900 多车型第一人称实拍**（`logs/ue5-cockpit-height/shots/`：暮金 GR86 对比 + 晴晨高速 Elise / GR86 / i20 / WRX STI 同路段高度梯度）逐张肉眼审验通过（双圆仪表与方向盘 12 点回正标完整无遮挡、右上角零黑块、4 车视野高度梯度清晰可辨）。待用户运行 `launchers/game-ue5-standalone.cmd` 实机体验确认。
+
+## UE5 场景防视野内弹出与视距/阴影全面推远（2026-12-02）
+
+1. **根治 Shipping 下 HISM 硬剔除失效与超短视野弹出**：
+   1. 修复 `CareerBridgeGameMode.cpp` 中 `OptimizeSceneActors()` 与 `ConfigureTileActor()` 仅匹配 `Act->GetName()`（Shipping 下实为 `CareerInstances_N`）导致全部 HISM 剔除覆写漏网、实际退回关卡原始超短距离 × `ViewDistanceQuality@2` (`0.8×`)（草 `68 m`、灌木 `168 m`、角岩 `240 m`、整树 `464 m` 在视野正中硬弹出）的缺陷，改为结合 `Comp->GetStaticMesh()->GetName()` 精确识别；
+   2. 对全部 Nanite 乔木、灌木、巨岩、角岩及全部 `AStaticMeshActor` 彻底关闭硬距离剔除（`SetCullDistances(0, 0)` + `bNeverDistanceCull = true`）；固定赛道草花同步关闭硬剔除，无限高速低矮草花推远至 `450–620 m`（人眼亚像素不可见区）。
+2. **消除视野内 LOD / Nanite 轮廓变化与阴影刷出**：
+   1. `DefaultEngine.ini` 与 `ApplyGraphicsSettings()` 强制开启远视距与高 LOD 保持（`r.ViewDistanceScale=2.0`、`foliage.LODDistanceScale=3.0`、`foliage.DensityScale=1.0`、`grass.DensityScale=1.0`、`r.StaticMeshLODDistanceScale=0.35`、`r.Nanite.MaxPixelsPerEdge=0.75`（均衡）/ `0.50`（极致））；
+   2. 均衡档阴影升级为 4 级联 CSM、`340 m` 距离、`ShadowDistanceScale=1.35`、`ShadowRadiusThreshold=0.008`、`CascadeDistributionExponent=3.0`；NPC 制动/转向灯与轮转判定推远至 `450 m / 300 m`。
+3. **拓展无限高速瓦片地平线**：
+   1. 暮金高速窗口由 `Slot -1..+2` 拓展至 `Slot -1..+3`（前向 3–4 km，藏于远山弯后）；
+   2. 通过 `B:\AI agent\CoastalDriveUE5\Tools\expand_morning_tile_pool.py` 将 `ExpresswayMorning.umap` 瓦片池由 4 块扩充至 6 块（`Slot -1..+4` = 前向 4–5 km 直道视野贯通至地平线）。
+4. **打包、性能与实拍验收（工作区保留本地未提交状态）**：
+   1. UE5 Shipping 独立版（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）C++ 0 错 0 警告，**8/8 地图隔离 Sim 校验全通（`0.141–0.258 ms/tick`）**；
+   2. 1600×900 均衡档 18 车 HighDPI 150% `PerfBench`：暮金高速实测 **94.3 FPS**（`FRAME_MS mean=10.60 / p95=11.88 / p99=12.46 ms`，`over33.33=0`，Sim `119.82 Hz`，[日志](logs/ue5-anti-popin/PerfBench-AntiPopinAmber1600.txt)）；晴晨 6 瓦片直道高速实测 **82.4 FPS**（`FRAME_MS mean=12.13 / p95=13.03 / p99=14.04 ms`，换格帧 `13.02 ms`，`over33.33=0`，Sim `120.01 Hz`，[日志](logs/ue5-anti-popin/PerfBench-AntiPopinMorning1600.txt)）；
+   3. 4 组实机远景截图（`logs/ue5-anti-popin/shots/`：`morning_horizon_1600`、`amber_horizon_1600`、`coastsprint_full_1600`、`ridgeclub_full_1600`）逐张肉眼审验通过，远景植被、岩石、阴影与道路无缝贯通至地平线或弯后。待用户运行 `launchers/game-ue5-standalone.cmd` 上机体验确认。
+
+## UE5 UI 精修：去除惊险擦车提示、圆润粗厚游戏字体与 HighDPI 去糊去昏（2026-12-02，指挥本机 Codex `gpt-6.2-sol` / `high` 实施并实拍验收）
+
+1. **彻底去除惊险擦车及同类自动提示**：清理 `CareerBridgeGameMode.h/.cpp` 全部 `NearMiss*` 追踪/状态/日志及 `CoastalAtelierUI.cpp` 左上角“擦车 N 次”与顶部“惊险擦车 ×N”提示（源码与配置检索 `NearMiss` 为 0）；顶部提示条仅保留玩家主动按 `C` 切换视角时的短提示，左下角操作说明保持行驶 8 秒后渐隐与 `H` 键手动开关。
+2. **圆润粗厚游戏字体升级**：引入开源 SIL OFL 1.1 **寒蝉圆黑体（ChillRoundGothic v3.750）**，在 `CoastalAtelierAssets.h/.cpp` 改用持久化 `FCompositeFont` + `EFontHinting::AutoLight`（`ChillRoundGothic_Bold.otf` 作主文案、`ChillRoundGothic_Heavy.otf` 作标题/按钮/页签、`SourceHanSansSC-Bold.otf` 作缺字回退确保 100% 零豆腐块，`ChakraPetch-BoldItalic.ttf` 保留用于仪表数字），并为 HUD 悬浮文字补充 1 px 深色描边，同步登记于 `docs/asset-register.csv`。
+3. **根治 UI 发昏发糊**：在 `DefaultEngine.ini` 开启 `[/Script/Engine.UserInterfaceSettings] bAllowHighDPIInGameMode=True` 并锁定 `r.SecondaryScreenPercentage.GameViewport=100`（消除 2560×1600 @ 150% Windows 缩放下的 DWM 1.5× 双线性拉伸模糊），同步升级 `AtelierTheme` 为高对比度清亮 `FromSRGBColor` 色板，并用原生矢量 `FSlateRoundedBoxBrush` 替换模糊拉伸的容器 PNG 底图。
+4. **构建、实拍与性能验收（工作区保留本地未提交状态）**：UE5 Shipping 独立版（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）C++ 0 错 0 警告，**8/8 地图隔离 Sim 通过（`0.166–0.434 ms/tick`）**；全部 **7 组实机截图**（`logs/ue5-ui-polish/shots/`：`1600×900` 首页/车库/生涯/设置/暮金 HUD/晴晨 HUD 及 `2560×1600` 无边框首页）逐张肉眼审验通过；1600×900 暮金 18 车 HighDPI 150% `PerfBench`（`logs/ue5-ui-polish/PerfBench-UiPolish1600.txt`）实测 **120.0 FPS**、`FRAME_MS mean=8.33 / p95=8.35 / p99=8.38 / max=8.75 ms`、`over16.67=0 / 2639 帧`、Sim `119.99 Hz`。待用户运行 `launchers/game-ue5-standalone.cmd` 实机体验确认。
+
+## UE5 次世代清新鲜丽锐利画面大重塑（2026-12-02，[UE5-VISUAL-OVERHAUL-V3](tasks/UE5-VISUAL-OVERHAUL-V3.md)）
+
+1. **5 套全新 2048×2048 幂次洁净 PBR 贴图库与全 8 图线性 PBR 鲜活材质重塑**：重写 `generate_art_textures.py` 生成干爽玄武岩沥青、笔触感清新草甸、亮层理石灰岩、洁净碎石与三频海浪法线；重写 `upgrade_ue5_art_quality.py` 按真实 UE5 线性 PBR 量级重定全 8 图 89 份植被材质（树冠/灌木/丝柏/暖棕灌木枝/根暗尖亮 3D 草簇/多色野花，近似球面 4 档清新明暗 + 通透 SSS）、保明度远山林线 Triplanar 地形、地中海翡翠清透海面、亮银护栏、高对比标线与 `ClearCoatRoughness=0.028` 金属清漆。
+2. **深度感知 5-tap CAS 去糊、晴雨分治沥青与零灰膜电影分级**：在 `M_PP_CoastalAtmosphere` 集成 0–160 m 深度感知 CAS 锐化（跳过天空与远山零噪点）；5 张晴朗赛道改为干爽锐利炭灰沥青（消除模糊灰蜡膜），3 张雨后/夕阳赛道保留清晰局部分散水洼；全 8 图 `ColorOffset` 归零，恢复 `FilmSlope=0.90 / FilmToe=0.46 / FilmShoulder=0.26` 高反差与暖阳冷影色相分离，TSR 历史采样调优至 `8` 消除高速运动拖影；GR86 默认涂装切换为海湾蓝。
+3. **全 8 图钴蓝天穹、干净体积云、80,974 花草增密与终版 PSO 封箱验收**：新建 `upgrade_ue5_world_overhaul.py` 原地升级全 8 张 `.umap` 关卡天穹/体积云/雾距（`120–155 m` 零近雾）并安全幂等增密 80,974 个护栏外 3D 花草实例；重录烘焙内置 `.spc` 打入终版 Shipping 包（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）；实测 8/8 隔离 Sim 全通（`0.098–0.199 ms/tick`）、冷启 `2.157 s`（`bundled_compiled=379 / assets_warmed=262 / remaining=0`）与热启 `0.000 s` 秒跳、1600×900 暮金 18 车 `PerfBench` 达 **157.6 FPS**（`FRAME_MS mean=6.35 / p99=7.22 / max=8.62 ms`、`over16.67=0 / 3466 帧`、换格帧 `5.92 ms`、Sim `119.99 Hz`），`ruff` 0 错、`pytest` 36/36 全绿，全 10 组 1600×900 实拍落盘 `logs/ue5-visual-overhaul-v3/shots/v5_*.png`。工作区保留本地未提交状态；待用户运行 `launchers/game-ue5-standalone.cmd` 实机体验确认。
+
+## UE5 画面精修、防抽搐闪烁与首次启动着色器全量预编译缓存（2026-12-02，Neon中 + 本机 Codex `gpt-6.2-sol` / `high` 协同收口）
+
+1. **Phase 1 — 根治画面抽搐闪烁与首次启动全量着色器预编译缓存（[UE5-VISUAL-POLISH-V2](tasks/UE5-VISUAL-POLISH-V2.md)，Codex `gpt-6.2-sol` / `high` 实施并零错编译）**：
+   1. 修复 6 大抽搐闪烁根因：恢复 `r.TSR.ShadingRejection.Flickering=1` / FP16 历史 / `Resurrection=1` / `ReprojectionField=1` / 16 采样、关闭 `r.HZBOcclusion=0`、默认均衡档升至 3 级联 2048 阴影 + 全分辨 SSR + `MaxAnisotropy=16` + `MipMapLODBias=-0.50` + `PoolSize=3072` + 原生 100% 渲染比例；NPC 连续运动改用 `ETeleportType::None` + 速度预测，1 km 无限高速换格同帧触发 `SetGameCameraCutThisFrame()`（实测换格当帧 `8.37 ms`）；主车位姿 26 ms 缓冲 + 35 ms 衰减外推 + Hermite 限幅 + 追车高度/驾驶舱微阻尼；后处理材质常驻 `Weight=1.0`。
+   2. 实现两层首次启动着色器预编译缓存系统：8 图 × 8 车 × 追车/驾驶舱自动录制并烘焙 **940 条稳定 PSO** 的内置 `CoastalCareerUE_PCD3D_SM6.spc` 打入 `.pak`，配合落日工坊全屏进度遮罩在首次启动完整编译 413 条内置 PSO 与 262 项已 Cook 网格/材质（冷启 `2.342 s`，`remaining_bundled=0 / remaining_async=0`），落盘 `ShaderCacheState.json` 与本地管线缓存并暂停游戏期编译，二次启动实测 **`0.001 s` 跳过**。
+2. **Phase 2–4 — 美术资产重塑、2K 幂次沥青与 Round 2 实拍精修（Neon中完成并打包至 `B:\AI agent\CoastalDriveUE5\Packaged\Windows`）**：
+   1. 根治原 `1310×2048` 非 2 次幂沥青禁用 Mipmap 导致的路面爆米花噪点闪烁，替换为 `2048×2048` 幂次细腻公路沥青 + 距离法线衰减 + 柔和自然水洼；全 8 图地形/远山/崖壁/草坡升级为 World-Space Triplanar 三向超宏观地质层理材质，全 8 图海面升级为三层非正交涌浪+距离/掠射衰减材质，彻底消除横条纹与塑料包山；
+   2. 彻底重做 3D GT 驾驶舱（一体化流线皮革仪表罩、内嵌金属边框中控屏、空调出风口、流线织物 A 柱、64 段 D 型方向盘、`2048×1024` 双圆仪表盘、`1024×512` 中控屏与 4 套 `1024×1024` 内饰 PBR 贴图）并精修消除顶部橙线穿模；全 8 车车漆升级 `MSM_ClearCoat` 双层金属清漆、车窗升级高反光汽车玻璃；
+   3. **Round 3 深度跃升（Codex `gpt-6.2-sol` / `high` + Neon中）**：开启 `VolumetricCloud` 大气透视采样（`32/48/64` 采样）并修正沿海冲刺大气地表切线，彻底消除车库海平线黑带；升级 `SkyLight 512` 反射立方体、太阳 `0.08` 屏幕接触阴影、`r.AmbientOcclusionLevels=2` 与驾驶舱 5 颗实时 3D RPM 换挡灯；全 8 图 49 份树冠/灌木注入个体自然色差与垂直自遮蔽，全面升级雨后车辙薄水膜（消除泛白圆斑）、实漆道路标线与苔藓巨岩，重录烘焙 **946 条稳定 PSO**；终版 Shipping 实测冷启 `3.609 s`（417 内置 PSO + 262 已 Cook 资产，`remaining=0`）、热启 `0.001 s`，8/8 隔离 Sim 全通（`0.105–0.223 ms/tick`），全 8 图 + 驾驶舱 + 车库 + 预编译界面共 11 组 1600×900 实拍（`logs/ue5-visual-polish-v2/shots/v3_*.png`）逐张肉眼审验通过，1600×900 暮金 18 车 `PerfBench` 实测 **123.6 FPS**、`FRAME_MS mean=8.09 / p99=10.58 / max=16.31 ms`、`over16.67=0 / 2718 帧`、Sim `120.01 Hz`。工作区保留本地未提交状态；待用户运行 `launchers/game-ue5-standalone.cmd` 实机体验确认。
+
+## UE5 独立版持续打磨战役（2026-12-02，Codex `gpt-6.2-sol` / `high` 执行至额度耗尽，共收口 3 轮）
+
+1. **Round 1（[UE5-ROUND1](tasks/UE5-ROUND1.md) — 纯 C++20 求解器提速与动态遥测）**：优化 `contact_surface.hpp`、`fast_game_road.hpp`、`fast_game_traffic.hpp` 热路径并保持 3600 步轨迹逐位一致，`hills +12` 由 `0.901` 降至 **`0.221 ms/tick`**（同轮 Bullet `14.5×`），`hills +18` 中位数降至 **`0.231 ms/tick`**，`tests/test_game_fast_backend.py` 原样 **13/13 全绿**；向后兼容扩展 `SNAP[30..35]`（碰撞冲击、轮胎滑移、纵/横向 G、油门/刹车）与 `TRAF[11]`（NPC 制动灯）并修复各模式驾驶提示残留。
+2. **Round 2（[UE5-ROUND2](tasks/UE5-ROUND2.md) — 实车动态灯组与驾驶动态相机）**：逐车贴合全部 8 款主车前大灯/尾灯/高位刹车灯/倒车灯与刹车湿路红光反射（落日图增设柔和前照映路光锥），为 18 辆池化 NPC 预建示宽尾灯、制动灯及 1.65 Hz 左右转向/事故双闪（零运行 Spawn）；新增碰撞衰减震动、追车弯道微前瞻与重心微感、驾驶舱 G 力微倾/换挡顿挫及 `V` 键一键后视；实拍 3 场景 + 八车前后灯对照表落盘 `logs/ue5-round2/`，1600×900 暮金 18 车 `PerfBench` 实测 **120.0 FPS**、`over16.67=0 / 2639 帧`。
+3. **Round 3（`logs/ue5-round3/` — 矢量路网小地图 / 车流雷达与智能 HUD，Codex 于 Shipping 终包阶段触达 OpenAI 额度上限后由主控接手收口并完成全量打包与实拍验收）**：
+   1. 右上角新增 176×176 车头朝上矢量 **`路网导航`**（赛道真实样条与终点标）与 **`车流雷达`**（三车道高速带 + 实时白/红制动/闪烁琥珀 NPC 车点）；
+   2. 左下角操作提示改为行驶 8 秒后智能渐隐 + `H` 键手动开关，补齐 `V 后视 / R 复位 / H 提示` 准确文案；右下角新增红线换挡脉动、3 px 油门/刹车实时踏板轨，并接入生涯三星余量胶囊与高速惊险擦车连击微反馈，默认速度单位与 `km` / 驾驶舱 `km/h` 表盘对齐；
+   3. 最终 UE5 Shipping 独立包（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）编译零错、8/8 隔离 Sim 校验全通（`0.127–0.225 ms/tick`）、5 组 Shipping 实拍全部肉眼审验通过，1600×900 暮金 18 车 `PerfBench`（`PerfBench-Round3Final1600.txt`）维持 **120.0 FPS**、`FRAME_MS mean=8.34 / p99=8.52 / max=14.81`、`over16.67=0 / 2638 帧`、Sim `120.00 Hz`。
+4. **实机体验即时热修（2026-12-02 下午）**：① 彻底移除 Round 2 加入的动态镜头晃动（碰撞震动、弯道前瞻偏航、加减速重心高低/俯仰偏移、驾驶舱 G 力倾斜与升挡顿挫），恢复稳固追车与水平驾驶舱镜位（仅保留手动按住 `V` 键的后视）；② 根治 `fast_game_traffic.hpp` 高速开局刷车在玩家正后方 `-44 m` 导致静止追尾的缺陷，对齐原版 `simulation.py` 令高速开局全部 NPC 严格生成在玩家前方 `+90 m` 起并同步放宽前向回收阈值；重编 `fast_game_engine.dll`、`tests/test_game_fast_backend.py` **15/15 全绿**（含新增晴晨/暮金 18 车开局静止 10 秒零追尾测试），已重打 UE5 Shipping 独立包并全通 8/8 隔离 Sim 校验（`0.101–0.271 ms/tick`）。工作区保留本地未提交状态；人工实机驾驶手感/画面/声音待用户启动 `launchers/game-ue5-standalone.cmd` 复测确认。
+
+## 最新重大架构里程碑（2026-12-01：彻底移除旧版 Panda3D 游戏 + 纯 C++20 求解器全面接管 UE5 独立版）
+
+1. **彻底移除旧版 Panda3D 游戏外壳与 3D 场景**：清理 43 个旧游戏源码文件（`application.py`、`scene.py`、`garage.py`、`sky_dome.py`、`chase_camera.py`、`ui/main_menu.py`、`ui/hud.py` 等）、`src/environment/`（26 文件）、`tools/environment/`（32 脚本）、`launchers/game-current.cmd`、约 1.2 GB 旧 Panda3D 地图/环境资产（`assets/game/expressway/`、`assets/game/maps/`、`assets/game/sky/`、`assets/game/nature/`）及 81 项废弃旧游戏测试；将试验台材质辅助抽离至 `src/lab_materials.py` 与 `assets/game/shaders/lab-asphalt-material.glsl`，重构 `src/main.py` 为纯净试验台与无头物理入口；试验台 GUI（`test_lab_ui.py` 39 passed）与 `backend="reference"` 精度参照完整保留。
+2. **纯 C++20 游戏世界引擎落地（`native/fast_solver/fast_game_road.hpp` + `fast_game_traffic.hpp` + `fast_game_engine.hpp/.cpp` → `fast_game_engine.dll`）**：复用 34 状态独立簧下四轮隐式求解器、Pacejka 5.2 / 刷子胎、ABS/TCS/ESC、动力总成与自动换挡，新增全 8 张 UE5 地图的解析 3D 样条道路及每轮热启动 O(1) 切平面缓存、8 角点 6-DOF 解析护栏连续碰撞与刮擦脉冲；并在 **2026-12-02 完整还原原版 NPC 交通逻辑（`fast_game_traffic.hpp`）**——三车道 `-4.5/0/+4.5 m`、三类驾驶性格（`relaxed/regular/brisk`）、完整 IDM 跟驰、MOBIL 收益与礼让系数、跨车变道预留防抢道、后车高速逼近主动让行（`rear_pressure`）、车道内横向微避让（`avoid_offset`）、1 s 提前打灯 + 五次多项式变道、弯道曲率前瞻减速、真实四轮摩擦圆 NPC 车辆动力学（玩家/NPC/护栏全刚体碰撞偏摆甩尾，非轨道滑块）以及完整 `TrafficRecovery`（撞后重刹停稳 → 11 步扫掠路径安全检测 → 低速回正车道）。
+3. **接入 UE5 独立版并热植入 `B:\AI agent\CoastalDriveUE5\Packaged\Windows`**：通过 `src/game_fast_backend.py`（`FastGameSimulation`）与 `Session(..., physics_backend="fast_cpp")` 无缝替换 `tools/ue5/ue5_game_host.py` 后台的旧 Bullet 物理，同步修正 `B:\AI agent\CoastalDriveUE5` 路径并更新 `tools/ue5/build_standalone_ue5_game.py` 与 `launchers/game-ue5-standalone.cmd`。
+4. **实测性能与验证证据（工作区当前未提交）**：
+   1. 隔离无宿主环境 `build_standalone_ue5_game.py --embed-only`（含完整原版 NPC 逻辑）全部 8 张 UE5 地图一次性通过并热植入：`coast-club 0.200 ms/tick`、`ridge-club 0.245 ms/tick`、`coast-final 0.208 ms/tick`、`budget-valley 0.213 ms/tick`、`budget-bend 0.215 ms/tick`、`coastal-loop 0.219 ms/tick`、`expressway-morning(+12车) 0.165 ms/tick`、`expressway-amber(+12车) 0.410 ms/tick`（相对 120 Hz 预算 `8.33 ms` 具备 20×–50× 余量）；
+   2. 定向回归：`pytest -s tests/test_game_fast_backend.py` 12/13 passed（含新增的 18 车 `HighwayDriver` 打灯/MOBIL 换道测试与玩家斜撞 NPC 产生 `32.77°` 真实甩尾偏航+双闪恢复测试全通；仅 `test_fast_cpp_dramatically_faster_than_bullet_reference` 冷启 240 步 `Bullet 3.889 ms` vs `fast_cpp 1.083 ms` 提速 `3.6×` 略低于旧轨道车时代 `4.0×` 阈值，如实记账未放宽断言）；`ruff check` 0 错；
+   3. 人工实机体验：待用户双击 `launchers/game-ue5-standalone.cmd`（或 `B:\AI agent\CoastalDriveUE5\Packaged\Windows\启动 CoastalDrive (UE5独立版).cmd`）复测 8 张地图流畅度、撞护栏手感与高速车流交互。
 
 ## 当前项目定位与双线并行边界（2026-11-27 拍板重整）
 
-- **双线并行发展**：**Game 线**负责游戏引擎迁移、美术资产与驾驶体验；**Lab 线**以当前课程研究为优先目标。两条线独立并行推进、互不侵入、不得扩大单线改动范围。
+- **双线并行发展**：**Game 线**负责游戏引擎迁移、美术资产与驾驶体验（**2026-11-28 用户明确后续游戏画面与表现升级默认直接做到 UE5 独立版 `B:\CoastalDriveUE5` / `launchers/game-ue5-standalone.cmd`**）；**Lab 线**以当前课程研究为优先目标。两条线独立并行推进、互不侵入、不得扩大单线改动范围。
 - **Lab 线唯一执行基线**：[course-research-plan.md](course-research-plan.md)（首要目标：完成《汽车理论》课程课题 **《考虑轮胎联合附着约束的汽车弯道制动稳定性分析与 ABS–DYC 协调控制》**；采用一主一辅双车型方案：`reference-rwd` 为主车型，`gr86-2022-kc-calibrated` 为补充验证车型）。
 - **旧路线图归档**：原 [lab-long-term-roadmap.md](lab-long-term-roadmap.md) 已标记为**历史归档及非当前执行计划**（完整保留正文及 `docs/research/lab-roadmap-2026/` 调研资料不删）。
 - **Lab 线课程实施顺序**：
@@ -65,6 +178,7 @@
 
 | 任务包 | 状态 | 最新核实事实 | 当前待办 / 阻断 |
 | --- | --- | --- | --- |
+| [LAB-PERF-NATIVE](tasks/LAB-PERF-NATIVE.md) | in_progress | M1 四轮与悬架联合求解、原生 QP 和 M2 独立积分已合入，16 路 324 项为 102.82 s，业务字段对齐存档。ISO C 粗糙路面经过候选筛选、Box 证明及步后目录复用，平均步耗累计约从 69 降至 29 ms，轨迹及能量逐位一致 | 继续降低独立簧下长尾和推进实时性，获取同口径 CarSim 单工况计时 |
 | [COURSE-P4D-DEEP-EVAL](tasks/COURSE-P4D-DEEP-EVAL.md) | `done`（已本地提交，待复核后进 P5） | 2026-11-29 基于 `745938a4` 零调参完成全量 324 项双模型对照（`max_workers=16`）：五策略代际矩阵（`onset_sha256` 22/22 一致、`D_v4.0` 极端停距较 `v3.0` `-5.57/-6.77 m`）、三档闭环（`observer` 捕获 `41.7%/50.0%` 横摆天花板并如实记账 M2 残留边界）、四档执行器时滞扫参（`D_v4.0` 全四档 `0/3` 失稳/`0.00 s` 冲突）；4 张高清实图逐张核验无压字，Lab 60 passed | 停在 P4-D 收口节点，等待用户复核结果与实图后再推进 P5 终版课程报告改写 |
 | [COURSE-P4C-SOFT-ELLIPSE-CTRL](tasks/COURSE-P4C-SOFT-ELLIPSE-CTRL.md) | `done`（已锁入 `051c8dc8` / `745938a4`） | 2026-11-28 冻结 `course-ctrl-v4.0 (ellipse_soft)` 并完成 P4-C.5 四处审计精修：`LabExperiment` 原生收口三正交开关、观测器消除 O1 掉坑与 O2/O3 下冲、对开路面 `mz_base` 转向方向物理区分消除 M2 闭环 `time_limit`、补充 `E3` 标量均 $\mu$ 同口径对照（M2 `69.73 m` vs `v3.0` `74.41 m`）；M1 `E2/E3` 观测器闭环 3/3 零失稳刹停，Lab 60 passed | 已收口提交 `745938a4` |
 | [COURSE-P4B-OBSERVER](tasks/COURSE-P4B-OBSERVER.md) | `done`（已锁入 `b4d787d7`） | 2026-11-28 完成 6 篇经典文献选型、`src/lab_state_estimator.py`（DEKF + Dugoff + 轮动力学反演分轮 $\hat{\mu}_i$ + 车规传感器失真）及双模型反作弊开环验准：干路中踩 `0.888`（旧错估 `0.631`）、`E2` 收敛 `83–92 ms`、`E3` 对开分离度 `0.602/0.649`、弱激励诚实冻结 `100%`，单测 3 passed | 已收口提交 |
@@ -79,6 +193,8 @@
 | [LAB-M3](tasks/LAB-M3.md) | `done`（人工桌面随时复核） | 2026-11-23 宿主闭环与前端精修全部通过：课程单测 12 passed、五工况闭环及 S2 A/B 读回通过（S2 停距 38.30→32.70 m、侧偏 10.53°→3.64°）、试验台 UI 43 passed、Ruff 与 0/17/23 三种子通过，已修复结果卡压字并补齐 A/B 控制策略标识（16:9/4:3 实图核对） | 无自动阻塞；可随时经 `launchers/vehicle-lab.cmd` 桌面复核 |
 | [CAREER-SEASON-01](tasks/CAREER-SEASON-01.md) | `in_progress`（待人工试玩验收） | 2026-11-23–24 已完成阶段 2–3：① 修复 `test_continuous_solver.py` 并全通 T2 全部 14 项场景检查；② 修复 `game-current.cmd`/`vehicle-lab.cmd`/游戏内进试验台闪退及加载期无响应；③ 完成全游戏界面与专家试验台全面视觉/布局重做（`b13ec964`、`37d7c440`、`72b360be`），定向测试（试验台 39 passed、车库/挑战/巡回/切换 63 passed）与真窗口 `game→lab` 切换验证通过 | 待用户通过 `launchers/game-current.cmd` 与 `launchers/vehicle-lab.cmd` 实机体验给出视觉、交互、手感与流畅度验收结论（物理手柄实测待外设） |
 | [PERF-SMOOTH-01](tasks/PERF-SMOOTH-01.md) | `in_progress`（待人工桌面流畅度与视觉复核） | 2026-11-26 完成四大实机顽疾综合根治（基线 `48a3f2ac`，工作区未提交）：① 全站 UI 去废料与微缩公路小车动态加载条；② 游戏/试验台求解双轨解耦与碰撞有界兜底（200 km/h 撞栏/8 车连撞 `ArithmeticError=0`）；③ 短窗细分、高速相机本地免锁与时钟超额重锚定（呈现倍速锁 `1.00×`、`backlog=0 ms`、撞后转向响应 `22.7–26.7 ms`）；④ 高速构段提速 3–4×（`161–230 ms`）、LOD 外推至 `240–290 m`、移除白噪声/Bayer `discard`、接入 `fwidth` 法线粗糙度滤波并扩展太阳阴影裁面（`NearFar 20–780`）；Ruff 0 错、后端 812 / UI 56 / 环境 119 passed、0/17/23 三种子与离屏实图全通 | 待用户通过 `launchers/game-current.cmd` 真机复测新版加载条与界面、恶意撞击响应及无限高速树木/光影稳定性 |
+| [UE5-ROUND2](tasks/UE5-ROUND2.md) | `in_progress`（待用户驾驶手感复核） | UE5 Shipping 接入 36/12 字段快照和主车、18 NPC 动态灯组，完成三图实拍及八车型灯位复核。暮金 busy 1600×900 采样 2639 帧，120.0 FPS、p99 8.40 ms、`over16.67=0`，Sim 120.00 Hz，采样内 0 Spawn | 复核弯道前瞻、撞击、换挡和 V 后视的实际手感 |
+| [VISUAL-ATMOSPHERE-01](tasks/VISUAL-ATMOSPHERE-01.md) | `in_progress`（R5 Shipping 实拍 6 图全部肉眼核验通过，待人工桌面体验） | 2026-12-02 响应实机反馈完成 **R5 光照暗部救活 + 全图去糊锐化 + 四档视角与 3D 驾驶舱重构** 并重打 UE 5.8 Shipping 独立包（`B:\AI agent\CoastalDriveUE5\Packaged\Windows`）：① 放柔 `FilmToe=0.34`、弱化暗角、大幅抬升落日图 `SkyLight` 与下半球底色并柔和湿路变暗，根治 `expressway-amber`/`coast-final` 逆光死黑；② 禁用色散、将径向模糊推迟至 `155+ km/h` 极轻边角、推远雾距至 `85–110 m`、提升 `Sharpen=0.85`/`MipMapLODBias=-0.5`/全分辨 SSR 及无边框全屏原生分辨率适配，彻底去糊；③ 移除无内饰车头视角，升级 `C` 键与设置项为四档切换（`标准追车 / 远景追车 / 宽广远景 / 3D 驾驶舱`），实装随转向转动 D 型方向盘、换挡拨片、双圆 3D 实时车速/转速红指针仪表盘与车漆联动引擎盖；6 张 Shipping 实拍落盘 `logs/ue5-visual-fix-r5/` 且 8 图隔离 Sim `0.170–0.360 ms/tick` 全通 | 待用户运行 `launchers/game-ue5-standalone.cmd` 实机复测亮度、清晰度与四档视角体验 |
 | [VISUAL-EXTEND-01](tasks/VISUAL-EXTEND-01.md) | `in_progress` | 试验台光照（设计 36）、滨海 8K 落日天空/动态水面/草地贴图/新版 HUD（设计 40）、流送海面时间、沿海生涯光照、城市近中景与林缘重组已落地 | 高速山体 UV 误平铺待修；城市木本阴影代理未接入；海岸近中景层次未达设计 38；全场景推广与人工画面验收开放 |
 | [CHALLENGE-REBUILD-01](tasks/CHALLENGE-REBUILD-01.md) | 已并入第一季 | 统一预算报价、子步燃油计量、联合奖牌（10 固定路线 + 五公里 6 路况）、自动试车、滨海幽灵与山脊内部边修正均已合入主线并支撑第一季 | 剩余部分路况改装平衡与整包/人工验收统一随 `CAREER-SEASON-01` 收口 |
 

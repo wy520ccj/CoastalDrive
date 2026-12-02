@@ -14,7 +14,6 @@ from panda3d.core import Filename
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from application import CoastalDrive
 from highway_driver import HighwayDriver
 from race import GameMode
 from simulation import Control
@@ -201,6 +200,8 @@ def main():
         return task.cont
 
     try:
+        from application import CoastalDrive
+
         app = CoastalDrive(
             smoke=True, onscreen=not args.offscreen, output=args.output,
             seed=args.seed, track="endless",
