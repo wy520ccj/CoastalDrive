@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set "UE5_DIR=B:\AI agent\CoastalDriveUE5\Packaged\Windows"
+set "UE5_DIR=%~dp0..\ue5\Packaged\Windows"
 set "UE5_EXE=%UE5_DIR%\CoastalCareerUE.exe"
 if not exist "%UE5_EXE%" (
     echo [CoastalDrive UE5] Packaged game not found: %UE5_EXE%

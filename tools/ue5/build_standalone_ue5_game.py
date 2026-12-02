@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-UE5_DIR = Path(os.environ.get("COASTAL_UE5_DIR", r"B:\AI agent\CoastalDriveUE5"))
+UE5_DIR = Path(os.environ.get("COASTAL_UE5_DIR", str(REPO_ROOT / "ue5")))
 UE5_PROJECT = UE5_DIR / "CoastalCareerUE.uproject"
 UE5_ROOT = Path(r"D:\UE_5.8")
 PACKAGED_DIR = UE5_DIR / "Packaged"

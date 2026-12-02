@@ -21,7 +21,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-UE5_PROJECT_DIR = Path(r"B:\AI agent\CoastalDriveUE5")
+UE5_PROJECT_DIR = REPO_ROOT / "ue5"
 IMPORT_ROOT = UE5_PROJECT_DIR / "Import" / "Vehicles"
 CONTENT_DATA_DIR = UE5_PROJECT_DIR / "Content" / "Data"
 MANIFEST_PATH = CONTENT_DATA_DIR / "vehicles_manifest.json"

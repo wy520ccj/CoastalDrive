@@ -4,9 +4,10 @@
 
 ## 工作库整理与历史产物归档（2026-12-02）
 
-1. **归档过时与冗余产物至 `archive/2026-12-02/`（共 78 项，约 12.4 GB）**：将废弃离线原型 `prototypes/`（4.37 GB）、已移除 Panda3D 环境/界面美术源（`art/expressway`、`art/coastal`、`art/ui` 及 `art/vehicles/*.blend1`）、零引用旧资产（`assets/game/Textures`、`player-car.bam/.glb`）、旧 Inno Setup `packaging/`、`build/lib.win-amd64-cpython-314`、16 项失效旧游戏/发行/一次性原型脚本、5 份失效旧 Panda3D 测试、7 份已收口/旧游戏任务包及 27 个历史与 UE5 调试日志目录（含清理 1 处失效目录联接）统一归入 `archive/2026-12-02/`（详见 [archive/2026-12-02/README.md](../archive/2026-12-02/README.md) 与本地 `moves.json`）；保留全部 `logs/course-*` 课程研究证据、现行 `art/vehicles/`、`build/road-edge-sdk` 与 `build/sim-double-runtime`。
-2. **修复旧游戏清理后的遗留引用**：将 `tools/endurance_check.py` 的 `application` 导入改为延迟加载以恢复无头工具链（`curve_drive_check.py`、`traffic_gap_diagnostic.py`、`validate.py`），同步更新 `tests/test_ui_theme.py`、`setup.py`、`archive/README.md` 与 `launchers/README.md`。
-3. **验证与推送**：执行 `ruff check`、全量 `pytest --collect-only` 零报错检查与定向回归测试通过后，按职责分批提交并推送至 `origin/main`。
+1. **迁出中文路径并整合 UE5 前端进统一单仓（`B:\AI agent\CoastalDrive` + `ue5/`）**：将主仓库由 `B:\AI agent\暑期计算机程序设计\CoastalDrive` 迁至纯英文路径 `B:\AI agent\CoastalDrive`，并将原独立 UE5 工程 `B:\AI agent\CoastalDriveUE5` 整体迁入 `ue5/`；`.gitignore` 排除 `ue5/Binaries/`、`ue5/Intermediate/`、`ue5/Saved/`、`ue5/Packaged/`、`ue5/SimBundle/`、`ue5/DerivedDataCache/`、`ue5/Import/` 及日志，将 `ue5/CoastalCareerUE.uproject`、`Source/`、`Tools/`、`Config/`、`Build/*/PipelineCaches/` 与全部 `Content/`（772 文件，372 MB）正式纳入主仓库 Git 管理并推送至 `origin/main`；`tools/ue5/build_standalone_ue5_game.py`、`tools/ue5/export_ue5_all_vehicles.py`、`launchers/game-ue5-standalone.cmd` 与 `ue5/Source/CoastalCareerUE/CareerBridgeGameMode.cpp` 全部切换为相对路径。
+2. **归档过时与冗余产物至 `archive/2026-12-02/`（共 78 项，约 12.4 GB）**：将废弃离线原型 `prototypes/`（4.37 GB）、已移除 Panda3D 环境/界面美术源（`art/expressway`、`art/coastal`、`art/ui` 及 `art/vehicles/*.blend1`）、零引用旧资产（`assets/game/Textures`、`player-car.bam/.glb`）、旧 Inno Setup `packaging/`、`build/lib.win-amd64-cpython-314`、16 项失效旧游戏/发行/一次性原型脚本、5 份失效旧 Panda3D 测试、7 份已收口/旧游戏任务包及 27 个历史与 UE5 调试日志目录（含清理 1 处失效目录联接）统一归入 `archive/2026-12-02/`（详见 [archive/2026-12-02/README.md](../archive/2026-12-02/README.md) 与本地 `moves.json`）；保留全部 `logs/course-*` 课程研究证据、现行 `art/vehicles/`、`build/road-edge-sdk` 与 `build/sim-double-runtime`。
+3. **修复旧游戏清理后的遗留引用**：将 `tools/endurance_check.py` 的 `application` 导入改为延迟加载以恢复无头工具链（`curve_drive_check.py`、`traffic_gap_diagnostic.py`、`validate.py`），同步更新 `tests/test_ui_theme.py`、`setup.py`、`archive/README.md` 与 `launchers/README.md`。
+4. **验证与推送**：执行 `ruff check`、全量 `pytest --collect-only` 零报错检查与定向回归测试通过后，按职责分批提交并推送至 `origin/main`。
 
 ## UE5 赛季挑战地图路标提示补齐与全 8 图草花侵占沥青路面修复（2026-12-02）
 

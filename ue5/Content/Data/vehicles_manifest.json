@@ -1,0 +1,349 @@
+{
+  "schema_version": 1,
+  "vehicles": [
+    {
+      "design_id": "gr86-2022-premium-6mt",
+      "asset_name": "Car_GR86",
+      "display_name": "GR86 Premium",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_GR86/SM_Car_GR86_Body.SM_Car_GR86_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_GR86/SM_Car_GR86_WheelFL.SM_Car_GR86_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_GR86/SM_Car_GR86_WheelFR.SM_Car_GR86_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_GR86/SM_Car_GR86_WheelRL.SM_Car_GR86_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_GR86/SM_Car_GR86_WheelRR.SM_Car_GR86_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          128.638,
+          -75.048,
+          31.489
+        ],
+        [
+          128.845,
+          75.048,
+          31.49
+        ],
+        [
+          -128.734,
+          -75.048,
+          31.489
+        ],
+        [
+          -128.749,
+          75.048,
+          31.49
+        ]
+      ],
+      "wheel_radius_m": 0.3149,
+      "dimensions_m": [
+        4.265,
+        2.033,
+        1.3
+      ],
+      "paint_ao_rel": null,
+      "body_tris": 133445,
+      "wheel_tris": 30486
+    },
+    {
+      "design_id": "game-tuned",
+      "asset_name": "Car_SubaruBRZ",
+      "display_name": "Subaru BRZ",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_SubaruBRZ/SM_Car_SubaruBRZ_Body.SM_Car_SubaruBRZ_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_SubaruBRZ/SM_Car_SubaruBRZ_WheelFL.SM_Car_SubaruBRZ_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_SubaruBRZ/SM_Car_SubaruBRZ_WheelFR.SM_Car_SubaruBRZ_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_SubaruBRZ/SM_Car_SubaruBRZ_WheelRL.SM_Car_SubaruBRZ_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_SubaruBRZ/SM_Car_SubaruBRZ_WheelRR.SM_Car_SubaruBRZ_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          110.0,
+          -84.0,
+          33.0
+        ],
+        [
+          110.0,
+          84.0,
+          33.0
+        ],
+        [
+          -110.0,
+          -84.0,
+          33.0
+        ],
+        [
+          -110.0,
+          84.0,
+          33.0
+        ]
+      ],
+      "wheel_radius_m": 0.33,
+      "dimensions_m": [
+        4.256,
+        2.0,
+        1.443
+      ],
+      "paint_ao_rel": "Car_SubaruBRZ/textures/Car_SubaruBRZ_BodyAO.png",
+      "body_tris": 68023,
+      "wheel_tris": 35044
+    },
+    {
+      "design_id": "coastal-hatch",
+      "asset_name": "Car_HyundaiI20",
+      "display_name": "Hyundai i20",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_HyundaiI20/SM_Car_HyundaiI20_Body.SM_Car_HyundaiI20_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_HyundaiI20/SM_Car_HyundaiI20_WheelFL.SM_Car_HyundaiI20_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_HyundaiI20/SM_Car_HyundaiI20_WheelFR.SM_Car_HyundaiI20_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_HyundaiI20/SM_Car_HyundaiI20_WheelRL.SM_Car_HyundaiI20_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_HyundaiI20/SM_Car_HyundaiI20_WheelRR.SM_Car_HyundaiI20_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          124.0,
+          -77.521,
+          30.5
+        ],
+        [
+          124.0,
+          77.521,
+          30.5
+        ],
+        [
+          -124.0,
+          -77.521,
+          30.5
+        ],
+        [
+          -124.0,
+          77.521,
+          30.5
+        ]
+      ],
+      "wheel_radius_m": 0.305,
+      "dimensions_m": [
+        3.86,
+        1.896,
+        1.408
+      ],
+      "paint_ao_rel": "Car_HyundaiI20/textures/Car_HyundaiI20_BodyAO.png",
+      "body_tris": 43834,
+      "wheel_tris": 52708
+    },
+    {
+      "design_id": "coastal-roadster",
+      "asset_name": "Car_LotusElise",
+      "display_name": "Lotus Elise",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_LotusElise/SM_Car_LotusElise_Body.SM_Car_LotusElise_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_LotusElise/SM_Car_LotusElise_WheelFL.SM_Car_LotusElise_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_LotusElise/SM_Car_LotusElise_WheelFR.SM_Car_LotusElise_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_LotusElise/SM_Car_LotusElise_WheelRL.SM_Car_LotusElise_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_LotusElise/SM_Car_LotusElise_WheelRR.SM_Car_LotusElise_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          117.0,
+          -77.252,
+          31.0
+        ],
+        [
+          117.0,
+          77.252,
+          31.0
+        ],
+        [
+          -117.0,
+          -77.252,
+          31.0
+        ],
+        [
+          -117.0,
+          77.252,
+          31.0
+        ]
+      ],
+      "wheel_radius_m": 0.31,
+      "dimensions_m": [
+        3.797,
+        1.873,
+        1.077
+      ],
+      "paint_ao_rel": null,
+      "body_tris": 245218,
+      "wheel_tris": 150952
+    },
+    {
+      "design_id": "coastal-gt",
+      "asset_name": "Car_CoastalGT",
+      "display_name": "远航 GT",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_CoastalGT/SM_Car_CoastalGT_Body.SM_Car_CoastalGT_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_CoastalGT/SM_Car_CoastalGT_WheelFL.SM_Car_CoastalGT_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_CoastalGT/SM_Car_CoastalGT_WheelFR.SM_Car_CoastalGT_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_CoastalGT/SM_Car_CoastalGT_WheelRL.SM_Car_CoastalGT_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_CoastalGT/SM_Car_CoastalGT_WheelRR.SM_Car_CoastalGT_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          126.027,
+          -87.963,
+          34.56
+        ],
+        [
+          125.873,
+          88.068,
+          34.56
+        ],
+        [
+          -125.95,
+          -88.65,
+          34.56
+        ],
+        [
+          -125.95,
+          88.544,
+          34.56
+        ]
+      ],
+      "wheel_radius_m": 0.3456,
+      "dimensions_m": [
+        3.922,
+        2.104,
+        1.034
+      ],
+      "paint_ao_rel": null,
+      "body_tris": 160555,
+      "wheel_tris": 52640
+    },
+    {
+      "design_id": "club-coupe",
+      "asset_name": "Car_BMW1M",
+      "display_name": "BMW 1M Coupé",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_BMW1M/SM_Car_BMW1M_Body.SM_Car_BMW1M_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_BMW1M/SM_Car_BMW1M_WheelFL.SM_Car_BMW1M_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_BMW1M/SM_Car_BMW1M_WheelFR.SM_Car_BMW1M_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_BMW1M/SM_Car_BMW1M_WheelRL.SM_Car_BMW1M_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_BMW1M/SM_Car_BMW1M_WheelRR.SM_Car_BMW1M_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          133.056,
+          -76.665,
+          34.532
+        ],
+        [
+          133.056,
+          76.665,
+          34.486
+        ],
+        [
+          -133.221,
+          -73.634,
+          34.613
+        ],
+        [
+          -132.89,
+          73.634,
+          34.613
+        ]
+      ],
+      "wheel_radius_m": 0.3449,
+      "dimensions_m": [
+        4.366,
+        1.911,
+        1.433
+      ],
+      "paint_ao_rel": null,
+      "body_tris": 178092,
+      "wheel_tris": 142288
+    },
+    {
+      "design_id": "subaru-wrx-sti",
+      "asset_name": "Car_SubaruWRX",
+      "display_name": "Subaru WRX STI",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_SubaruWRX/SM_Car_SubaruWRX_Body.SM_Car_SubaruWRX_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_SubaruWRX/SM_Car_SubaruWRX_WheelFL.SM_Car_SubaruWRX_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_SubaruWRX/SM_Car_SubaruWRX_WheelFR.SM_Car_SubaruWRX_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_SubaruWRX/SM_Car_SubaruWRX_WheelRL.SM_Car_SubaruWRX_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_SubaruWRX/SM_Car_SubaruWRX_WheelRR.SM_Car_SubaruWRX_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          130.15,
+          -76.455,
+          33.982
+        ],
+        [
+          130.15,
+          76.455,
+          33.982
+        ],
+        [
+          -130.15,
+          -76.455,
+          33.982
+        ],
+        [
+          -130.15,
+          76.455,
+          33.982
+        ]
+      ],
+      "wheel_radius_m": 0.3398,
+      "dimensions_m": [
+        4.414,
+        1.984,
+        1.573
+      ],
+      "paint_ao_rel": "Car_SubaruWRX/textures/Car_SubaruWRX_BodyAO.png",
+      "body_tris": 46917,
+      "wheel_tris": 110248
+    },
+    {
+      "design_id": "porsche-930",
+      "asset_name": "Car_Porsche930",
+      "display_name": "Porsche 911 Turbo",
+      "body_mesh": "/Game/CoastSprint/Vehicles/Car_Porsche930/SM_Car_Porsche930_Body.SM_Car_Porsche930_Body",
+      "wheel_meshes": [
+        "/Game/CoastSprint/Vehicles/Car_Porsche930/SM_Car_Porsche930_WheelFL.SM_Car_Porsche930_WheelFL",
+        "/Game/CoastSprint/Vehicles/Car_Porsche930/SM_Car_Porsche930_WheelFR.SM_Car_Porsche930_WheelFR",
+        "/Game/CoastSprint/Vehicles/Car_Porsche930/SM_Car_Porsche930_WheelRL.SM_Car_Porsche930_WheelRL",
+        "/Game/CoastSprint/Vehicles/Car_Porsche930/SM_Car_Porsche930_WheelRR.SM_Car_Porsche930_WheelRR"
+      ],
+      "wheel_hubs_cm": [
+        [
+          117.702,
+          -77.742,
+          32.289
+        ],
+        [
+          115.573,
+          77.742,
+          32.289
+        ],
+        [
+          -116.636,
+          -79.695,
+          32.29
+        ],
+        [
+          -116.639,
+          79.695,
+          32.292
+        ]
+      ],
+      "wheel_radius_m": 0.3228,
+      "dimensions_m": [
+        4.406,
+        1.945,
+        1.688
+      ],
+      "paint_ao_rel": null,
+      "body_tris": 154157,
+      "wheel_tris": 40296
+    }
+  ]
+}

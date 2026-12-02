@@ -37,3 +37,19 @@ native/fast_solver/*.obj
 native/fast_solver/*.exp
 native/fast_solver/*.lib
 prototypes/
+
+# UE5 工程编译中间产物、打包输出、缓存、原始导入源与构建日志
+ue5/Binaries/
+ue5/Intermediate/
+ue5/Saved/
+ue5/Packaged/
+ue5/SimBundle/
+ue5/DerivedDataCache/
+ue5/Import/
+ue5/BuildEditor*.json
+ue5/*.log
+!ue5/Build/
+ue5/Build/*
+!ue5/Build/Windows/
+ue5/Build/Windows/*
+!ue5/Build/Windows/PipelineCaches/
