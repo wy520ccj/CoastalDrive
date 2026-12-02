@@ -4,7 +4,7 @@
 
 | 入口 | 内容 |
 |---|---|
-| `game-current.cmd` | 当前源码游戏；本机存在 KCD2 资源时启用本地植被表现，缺失时自动回退至生产资产版本 |
+| `game-ue5-standalone.cmd` | 当前 UE5 独立版游戏（内置 120 Hz 纯 C++20 物理与玩法宿主，不依赖本机 Python/UE5 编辑器） |
 | `vehicle-lab.cmd` | 当前源码专家试验台 |
 
 2026-10-24：[ENV-REAL-01](../docs/tasks/ENV-REAL-01.md)将本机默认启动器接入本地资源表现；读取已确认的KCD2安装，衍生缓存只写ignored logs。原有玩家和实验台记录目录保持。`src/main.py`、可分发游戏资产和打包入口不含KCD二进制；若当前机器无本地 KCD2 资源，`game-current.cmd` 会自动回退到 `src/main.py --driving-mode game` 生产资产版本。直接运行 `.venv/Scripts/python.exe src/main.py --driving-mode game` 也可显式启动生产资产版本。

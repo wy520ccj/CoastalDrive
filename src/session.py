@@ -73,20 +73,22 @@ class FixedStepper:
 class Session:
     def __init__(self, seed=0, *, track="coastal", scores=None, road_shape="straight",
                  driving_mode=DrivingMode.GAME, abs_enabled=None, tcs_enabled=None, esc_enabled=None,
-                 vehicle_config=None, physics_workers=0, independent_clock=False):
+                 vehicle_config=None, physics_workers=0, independent_clock=False,
+                 physics_backend="reference"):
+        if physics_backend not in ("auto", "fast_cpp", "reference"):
+            raise ValueError(f"未知游戏物理后端：{physics_backend!r}")
         self.independent_clock = independent_clock
         self._clock = None
         self.physics_workers = physics_workers
+        self.physics_backend = self._resolve_backend(physics_backend)
         self.road_shape = road_shape
         self.traffic_density = "normal"
         self.driving_mode = driving_mode
         self.base_vehicle_config = vehicle_config
         self.vehicle_config = driving_mode.configured_vehicle(abs_enabled, tcs_enabled, esc_enabled,
                                                               base_config=vehicle_config)
-        self.simulation = Simulation(
+        self.simulation = self._create_simulation(
             seed, track=track, road_shape=road_shape,
-            config=self.vehicle_config, input_config=driving_mode.input_config,
-            physics_workers=self.physics_worker_count(),
         )
         self.track = get_track(track)
         self.keyboard = KeyboardController(self.driving_mode.input_config)
@@ -114,6 +116,35 @@ class Session:
         self._coastal_challenge_scores = None
         self.highway = HighwayRun()
         self.sync_snapshots()
+
+    @staticmethod
+    def _resolve_backend(requested):
+        if requested == "reference":
+            return "reference"
+        from game_fast_backend import fast_game_backend_available
+
+        if fast_game_backend_available():
+            return "fast_cpp"
+        if requested == "fast_cpp":
+            raise RuntimeError("C++20 游戏物理引擎 fast_game_engine.dll 不可用，请先编译 native/fast_solver/build.py")
+        return "reference"
+
+    def _create_simulation(self, seed, *, track, road_shape, traffic_count=None, traffic_span=540):
+        if self.physics_backend == "fast_cpp":
+            from game_fast_backend import FastGameSimulation
+
+            return FastGameSimulation(
+                seed, track=track, traffic_count=traffic_count,
+                road_shape=road_shape, traffic_span=traffic_span,
+                config=self.vehicle_config, input_config=self.driving_mode.input_config,
+                physics_workers=0,
+            )
+        return Simulation(
+            seed, track=track, traffic_count=traffic_count,
+            road_shape=road_shape, traffic_span=traffic_span,
+            config=self.vehicle_config, input_config=self.driving_mode.input_config,
+            physics_workers=self.physics_worker_count(),
+        )
 
     def physics_worker_count(self):
         """窗口自动选择：正常模式只求完整玩家，困难模式仍并行全部车辆。"""
@@ -263,11 +294,9 @@ class Session:
                 or self.simulation.config is not self.vehicle_config
                 or self.simulation.input_config is not self.driving_mode.input_config):
             self.simulation.close()
-            self.simulation = Simulation(
+            self.simulation = self._create_simulation(
                 self.seed, track=track, traffic_count=traffic_count,
                 road_shape=self.road_shape, traffic_span=density.spawn_span,
-                config=self.vehicle_config, input_config=self.driving_mode.input_config,
-                physics_workers=self.physics_worker_count(),
             )
             self.track = get_track(track)
         else:

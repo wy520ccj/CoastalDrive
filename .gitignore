@@ -31,3 +31,9 @@ art/expressway/*.blend1
 
 # 历史本地产物不参与默认扫描；索引、校验报告和历史文本由整理任务显式提交。
 archive/
+
+# C++20 求解器 MSVC 编译中间产物与本地离线美术研究原型
+native/fast_solver/*.obj
+native/fast_solver/*.exp
+native/fast_solver/*.lib
+prototypes/

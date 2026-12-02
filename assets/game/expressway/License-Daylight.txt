@@ -1,5 +1,0 @@
-CoastalDrive Expressway Daylight Sky
-Source: https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky
-File: kloofendal_48d_partly_cloudy_puresky_4k.hdr
-Authors: Greg Zaal (Original), Jarod Guest (Sky edits)
-License: CC0-1.0 (https://creativecommons.org/publicdomain/zero/1.0/)

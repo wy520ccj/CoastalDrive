@@ -30,7 +30,7 @@ GARAGE_CARS = (
     GarageCar('porsche-930', 'porsche-930', 'Porsche 911 Turbo', '经典 / 后轮驱动', '经典后驱涡轮跑车，后段爆发力强劲且富有驾控挑战。', 9),
 )
 CAR_BY_DESIGN = {car.design_id: car for car in GARAGE_CARS}
-DEFAULT_PAINT = {'coastal-hatch': 4, 'coastal-roadster': 2, 'coastal-gt': 2, 'gr86-2022-premium-6mt': 4,
+DEFAULT_PAINT = {'coastal-hatch': 4, 'coastal-roadster': 2, 'coastal-gt': 2, 'gr86-2022-premium-6mt': 1,
                  'subaru-wrx-sti': 1, 'porsche-930': 0}
 
 
