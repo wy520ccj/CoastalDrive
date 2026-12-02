@@ -1,114 +1,117 @@
 # CoastalDrive · 滨海驾驶
 
-> **🚧 开发中 · 半成品 · 功能不齐全 · 潜在 bug 可能较多**
+> **🚧 开发中 · 持续迭代版本**
 >
-> 当前是开发试玩版，可能出现崩溃、卡顿、车辆/交通异常和界面问题；尚未完成全部物理、性能与人工体验验收。欢迎试玩和反馈，请按开发阶段的完成度预期体验。
+> 当前仓库已统一整合 **UE5 独立版驾驶游戏**、**纯 C++20 120 Hz 权威物理求解器** 与 **车辆动力学实验台**。工程仍在持续打磨，欢迎试玩与反馈问题。
 
-## ⬇ 下载游戏（Windows 64 位）
+## 项目现状与双线架构
 
-### **[▶ 点击下载安装版 .exe（含卸载器）](https://github.com/wy520ccj/CoastalDrive/releases/download/v0.9.0-dev.20261017.1/CoastalDrive-0.9.0-dev.20261017.1-Windows-x64-Setup.exe)**
+**CoastalDrive** 是一个将滨海驾驶游戏与车辆动力学实验台合二为一的桌面工程项目，现行架构由两条共享同一套车辆参数与物理内核的主线组成：
 
-**[免安装版 .zip](https://github.com/wy520ccj/CoastalDrive/releases/download/v0.9.0-dev.20261017.1/CoastalDrive-0.9.0-dev.20261017.1-Windows-x64-Portable.zip)** · **[版本说明 / 所有下载文件](https://github.com/wy520ccj/CoastalDrive/releases/tag/v0.9.0-dev.20261017.1)** · **[安装、卸载与常见问题](docs/download.md)**
+1. **UE5 独立版驾驶游戏（主线前端）**：
+   1. 渲染与界面：Unreal Engine 5.8（[ue5/](ue5/)），包含 8 张风格化实景地图、8 款可调校车型（含独立 3D 驾驶舱坐姿）、生涯赛事、无限高速与自由探索三种模式。
+   2. 物理与玩法内核：[native/fast_solver/](native/fast_solver/) 纯 C++20 120 Hz 权威求解器（独立簧下四轮隐式积分、Pacejka 5.2 / 刷子胎、ABS/TCS/ESC、动力总成与纯 C++20 多车道交通车流）+ [tools/ue5/ue5_game_host.py](tools/ue5/ue5_game_host.py) 玩法与音频宿主。
+2. **车辆动力学实验台（工程验证线）**：
+   1. 入口：[launchers/vehicle-lab.cmd](launchers/vehicle-lab.cmd)（源码入口 `src/main.py`）。
+   2. 能力：覆盖 10 种标准试验工况、A/B 曲线叠加对比、C++20 快速求解器与参考求解器对照、ISO 路面激励、历史快照、CSV 信号与 HTML 报告导出。
 
-当前下载版：**0.9.0-dev.20261017.1**，适用 Windows 10/11 x64，需支持 OpenGL 3.3 的显卡驱动。自带运行环境，无需安装 Python 或编译器。安装版双击安装后从开始菜单启动；免安装版须完整解压，再运行`win_amd64/coastaldrive.exe`。绿色 **Code → Download ZIP** 下载的是开发源码。
+## 下载与运行方式
 
-空间精简版保留完整玩法、曲目和现用画面：**安装包约142MB、免安装包约165MB，安装后约263MB**，分别比首版减少29%、32%、28%。旧版安装用户可直接覆盖升级，自己的设置和工程数据保留。
+### 1. 当前 UE5 新版（从本仓库构建与运行）
 
-## 这是什么程序
+UE5 新版源码与场景资产已完整纳入本仓库 `ue5/` 目录，目前尚未在 GitHub Releases 上传预编译独立安装包；本地已打包完成后可直接运行：
 
-**CoastalDrive 是一个把滨海驾驶游戏与车辆动力学实验台连接起来的 Python 桌面项目。** 你可以沿海岸公路自由驾驶、参加计时挑战、在带车流的高速上行驶，也可以进入实验台修改车辆参数、运行标准化工况，再把同一辆工程车带回道路试驾。
+1. 双击 [launchers/game-ue5-standalone.cmd](launchers/game-ue5-standalone.cmd) 启动 UE5 独立版游戏（读取 `ue5/Packaged/Windows/CoastalCareerUE.exe`）。
+2. 如需从源码重新打包 UE5 独立版，见下方「从源码开发与打包」章节。
 
-项目目前围绕 **“配置车辆 → 做试验 → 看曲线 → A/B比较 → 实际试驾 → 返回分析”** 展开。游戏侧关注操作、车流和驾驶体验，实验台侧提供可重复的输入、记录与分析；两种工作方式在同一个窗口中切换。
+### 2. 历史 Panda3D 归档试玩版（2026-10-17）
 
-适合想试玩驾驶原型、观察车辆参数影响，或阅读 Python/Panda3D 车辆仿真实现的人。[更完整的程序介绍](docs/overview.md)包含功能分区、十种试验工况、示例流程和当前开发方向。
+旧版 Panda3D 桌面游戏外壳已于 2026-12-02 正式退役并归档至 `archive/2026-12-02/`；如需直接体验历史冻结包，可前往 Releases 下载历史存档版：
 
-![当前开发版主菜单](docs/screenshots/menu.png)
+**[v0.9.0-dev.20261017.1 历史归档说明与下载](https://github.com/wy520ccj/CoastalDrive/releases/tag/v0.9.0-dev.20261017.1)** · **[旧版安装说明](docs/download.md)**
 
-## 驾驶游戏
+## 驾驶游戏内容（UE5 现行版）
 
-| 内容 | 当前可以体验 |
+| 模块 | 当前能力 |
 |---|---|
-| 滨海道路 | 自由驾驶与按顺序通过检查点的计时挑战 |
-| 无限高速 | 持续生成的道路、直路/弯坡、三档车流，自由驾驶或5公里无碰撞挑战 |
-| 交通车辆 | 跟车、变速、变道与碰撞交互；复杂事故恢复仍在完善 |
-| 车辆与车库 | 游戏调校车辆、RWD/FWD/AWD设计参考车及GR86工程配置，车辆预览与五种车漆 |
-| 画面与声音 | 海岸环境、跟车相机、仪表与诊断信息、发动机/碰撞声音及可切换驾驶电台 |
-| 日常操作 | 暂停、失焦自动暂停、复位扶正、设置与成绩本地保存 |
-
-![安装版实际驾驶画面](docs/screenshots/drive.png)
+| 8 张地图 | 涵盖海岸环岛、山脊盘山、滨海冲刺、幽谷弯道及两条无限高速（晴晨/暮金），共享解析 3D 样条道路与净空校验植被 |
+| 三种模式 | 生涯赛事（含 3D 路标/停车区/绕桩门权威判定）、无限高速（自由巡航与 5 公里无碰撞挑战）、自由探索 |
+| 8 款车型与海岸车库 | 覆盖 GR86、BRZ、Elise、Porsche 911 Turbo、BMW 1M、WRX STI、i20 与远航 GT，支持涂装、参数调校与独立第一人称坐姿 |
+| 交通与碰撞 | C++20 多车道跟驰/变道/避让车流、6-DOF 车身与护栏/车辆连续碰撞及双闪恢复 |
+| 求解器诊断 | `GameSnapshot` 持续暴露子步数、求解失败、半步重试与紧急阻尼兜底计数，避免静默物理退化 |
 
 ## 车辆动力学实验台
 
-实验台把车辆配置、工况、动画和曲线放在一个工作区。可调初速、路面附着、转角、质心高度等条件，控制暂停/单步，拖动时间轴回看；把一次结果固定为A，再运行B进行叠加比较。参数悬停或F1可查看公式、单位、用途与来源。
-
 | 能力 | 说明 |
 |---|---|
-| 十种工况 | 直线制动、阶跃转向、固定转角、正弦转向、执行器输入、定圆、参考双移线、对开附着制动、单侧凸起/轮跳、单侧凸起/制动；凸起工况需匹配工程模型 |
-| 工程分析 | 速度/加速度、横摆/侧偏、轮胎与载荷、悬架等曲线，以及满足计算条件时的制动/操稳/乘坐与接地指标 |
-| 对比与记录 | A/B曲线、完整车辆配置、历史快照、CSV信号和HTML报告；支持载入及满足版本条件时的同源复算 |
-| 游戏联动 | 对已完成试验运行同命令的游戏积分对照，或保存工程车进入滨海试驾，再恢复原实验工作区 |
+| 标准工况 | 直线制动、阶跃转向、固定转角、正弦转向、执行器输入、定圆、参考双移线、对开附着制动、单侧凸起/轮跳、单侧凸起/制动 |
+| 工程分析 | 速度/加速度、横摆/侧偏、轮胎力与载荷转移、悬架行程曲线，以及制动/操稳/乘坐与接地指标 |
+| 对比与证据 | A/B 叠加、完整车辆配置、CSV 信号与 HTML 报告，支持 C++20 快速求解器与参考求解器对照复算 |
 
-例如，先运行100km/h、μ=1.1的直线制动并固定为A，再改μ=0.6运行B，比较两条速度曲线与模型停车距离；也可以修改质心高度，观察轮荷、车身运动及实际试驾的变化。[操作示例](docs/vehicle-design-loop.md)
-
-![安装版实际实验台](docs/screenshots/lab.png)
-
-## 物理核心与当前完成度
-
-游戏和实验台共用 Panda3D/Bullet 权威物理核心，覆盖动力与传动、轮胎响应、悬架/轮荷及电子辅助。物理按120Hz固定步推进，界面和声音读取已完成状态。游戏沿用单次机械求解与键盘辅助；参考实验保留每拍两次机械子步与直接执行器输入，可通过联动对照观察差异。
-
-本版已包含近期游戏联动、窗口往返、输入/时间轴修复、海岸坡面修复与菜单/加载背景更新。下载包含普通精度游戏与实验台；双精度隔离SDK仍为源码开发流程，未包含在安装包中。实验台部分工况仍可能慢于实时，复杂交通与碰撞等问题仍在排查；工程结果属于模型计算，尚未完成实车标定。
-
-接下来优先完善参数设计与试驾闭环、建立标准工况和可解释的误差范围，继续排查模型/界面问题并验证性能与兼容性。AI训练、自动标定与玩家一键AI接管仍是后续方向，未作为本版功能提供。
-
-[实验台说明](docs/vehicle-lab.md) · [车辆设计与试驾](docs/vehicle-design-loop.md) · [当前进度与未完成项](docs/current-progress.md) · [问题反馈](https://github.com/wy520ccj/CoastalDrive/issues)
+[实验台说明](docs/vehicle-lab.md) · [车辆设计与试驾](docs/vehicle-design-loop.md) · [当前进度](docs/current-progress.md) · [问题反馈](https://github.com/wy520ccj/CoastalDrive/issues)
 
 ## 基本操作
 
 | 操作 | 按键 |
 |---|---|
-| 开始 / 确认 | Enter |
 | 油门 | W / ↑ |
-| 刹车，停车后保持进入倒车 | S / ↓ |
+| 刹车（停稳后长按进入倒车） | S / ↓ |
 | 转向 | A / D / ← / → |
 | 回到当前路段中心并扶正 | R |
-| 切换远近摄像机 | C |
+| 切换视角（驾驶舱 / 追车镜头） | C |
 | 切换 / 开关驾驶电台 | N / M |
-| 暂停 / 继续 | Esc |
-| 诊断信息 | F3 |
+| 暂停 / 返回 | Esc |
 
-窗口失焦自动暂停。游戏主菜单可进入实验台；试驾右上角或暂停页可返回实验台。设置、成绩、日志和默认工程数据位于`%LOCALAPPDATA%\CoastalDrive`，卸载保留用户数据，彻底清理前请先备份。
+设置、成绩、日志与默认工程数据保存在 `%LOCALAPPDATA%\CoastalDrive`。
 
-## 从源码开发
+## 从源码开发与打包
 
-当前统一开发入口为本仓库`main`。使用Python 3.14、项目虚拟环境与Visual Studio C++构建工具：
+当前统一开发分支为 `main`，环境要求 Windows 10/11 x64、Python 3.14 与 Visual Studio C++20 工具链（如需重新 Cook/打包 UE5，还需本机安装 Unreal Engine 5.8）：
 
 ```powershell
+# 1. 创建并配置项目虚拟环境
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+# 2. 编译 C++20 求解器（fast_kernel / fast_engine / fast_game_engine）与 Python 原生扩展
+.\.venv\Scripts\python.exe native\fast_solver\build.py
 .\.venv\Scripts\python.exe setup.py build_ext --inplace --build-temp builds/native-temp
-.\.venv\Scripts\python.exe src/main.py
+
+# 3. 运行静态检查与核心物理回归（含全 8 图求解器兜底诊断矩阵）
+.\.venv\Scripts\python.exe -m ruff check src tests tools
+.\.venv\Scripts\python.exe -m pytest tests/test_game_fast_backend.py -v
 ```
 
-配置完成后，双击`launchers/game-current.cmd`运行源码游戏，`launchers/vehicle-lab.cmd`进入实验台。PyCharm解释器选择`.venv/Scripts/python.exe`，入口`src/main.py`。原生扩展须由当前源码编译，不能复制旧包内核。
+启动与构建入口：
 
-[启动器与双精度入口](launchers/README.md) · [双精度SDK](docs/sim-double-runtime.md) · [检查入口](docs/tasks/README.md) · [发行构建](packaging/README.md)
+1. 启动车辆实验台：双击 `launchers\vehicle-lab.cmd` 或执行 `.\.venv\Scripts\python.exe src\main.py`。
+2. 仅构建并隔离校验 UE5 内嵌 120 Hz Sim 运行时（无需 UE5 编辑器）：
+   ```powershell
+   .\.venv\Scripts\python.exe tools\ue5\build_standalone_ue5_game.py --sim-only
+   ```
+3. 完整打包 UE5 独立 Win64 游戏（通过 `--ue-root` 或环境变量 `UE5_ROOT` / `COASTAL_UE5_ROOT` 指定引擎目录）：
+   ```powershell
+   .\.venv\Scripts\python.exe tools\ue5\build_standalone_ue5_game.py --config Shipping --ue-root "C:\Program Files\Epic Games\UE_5.8"
+   ```
+
+[启动器说明](launchers/README.md) · [双精度 SDK](docs/sim-double-runtime.md) · [验证入口](docs/tasks/README.md)
 
 ## 仓库导航
 
 | 路径 | 内容 |
 |---|---|
-| `src/` | 权威物理、玩法、界面、声音与环境表现 |
-| `assets/game/` | 游戏运行所需模型、贴图、字体、声音及许可 |
-| `art/` | 可编辑美术源文件 |
-| `tools/`、`tests/` | 制作、构建、诊断及行为回归 |
-| `packaging/` | Windows安装器与开发阶段提示 |
-| `docs/` | 当前状态、设计、任务与证据；从[文档导航](docs/README.md)进入 |
-| `launchers/` | 当前源码启动入口 |
+| `native/fast_solver/` | 纯 C++20 120 Hz 游戏与实验台求解器源码、编译脚本及诊断接口 |
+| `ue5/` | Unreal Engine 5.8 工程文件、C++ 游戏与 UI 源码、关卡/车辆资产与编辑器脚本 |
+| `src/` | Python 物理适配层、赛事/生涯/高速逻辑、音频系统与车辆实验台 |
+| `tools/ue5/` | UE5 实时玩法宿主 `ue5_game_host.py`、独立打包与车辆导出工具 |
+| `tests/` | 物理核心、全 8 图 C++20 后端、求解器兜底诊断及业务回归测试 |
+| `launchers/` | UE5 独立版与车辆实验台启动入口 |
+| `assets/game/`、`art/` | 音频、车型配置与可编辑车辆 Blender 源文件 |
+| `docs/` | 当前进度、物理/交通设计文档与任务记录；见[文档导航](docs/README.md) |
+| `archive/` | 历史归档与旧版只读记录；见[历史索引](archive/README.md) |
 
-下载产物通过 **GitHub Releases** 分发，不放入源码树；`builds/`、虚拟环境、开发SDK与本地日志不纳入Git。历史包和工作树保留在本地只读归档，说明见[历史索引](archive/README.md)，不作为当前下载入口。
+## 架构约束与素材许可
 
-## 素材与实现
+项目遵循 **Controller → Control → Simulation → Snapshot → 玩法 / 表现 / UI** 单向数据流，Simulation 为 120 Hz 固定步唯一物理权威。协作规则见 [AGENTS.md](AGENTS.md)，阶段路线见 [开发计划](docs/development-plan.md)。
 
-素材真实来源、许可及加工过程见[素材表](docs/asset-register.csv)，各资源保留许可。驾驶电台包含Kevin MacLeod的《Bossa Antigua》《Future Gladiator》（CC BY 4.0），完整署名见[音频许可](assets/game/audio/License.txt)；菜单背景的生成来源见素材记录。
-
-Python + Panda3D/Bullet，Controller → Control → Simulation → Snapshot → 玩法/表现/UI。Simulation是唯一物理权威，120Hz固定步。工作规则见[AGENTS.md](AGENTS.md)，阶段路线见[开发计划](docs/development-plan.md)。
+素材真实来源、许可与加工记录见 [素材表](docs/asset-register.csv)。驾驶电台包含 Kevin MacLeod 的《Bossa Antigua》《Future Gladiator》（CC BY 4.0），完整署名见 [音频许可](assets/game/audio/License.txt)。

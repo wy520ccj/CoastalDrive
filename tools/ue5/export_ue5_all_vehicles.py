@@ -6,7 +6,7 @@
 3. 严格执行许可合规清理（CarConcept 移除 License Plate 与 InteriorSteeringEmblem）；
 4. 拆分为车身 Body 与四轮 WheelFL/FR/RL/RR（刹车卡钳留在车身不随轮滚转），轮心归零便于 UE5 动态转向与滚转；
 5. 自动展开 Blender Mix 节点中的 sRGB 贴图、提取车身 AO 贴图，统一车漆槽名为 Car_BodyPaint；
-6. 生成 `B:\\AI agent\\CoastalDriveUE5\\Content\\Data\\vehicles_manifest.json` 供 UE5 导入脚本与 C++ 运行时共用。
+6. 生成 `ue5/Content/Data/vehicles_manifest.json` 供 UE5 导入脚本与 C++ 运行时共用。
 """
 
 from __future__ import annotations

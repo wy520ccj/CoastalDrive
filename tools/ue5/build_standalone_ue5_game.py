@@ -1,8 +1,8 @@
 """一键构建 CoastalDrive UE5 独立可运行版（无需安装 UE5 编辑器，也无需安装 Python/Panda3D）。
 
 执行两项工作：
-1. 构建自包含 120 Hz 物理与玩法内核目录（嵌入式 Python 3.14 + 精简 Panda3D Core/Bullet/OpenAL + NumPy + CoastalDrive src + 5 个原生 C/C++ .pyd 内核 + 音频与车型配置资产）；
-2. 调用 UE 5.8 RunUAT BuildCookRun 将 B:\\AI agent\\CoastalDriveUE5 打包为独立 Win64 游戏，并将自包含 Sim 内核植入最终游戏目录 Binaries/Sim/。
+1. 构建自包含 120 Hz 物理与玩法内核目录（嵌入式 Python 3.14 + 精简 Panda3D Core/Bullet/OpenAL + NumPy + CoastalDrive src + 原生 C/C++ 内核 + 音频与车型配置资产）；
+2. 调用 UE 5.8 RunUAT BuildCookRun 将仓库内 ue5/ 工程打包为独立 Win64 游戏，并将自包含 Sim 内核植入最终游戏目录 Binaries/Sim/。
 """
 
 from __future__ import annotations
@@ -17,9 +17,28 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UE5_DIR = Path(os.environ.get("COASTAL_UE5_DIR", str(REPO_ROOT / "ue5")))
 UE5_PROJECT = UE5_DIR / "CoastalCareerUE.uproject"
-UE5_ROOT = Path(r"D:\UE_5.8")
+UE5_ENV_VARS = ("COASTAL_UE5_ROOT", "UE5_ROOT", "UNREAL_ENGINE_ROOT")
+UE5_CANDIDATE_DIRS = (
+    Path(r"C:\Program Files\Epic Games\UE_5.8"),
+    Path(r"D:\UE_5.8"),
+    Path(r"D:\Program Files\Epic Games\UE_5.8"),
+)
 PACKAGED_DIR = UE5_DIR / "Packaged"
 SIM_STAGING_DIR = UE5_DIR / "SimBundle"
+
+
+def resolve_ue5_root(cli_ue_root: str | None = None) -> Path:
+    """按 CLI 参数 -> 环境变量 -> 常见本机安装路径解析 UE5 根目录。"""
+    if cli_ue_root:
+        return Path(cli_ue_root).expanduser()
+    for var in UE5_ENV_VARS:
+        val = os.environ.get(var, "").strip()
+        if val:
+            return Path(val).expanduser()
+    for candidate in UE5_CANDIDATE_DIRS:
+        if (candidate / "Engine" / "Build" / "BatchFiles" / "RunUAT.bat").is_file():
+            return candidate
+    return UE5_CANDIDATE_DIRS[0]
 
 FAST_SOLVER_RUNTIME_FILES = (
     "fast_game_engine.dll",
@@ -221,6 +240,9 @@ def verify_sim_bundle_isolated(target_dir: Path) -> None:
         "    ms_per_tick = (time.perf_counter() - t0) * 1000.0 / 30.0\n"
         "    p = s.current.player.position\n"
         "    assert all(math.isfinite(v) for v in p), f'non-finite pos on {m.id}: {p}'\n"
+        "    diag = s.current.solver_diagnostics\n"
+        "    assert diag.substep_count >= 30, f'solver diagnostics missing on {m.id}: {diag}'\n"
+        "    assert diag.emergency_damped_count <= 5, f'excessive emergency damping on {m.id}: {diag}'\n"
         "    if m.is_endless:\n"
         "        assert len(s.current.traffic) == 12, f'expected 12 traffic cars on {m.id}, got {len(s.current.traffic)}'\n"
         "    print(f'  [OK] {m.id:20s} backend=fast_cpp  {ms_per_tick:.3f} ms/tick  traffic={len(s.current.traffic)}')\n"
@@ -242,12 +264,15 @@ def verify_sim_bundle_isolated(target_dir: Path) -> None:
     print(" ", proc.stdout.strip())
 
 
-def package_ue5(config: str) -> Path:
+def package_ue5(config: str, ue5_root: Path) -> Path:
     """调用 UE 5.8 RunUAT 打包独立 Win64 游戏（不含编辑器依赖）。"""
-    print(f"[3/3] Packaging UE 5.8 standalone Win64 game ({config}) -> {PACKAGED_DIR}")
-    run_uat = UE5_ROOT / "Engine" / "Build" / "BatchFiles" / "RunUAT.bat"
+    print(f"[3/3] Packaging UE5 standalone Win64 game ({config}) using {ue5_root} -> {PACKAGED_DIR}")
+    run_uat = ue5_root / "Engine" / "Build" / "BatchFiles" / "RunUAT.bat"
     if not run_uat.is_file():
-        raise FileNotFoundError(f"未找到 UE5 RunUAT.bat: {run_uat}")
+        raise FileNotFoundError(
+            f"未找到 UE5 RunUAT.bat: {run_uat}。请通过 --ue-root 参数或环境变量 "
+            f"{'/'.join(UE5_ENV_VARS)} 指定本机 Unreal Engine 安装目录。"
+        )
 
     cmd = [
         str(run_uat),
@@ -301,6 +326,11 @@ def embed_sim_into_packaged(win_dir: Path, sim_staging: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description="构建并打包 CoastalDrive UE5 独立运行版")
     parser.add_argument("--config", choices=("Development", "Shipping"), default="Shipping", help="UE5 打包配置")
+    parser.add_argument(
+        "--ue-root",
+        default=None,
+        help="Unreal Engine 安装根目录（未指定时依次读取 COASTAL_UE5_ROOT / UE5_ROOT / UNREAL_ENGINE_ROOT 与常见安装路径）",
+    )
     parser.add_argument("--sim-only", action="store_true", help="仅构建并校验自包含 Sim 运行时，不调用 RunUAT")
     parser.add_argument("--embed-only", action="store_true", help="跳过 RunUAT，仅将 Sim 植入既有打包目录")
     args = parser.parse_args()
@@ -314,7 +344,8 @@ def main() -> None:
     if args.embed_only:
         win_dir = PACKAGED_DIR / "Windows"
     else:
-        win_dir = package_ue5(args.config)
+        ue5_root = resolve_ue5_root(args.ue_root)
+        win_dir = package_ue5(args.config, ue5_root)
     embed_sim_into_packaged(win_dir, SIM_STAGING_DIR)
 
 

@@ -46,9 +46,16 @@ def test_all_8_ue5_maps_drive_cleanly_on_fast_cpp(map_id, track, road_shape, see
         assert all(math.isfinite(v) for v in s0.player.position)
 
         # 3 seconds of throttle + slight steering, then 0.5 s braking.
+        prev_emerg = s0.solver_diagnostics.emergency_damped_count
+        moving_emerg = 0
         for i in range(360):
             ctrl = Control(throttle=0.85, steering=0.05 if i > 60 else 0.0)
             sim.step(ctrl, FIXED_DT)
+            cur = sim.snapshot()
+            if cur.solver_diagnostics.emergency_damped_count > prev_emerg:
+                if abs(cur.player.speed) > 0.5:
+                    moving_emerg += cur.solver_diagnostics.emergency_damped_count - prev_emerg
+                prev_emerg = cur.solver_diagnostics.emergency_damped_count
         s_mid = sim.snapshot()
         assert s_mid.player.speed > 9.0, f"{map_id}: vehicle failed to accelerate ({s_mid.player.speed:.2f} m/s)"
         assert all(math.isfinite(v) for v in s_mid.player.position)
@@ -56,9 +63,20 @@ def test_all_8_ue5_maps_drive_cleanly_on_fast_cpp(map_id, track, road_shape, see
 
         for _ in range(60):
             sim.step(Control(brake=0.9), FIXED_DT)
+            cur = sim.snapshot()
+            if cur.solver_diagnostics.emergency_damped_count > prev_emerg:
+                if abs(cur.player.speed) > 0.5:
+                    moving_emerg += cur.solver_diagnostics.emergency_damped_count - prev_emerg
+                prev_emerg = cur.solver_diagnostics.emergency_damped_count
         s_end = sim.snapshot()
         assert s_end.player.speed < s_mid.player.speed
         assert all(math.isfinite(v) for v in s_end.player.position)
+        diag = s_end.solver_diagnostics
+        assert diag.substep_count >= 420
+        assert 0 <= diag.half_step_retry_count <= diag.fail_count
+        assert 0 <= diag.emergency_damped_count <= diag.fail_count
+        assert moving_emerg == 0, f"{map_id}: unexpected emergency damping while moving (>0.5 m/s): {diag}"
+        assert diag.emergency_damped_count <= 5, f"{map_id}: excessive low-speed emergency damping: {diag}"
     finally:
         sim.close()
 
@@ -256,3 +274,55 @@ def test_endless_spawn_stationary_player_never_rear_ended(road_shape, seed):
         assert sim.player_collisions == 0
     finally:
         sim.close()
+
+
+def test_solver_diagnostics_matrix_per_map_and_condition():
+    """分地图、分工况统计 C++20 求解器失败/半步重试/紧急阻尼兜底次数，禁止行进中静默退化。"""
+    cfg = vehicle_design("gr86-2022-premium-6mt").config
+    maneuvers = (
+        ("accel_brake", lambda i: Control(throttle=0.95) if i < 180 else Control(brake=1.0)),
+        ("sine_steer", lambda i: Control(throttle=0.65, steering=0.35 * math.sin(i * 0.08))),
+        ("rail_scrape", lambda i: Control(throttle=0.95, steering=0.55 if i > 30 else 0.0)),
+    )
+    rows: list[str] = []
+    for map_id, track, road_shape, seed, traffic_count in ALL_8_MAPS:
+        for cond_name, ctrl_fn in maneuvers:
+            sim = FastGameSimulation(
+                seed,
+                track=track,
+                road_shape=road_shape,
+                traffic_count=traffic_count,
+                config=cfg,
+            )
+            try:
+                d0 = sim.solver_diagnostics
+                prev_emerg = d0.emergency_damped_count
+                moving_emerg = 0
+                for i in range(240):
+                    sim.step(ctrl_fn(i), FIXED_DT)
+                    cur = sim.snapshot()
+                    if cur.solver_diagnostics.emergency_damped_count > prev_emerg:
+                        if abs(cur.player.speed) > 0.5:
+                            moving_emerg += cur.solver_diagnostics.emergency_damped_count - prev_emerg
+                        prev_emerg = cur.solver_diagnostics.emergency_damped_count
+                diag = sim.snapshot().solver_diagnostics
+                assert diag == sim.solver_diagnostics
+                assert diag.substep_count >= 240
+                assert diag.fail_count >= 0
+                assert 0 <= diag.half_step_retry_count <= diag.fail_count
+                assert 0 <= diag.emergency_damped_count <= diag.fail_count
+                drive_fail = diag.fail_count - d0.fail_count
+                drive_emerg = diag.emergency_damped_count - d0.emergency_damped_count
+                rows.append(
+                    f"  {map_id:20s} {cond_name:12s} sub={diag.substep_count:4d} "
+                    f"settle_f={d0.fail_count:2d} drive_f={drive_fail:2d} "
+                    f"half={diag.half_step_retry_count:2d} drive_emerg={drive_emerg:2d} "
+                    f"moving_emerg={moving_emerg:2d} last={diag.last_status}"
+                )
+                # 行进中（|v| > 0.5 m/s）不得触发紧急阻尼兜底；零速落车/起步瞬态严格限定在实测基线内。
+                assert moving_emerg == 0, f"{map_id}/{cond_name} emergency damping while moving: {diag}"
+                assert d0.emergency_damped_count <= 3, f"{map_id}/{cond_name} settle emergency regression: {d0}"
+                assert drive_emerg <= 2, f"{map_id}/{cond_name} launch emergency regression: {diag}"
+            finally:
+                sim.close()
+    print("\n[Solver Fallback Matrix]\n" + "\n".join(rows))

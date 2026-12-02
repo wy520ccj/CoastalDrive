@@ -424,6 +424,8 @@ class UE5GameHost:
         self.result_summary: dict | None = None
         self._result_recorded = False
         self._last_collisions = 0
+        self._last_solver_fail_count = 0
+        self._last_solver_emergency_count = 0
         self.traffic_density = traffic_density if traffic_density in TRAFFIC_DENSITIES else "normal"
 
         self.data_root = user_data()
@@ -1672,6 +1674,25 @@ class UE5GameHost:
                     if stepped and self.session.current.collisions != self._last_collisions:
                         self._last_collisions = int(self.session.current.collisions)
                         self._state_dirty = True
+                    if stepped:
+                        diag = self.session.current.solver_diagnostics
+                        if diag.fail_count < self._last_solver_fail_count:
+                            self._last_solver_fail_count = 0
+                            self._last_solver_emergency_count = 0
+                        if (
+                            diag.emergency_damped_count > self._last_solver_emergency_count
+                            or diag.fail_count > self._last_solver_fail_count
+                        ):
+                            print(
+                                f"[UE5GameHost][SolverDiag] map={self.active_map.id} mode={self.run_mode} "
+                                f"tick={self.session.current.tick} substeps={diag.substep_count} "
+                                f"fails={diag.fail_count} half_retries={diag.half_step_retry_count} "
+                                f"emergency_damped={diag.emergency_damped_count} last_status={diag.last_status}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            self._last_solver_fail_count = diag.fail_count
+                            self._last_solver_emergency_count = diag.emergency_damped_count
                     # 自由驾驶驶出非闭合道路延展段或倒车越界时平滑回到起点（闭合环岛与无限高速永不回绕）
                     if (
                         stepped

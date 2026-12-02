@@ -24,7 +24,7 @@ from coastal_map import SHOULDER_WIDTH as COASTAL_SHOULDER_WIDTH
 from driver_assist import GAME_INPUT, DriverAssist
 from impact_events import ContactState, ImpactEvent, new_contact_epoch
 from powertrain import PowertrainState
-from simulation import Snapshot
+from simulation import Snapshot, SolverDiagnostics
 from traffic import Road
 from vehicle_brakes import BrakeState
 from vehicle_config import CAR, design_spawn
@@ -198,6 +198,11 @@ class GameSnapshotStruct(ctypes.Structure):
         ("wheel_abs_active", ctypes.c_double * 4),
         ("impacts", GameImpactInfo * MAX_GAME_IMPACTS),
         ("traffic", GameTrafficSnapshot * MAX_GAME_TRAFFIC),
+        ("solver_substep_count", ctypes.c_int),
+        ("solver_fail_count", ctypes.c_int),
+        ("half_step_retry_count", ctypes.c_int),
+        ("emergency_damped_count", ctypes.c_int),
+        ("last_solver_status", ctypes.c_int),
     ]
 
 
@@ -543,6 +548,17 @@ class FastGameSimulation:
         self.player_collisions = int(self._raw.collisions)
         self._cached_snapshot = None
 
+    @property
+    def solver_diagnostics(self) -> SolverDiagnostics:
+        """返回当前累计的 C++20 求解器子步与兜底诊断计数。"""
+        return SolverDiagnostics(
+            substep_count=int(self._raw.solver_substep_count),
+            fail_count=int(self._raw.solver_fail_count),
+            half_step_retry_count=int(self._raw.half_step_retry_count),
+            emergency_damped_count=int(self._raw.emergency_damped_count),
+            last_status=int(self._raw.last_solver_status),
+        )
+
     def snapshot(self) -> Snapshot:
         if self._cached_snapshot is None:
             self._cached_snapshot = self._convert_snapshot(self._raw)
@@ -755,6 +771,13 @@ class FastGameSimulation:
                 )
             )
 
+        solver_diag = SolverDiagnostics(
+            substep_count=int(raw.solver_substep_count),
+            fail_count=int(raw.solver_fail_count),
+            half_step_retry_count=int(raw.half_step_retry_count),
+            emergency_damped_count=int(raw.emergency_damped_count),
+            last_status=int(raw.last_solver_status),
+        )
         return Snapshot(
             tick=tick,
             time=float(raw.time),
@@ -766,6 +789,7 @@ class FastGameSimulation:
             contact_epoch=self.contact_epoch,
             impacts=tuple(impacts),
             contacts=tuple(contacts),
+            solver_diagnostics=solver_diag,
         )
 
     def close(self) -> None:

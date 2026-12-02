@@ -1,6 +1,15 @@
 # 当前进度
 
-更新：2026-12-02。历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
+更新：2026-12-03。历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
+
+## 工程质量收口：求解器兜底诊断、文档/规则对齐、UE5 路径解耦与 CI（2026-12-03）
+
+1. **C++20 求解器兜底显式诊断（消除静默数值退化）**：
+   1. 在 `native/fast_solver/fast_game_engine.hpp/.cpp` 的 `GameSnapshot` 新增 `solver_substep_count`、`solver_fail_count`、`half_step_retry_count`、`emergency_damped_count`、`last_solver_status` 五项诊断字段，并同步接入 `src/simulation.py::SolverDiagnostics`、`src/game_fast_backend.py`、`tools/ue5/ue5_game_host.py` 运行时异常告警与 `tools/ue5/build_standalone_ue5_game.py` 隔离校验，重新编译全部 C++20 DLL（`fast_kernel.dll`、`fast_engine.dll`、`fast_game_engine.dll`）。
+   2. 在 `tests/test_game_fast_backend.py` 新增全 8 图 × 3 工况（`accel_brake` / `sine_steer` / `rail_scrape`）兜底诊断矩阵断言：实测全部 8 图在行进中（`|v| > 0.5 m/s`）**0 次紧急阻尼兜底**；同时首次暴露了 5 张地图在零速落车静置（`settle_on_road`）和 6 张地图在 `tick=10` 零速起步离合接合瞬态存在 1–3 次 `status=-3/-4` 兜底（已锁定当前基线上限并作为后续零速数值优化专项依据，不静默掩盖）。
+2. **文档与开发规则同步当前架构**：重写 `README.md` 与 `AGENTS.md`，对齐 **UE5 (`ue5/`) + 纯 C++20 `fast_solver` + 车辆动力学实验台** 双线现状，移除已归档的旧 Panda3D 启动与源码入口并将 2026-10-17 Release 明确标为历史归档版。
+3. **解除 UE5 安装路径硬编码**：更新 `tools/ue5/build_standalone_ue5_game.py` 支持 `--ue-root` 与 `COASTAL_UE5_ROOT` / `UE5_ROOT` / `UNREAL_ENGINE_ROOT` 环境变量解析并补齐缺失提示，同步清理 `tools/ue5/export_ue5_all_vehicles.py` 过时路径注释。
+4. **补齐 GitHub Actions 自动化 CI**：新增 `.github/workflows/ci.yml`（Windows Runner），覆盖 Ruff 静态检查、MSVC 编译 C++20 `fast_solver` DLL、Python 原生扩展编译、全量 `pytest --collect-only` 零报错校验与 C++20 求解器/核心回归测试。
 
 ## 工作库整理与历史产物归档（2026-12-02）
 

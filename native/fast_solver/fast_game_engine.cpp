@@ -173,6 +173,11 @@ public:
         last_rail_collision_tick_ = -120;
         last_car_collision_tick_ = -120;
         impact_count_ = 0;
+        solver_substep_count_ = 0;
+        solver_fail_count_ = 0;
+        half_step_retry_count_ = 0;
+        emergency_damped_count_ = 0;
+        last_solver_status_ = 0;
         last_throttle_ = last_brake_ = last_aero_drag_ = last_rolling_drag_ = 0.;
         last_ax_ = last_ay_ = 0.;
         observed_yaw_ = observed_beta_ = 0.;
@@ -187,6 +192,8 @@ public:
         last_rail_collision_tick_ = -120;
         last_car_collision_tick_ = -120;
         impact_count_ = 0;
+        // 保留落车静置阶段若触发的异常兜底计数，避免掩盖出生位数值问题；仅清零行驶子步计数。
+        solver_substep_count_ = 0;
         previous_velocity_ = body_.linear_vel;
         init_traffic();
         observe();
@@ -222,6 +229,7 @@ public:
         const int road_ids[1] = {0};
 
         for (int s = 0; s < nsub; ++s) {
+            ++solver_substep_count_;
             const RigidBody saved_body = body_;
             const Powertrain saved_drive = drive_;
             WheelState saved_wheels[4];
@@ -229,7 +237,10 @@ public:
 
             int status = substep(road_ids, angles, sub_dt, s > 0);
             if (status != 0) {
+                ++solver_fail_count_;
+                last_solver_status_ = status;
                 // High-impact transient fallback: split into 2 half-steps without Jacobian seed.
+                ++half_step_retry_count_;
                 body_ = saved_body;
                 drive_ = saved_drive;
                 std::copy_n(saved_wheels, 4, wheels_);
@@ -237,6 +248,8 @@ public:
                 int s1 = substep(road_ids, angles, 0.5 * sub_dt, s > 0);
                 int s2 = (s1 == 0) ? substep(road_ids, angles, 0.5 * sub_dt, true) : s1;
                 if (s2 != 0) {
+                    last_solver_status_ = s2;
+                    ++emergency_damped_count_;
                     // Bounded emergency damping step to guarantee zero game crashes.
                     body_ = saved_body;
                     drive_ = saved_drive;
@@ -351,6 +364,11 @@ public:
         for (int i = 0; i < impact_count_; ++i) out.impacts[i] = impacts_[i];
 
         traffic_.write_snapshot(out.traffic, out.traffic_count);
+        out.solver_substep_count = solver_substep_count_;
+        out.solver_fail_count = solver_fail_count_;
+        out.half_step_retry_count = half_step_retry_count_;
+        out.emergency_damped_count = emergency_damped_count_;
+        out.last_solver_status = last_solver_status_;
     }
 
 private:
@@ -438,7 +456,11 @@ private:
         const double sub_dt = tick_dt / nsub;
         const int road_ids[1] = {0};
         for (int s = 0; s < nsub; ++s) {
-            if (substep(road_ids, angles, sub_dt, s > 0) != 0) {
+            const int status = substep(road_ids, angles, sub_dt, s > 0);
+            if (status != 0) {
+                ++solver_fail_count_;
+                last_solver_status_ = status;
+                ++emergency_damped_count_;
                 emergency_damped_step(sub_dt);
             }
         }
@@ -958,6 +980,11 @@ private:
     int last_rail_collision_tick_ = -120;
     int last_car_collision_tick_ = -120;
     int impact_count_ = 0;
+    int solver_substep_count_ = 0;
+    int solver_fail_count_ = 0;
+    int half_step_retry_count_ = 0;
+    int emergency_damped_count_ = 0;
+    int last_solver_status_ = 0;
     GameImpactInfo impacts_[kMaxGameImpacts]{};
     Vec3 previous_velocity_{};
     double last_throttle_ = 0., last_brake_ = 0., last_aero_drag_ = 0., last_rolling_drag_ = 0.;

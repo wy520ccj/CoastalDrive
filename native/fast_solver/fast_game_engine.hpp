@@ -85,6 +85,13 @@ struct GameSnapshot {
     // Impacts & traffic
     GameImpactInfo impacts[kMaxGameImpacts];
     GameTrafficSnapshot traffic[kMaxGameTraffic];
+
+    // Solver fallback diagnostics (cumulative since reset)
+    int solver_substep_count;
+    int solver_fail_count;
+    int half_step_retry_count;
+    int emergency_damped_count;
+    int last_solver_status;
 };
 
 }  // namespace fast_solver

@@ -54,6 +54,7 @@ __all__ = [
     "Control",
     "Simulation",
     "Snapshot",
+    "SolverDiagnostics",
     "WheelState",
     "forward",
     "heading_for",
@@ -63,6 +64,17 @@ __all__ = [
 # 实验场从局部原点创建，避免继承测试道路95m横向坐标的单精度位移量化。
 LAB_SPAWN = (0.,0.,SPAWN[2])
 _LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SolverDiagnostics:
+    """原生求解器数值退化与兜底诊断计数（自最近一次 reset 累计）。"""
+
+    substep_count: int = 0
+    fail_count: int = 0
+    half_step_retry_count: int = 0
+    emergency_damped_count: int = 0
+    last_status: int = 0
 
 
 @dataclass(frozen=True)
@@ -77,6 +89,7 @@ class Snapshot:
     contact_epoch: int = field(default=0, compare=False)
     impacts: tuple = ()
     contacts: tuple = ()
+    solver_diagnostics: SolverDiagnostics = field(default_factory=SolverDiagnostics)
 
 
 class Simulation:
