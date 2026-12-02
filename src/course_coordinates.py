@@ -27,8 +27,135 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 WHEELS = ("fl", "fr", "rl", "rr")
+
+
+@dataclass(frozen=True)
+class ISOStateEstimate:
+    """统一观测器输出（全量 ISO 8855 符号约定 + 纯 SI 单位）。
+
+    兼容早期 Panda3D 右正系 `ChassisEstimate` 与 P4-B ISO 左正系 `LabStateEstimate`，
+    消除上层控制器对两套观测器手写正负号分支的负担。
+    """
+
+    source: str
+    u_mps: float
+    v_mps: float
+    speed_mps: float
+    r_radps: float
+    beta_rad: float
+    ax_mps2: float
+    ay_mps2: float
+    mu_est: float
+    wheel_mu: tuple[float, float, float, float] | None = None
+    wheel_fz_N: tuple[float, float, float, float] | None = None
+    wheel_fx_N: tuple[float, float, float, float] | None = None
+    wheel_fy_N: tuple[float, float, float, float] | None = None
+    wheel_kappa: tuple[float, float, float, float] | None = None
+    wheel_alpha_rad: tuple[float, float, float, float] | None = None
+    wheel_omega_radps: tuple[float, float, float, float] | None = None
+    wheel_steer_rad: tuple[float, float, float, float] | None = None
+    wheel_observability: tuple[float, float, float, float] | None = None
+    delta_rad: float | None = None
+    vx_std_mps: float | None = None
+    beta_std_rad: float | None = None
+
+
+def cd_quat_body_velocity_to_iso(
+    velocity_world: tuple[float, float, float],
+    orientation_quat: tuple[float, float, float, float],
+) -> tuple[float, float, float]:
+    """将 Panda3D 世界速度按车身→世界四元数 (w, x, y, z) 投影到 ISO 车身系 (u_前, v_左, w_上)。
+
+    纯数学实现，不依赖 Panda3D 运行时对象，可同时用于 `Snapshot` 与纯 C++20 `FastSession`。
+    """
+    vx, vy, vz = float(velocity_world[0]), float(velocity_world[1]), float(velocity_world[2])
+    qw, qx, qy, qz = (
+        float(orientation_quat[0]),
+        float(orientation_quat[1]),
+        float(orientation_quat[2]),
+        float(orientation_quat[3]),
+    )
+    # 旋转矩阵 R (body -> world)，因此 world -> body 为 R^T * v_world。
+    # Panda3D 车身基轴：col0 = 右 (+X_cd)，col1 = 前 (+Y_cd)，col2 = 上 (+Z_cd)。
+    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    r10 = 2.0 * (qx * qy + qw * qz)
+    r20 = 2.0 * (qx * qz - qw * qy)
+
+    r01 = 2.0 * (qx * qy - qw * qz)
+    r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    r21 = 2.0 * (qy * qz + qw * qx)
+
+    r02 = 2.0 * (qx * qz + qw * qy)
+    r12 = 2.0 * (qy * qz - qw * qx)
+    r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+    v_right_cd = r00 * vx + r10 * vy + r20 * vz
+    u_fwd = r01 * vx + r11 * vy + r21 * vz
+    w_up = r02 * vx + r12 * vy + r22 * vz
+    return u_fwd, -v_right_cd, w_up
+
+
+def cd_pitch_deg_to_iso_rad(pitch_cd_deg: float) -> float:
+    """Panda3D pitch 绕 +X_right 右手定则（抬头为正）；ISO 8855 绕 +Y_left 右手定则（低头为正）。"""
+    return -math.radians(float(pitch_cd_deg))
+
+
+def cd_roll_deg_to_iso_rad(roll_cd_deg: float) -> float:
+    """Panda3D 与 ISO 8855 均以前进轴右手定则定义侧倾（右侧下沉为正），两者同号。"""
+    return math.radians(float(roll_cd_deg))
+
+
+def chassis_estimate_to_iso(estimate) -> ISOStateEstimate:
+    """将 Panda3D 右正系 `ChassisEstimate` 转为统一 ISO 8855 + SI `ISOStateEstimate`。"""
+    return ISOStateEstimate(
+        source="sensor_ekf",
+        u_mps=float(estimate.vx_mps),
+        v_mps=-float(estimate.vy_right_mps),
+        speed_mps=float(estimate.speed_mps),
+        r_radps=float(estimate.yaw_rate_radps),
+        beta_rad=-math.radians(float(estimate.sideslip_deg)),
+        ax_mps2=float(estimate.ax_mps2),
+        ay_mps2=-float(estimate.ay_right_mps2),
+        mu_est=float(estimate.mu_est),
+        vx_std_mps=float(estimate.vx_std_mps),
+        beta_std_rad=math.radians(float(estimate.beta_std_deg)),
+    )
+
+
+def estimate_to_iso(estimate) -> ISOStateEstimate | None:
+    """自动识别 `ISOStateEstimate`、`LabStateEstimate` 或 `ChassisEstimate` 并统一为 ISO 8855 口径。"""
+    if estimate is None:
+        return None
+    if isinstance(estimate, ISOStateEstimate):
+        return estimate
+    if hasattr(estimate, "vy_right_mps") and hasattr(estimate, "ay_right_mps2"):
+        return chassis_estimate_to_iso(estimate)
+    if hasattr(estimate, "u_mps") and hasattr(estimate, "mu_wheels"):
+        return ISOStateEstimate(
+            source="observer",
+            u_mps=float(estimate.u_mps),
+            v_mps=float(estimate.v_mps),
+            speed_mps=float(estimate.speed_mps),
+            r_radps=float(estimate.r_radps),
+            beta_rad=float(estimate.beta_rad),
+            ax_mps2=float(estimate.ax_mps2),
+            ay_mps2=float(estimate.ay_mps2),
+            mu_est=float(estimate.mu_mean),
+            wheel_mu=tuple(float(v) for v in estimate.mu_wheels),
+            wheel_fz_N=tuple(float(v) for v in estimate.wheel_fz_N),
+            wheel_fx_N=tuple(float(v) for v in estimate.wheel_fx_dyn_N),
+            wheel_fy_N=tuple(float(v) for v in estimate.wheel_fy_N),
+            wheel_kappa=tuple(float(v) for v in estimate.wheel_kappa),
+            wheel_alpha_rad=tuple(float(v) for v in estimate.wheel_alpha_rad),
+            wheel_omega_radps=tuple(float(v) for v in estimate.wheel_omega_radps),
+            wheel_steer_rad=tuple(float(v) for v in estimate.wheel_steer_rad),
+            wheel_observability=tuple(float(v) for v in estimate.wheel_observability),
+            delta_rad=float(estimate.delta_rad),
+        )
+    raise TypeError(f"不支持的状态估计对象类型：{type(estimate).__name__}")
 
 
 def cd_pos_to_iso(pos_xy: tuple[float, float],

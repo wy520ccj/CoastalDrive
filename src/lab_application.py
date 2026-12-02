@@ -587,7 +587,8 @@ class VehicleLab(DirectObject):
         self.clear_current_result()
         try:
             self.run_state = LabExperiment(options, config=self.engineered_config,
-                                           parameter_metadata=self.parameter_metadata)
+                                           parameter_metadata=self.parameter_metadata,
+                                           backend=getattr(self, "solver_backend", "auto"))
         except (ArithmeticError, ValueError, RuntimeError, OSError) as error:
             self.status.setText("初始化失败")
             self.show_error("试验初始化失败；工程模型入口：记录 → 导入工程模型"
@@ -601,7 +602,8 @@ class VehicleLab(DirectObject):
         basis = "工程先验" if options.vehicle_id.startswith("gr86") else "设计模型"
         if self.engineered_config is not None:
             basis = "导入工程模型"
-        self.model_note.setText(f"{self.run_state.design.name} · {basis}")
+        backend_label = "C++20 高速" if self.run_state.backend == "fast_cpp" else "Python 参照"
+        self.model_note.setText(f"{self.run_state.design.name} · {basis} · {backend_label}")
         self.notice.setText("离线固定步长仿真中；暂停后可拖动时间轴逐帧分析")
         self.manual_panel.show() if options.maneuver == "manual" else self.manual_panel.hide()
         self.manual_button.show() if options.maneuver == "manual" else self.manual_button.hide()

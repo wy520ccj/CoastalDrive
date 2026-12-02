@@ -13,12 +13,12 @@ from panda3d.core import (
     Vec3,
 )
 
-from environment.expressway_materials import (
+from lab_maneuvers import bump_geometry, reference_path
+from lab_materials import (
     daylight_environment,
     lab_asphalt_shader,
     photographed_surface,
 )
-from lab_maneuvers import bump_geometry, reference_path
 from paths import resource_root
 from skins import apply_skin, vehicle_for_design
 from vehicle_visual import load_vehicle, set_vehicle_reflection

@@ -1,0 +1,1036 @@
+#define FAST_GAME_ENGINE_BUILD
+#include "fast_game_engine.hpp"
+#include "fast_game_traffic.hpp"
+#include "fast_roads.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace fast_solver {
+namespace {
+
+inline Quat quat_mul(const Quat& a, const Quat& b) {
+    return {
+        a[0]*b[0] - a[1]*b[1] - a[2]*b[2] - a[3]*b[3],
+        a[0]*b[1] + a[1]*b[0] + a[2]*b[3] - a[3]*b[2],
+        a[0]*b[2] - a[1]*b[3] + a[2]*b[0] + a[3]*b[1],
+        a[0]*b[3] + a[1]*b[2] - a[2]*b[1] + a[3]*b[0],
+    };
+}
+
+inline Quat quat_from_heading_pitch(double heading_deg, double pitch_deg) {
+    const double hz = 0.5 * heading_deg * radians;
+    const double hx = 0.5 * pitch_deg * radians;
+    const Quat qz{std::cos(hz), 0., 0., std::sin(hz)};
+    const Quat qx{std::cos(hx), std::sin(hx), 0., 0.};
+    Quat q = quat_mul(qz, qx);
+    const double n = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+    if (n > 0.) for (double& v : q) v /= n;
+    return q;
+}
+
+inline void prepare_material(Material& material, const TireParams& p) {
+    material.reference_load = p.tire_reference_load;
+    material.peak_exponent = p.tire_peak_load_exponent;
+    material.long_exponent = p.longitudinal_load_exponent;
+    material.lateral_exponent = p.lateral_load_exponent;
+    material.camber_exponent = p.camber_load_exponent;
+    material.long_stiffness = p.longitudinal_stiffness;
+    material.pacejka = p.pacejka;
+    std::copy_n(p.lateral_stiffness, 2, material.lateral_stiffness);
+    std::copy_n(p.camber_stiffness, 2, material.camber_stiffness);
+    std::copy_n(p.tire_radial_stiffness, 4, material.radial_k);
+    std::copy_n(p.tire_radial_damping, 4, material.radial_d);
+    std::copy_n(p.p52, 11, material.p52);
+}
+
+inline void make_drivetrain(const Powertrain& drive, const Kinematics& k, UnsprungFixed& f) {
+    const auto& p = drive.p;
+    matvec<3, 3>(&k.rotation[0][0], p.engine_axis, f.engine_axis);
+    matvec<3, 3>(&k.rotation[0][0], p.input_shaft_axis, f.shaft_axis);
+    for (int j = 0; j < 3; ++j) {
+        f.engine[3 + j] = -f.engine_axis[j];
+        f.ports[0][3 + j] = f.shaft_axis[j] - f.engine_axis[j];
+    }
+    f.engine[10] = f.ports[0][10] = 1.;
+    f.ports[0][11] = -1.;
+    const double weights[3][4] = {
+        {p.drive_weights[0], p.drive_weights[1], p.drive_weights[2], p.drive_weights[3]},
+        {.5, .5, 0., 0.},
+        {0., 0., .5, .5},
+    };
+    for (int i = 0; i < 4; ++i) {
+        std::copy_n(f.axes[i], 3, f.ports[3 + i] + 3);
+        f.ports[3 + i][12 + i] = 1.;
+    }
+    for (int i = 0; i < 3; ++i) {
+        matvec<3, 3>(&k.rotation[0][0], p.downstream_axes[i], f.downstream_axes[i]);
+        f.old_down[i] = drive.downstream_omega[i];
+        f.downstream_inertias[i] = p.downstream_inertias[i];
+    }
+    for (int j = 0; j < 16; ++j) {
+        for (int i = 0; i < 4; ++i) f.ports[2][j] += f.ratio * p.drive_weights[i] * f.ports[3 + i][j];
+        f.ports[1][j] = (j == 11 ? 1. : j >= 3 && j < 6 ? -f.shaft_axis[j - 3] : 0.) - f.ports[2][j];
+        f.ports[7][j] = f.ports[3][j] - f.ports[4][j];
+        f.ports[8][j] = f.ports[5][j] - f.ports[6][j];
+        f.ports[9][j] = .5 * (f.ports[3][j] + f.ports[4][j] - f.ports[5][j] - f.ports[6][j]);
+        for (int i = 0; i < 3; ++i) {
+            for (int wheel = 0; wheel < 4; ++wheel)
+                f.downstream[i][j] += p.final_drive * weights[i][wheel] * f.ports[3 + wheel][j];
+            if (j >= 3 && j < 6) f.downstream[i][j] += f.downstream_axes[i][j - 3];
+        }
+    }
+}
+
+inline bool port_response(UnsprungFixed& f) {
+    double lower[16][16]{};
+    for (int i = 0; i < 16; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double term = f.inertia[i][j];
+            for (int k = 0; k < j; ++k) term -= lower[i][k] * lower[j][k];
+            if (i == j && !(term > 0.)) return false;
+            lower[i][j] = i == j ? std::sqrt(term) : term / lower[j][j];
+        }
+    }
+    for (int port = 0; port < 10; ++port) {
+        double projected[16];
+        for (int i = 0; i < 16; ++i) {
+            double term = f.ports[port][i];
+            for (int j = 0; j < i; ++j) term -= lower[i][j] * projected[j];
+            projected[i] = term / lower[i][i];
+        }
+        f.response[port] = dot_product<16>(projected, projected);
+    }
+    return true;
+}
+
+inline bool invert3x3(const double m[3][3], double inv[3][3]) {
+    const double c00 = m[1][1]*m[2][2] - m[1][2]*m[2][1];
+    const double c01 = -(m[1][0]*m[2][2] - m[1][2]*m[2][0]);
+    const double c02 = m[1][0]*m[2][1] - m[1][1]*m[2][0];
+    const double det = m[0][0]*c00 + m[0][1]*c01 + m[0][2]*c02;
+    if (!(std::fabs(det) > 1e-12)) return false;
+    const double idet = 1. / det;
+    inv[0][0] = c00 * idet;
+    inv[0][1] = -(m[0][1]*m[2][2] - m[0][2]*m[2][1]) * idet;
+    inv[0][2] = (m[0][1]*m[1][2] - m[0][2]*m[1][1]) * idet;
+    inv[1][0] = c01 * idet;
+    inv[1][1] = (m[0][0]*m[2][2] - m[0][2]*m[2][0]) * idet;
+    inv[1][2] = -(m[0][0]*m[1][2] - m[0][2]*m[1][0]) * idet;
+    inv[2][0] = c02 * idet;
+    inv[2][1] = -(m[0][0]*m[2][1] - m[0][1]*m[2][0]) * idet;
+    inv[2][2] = (m[0][0]*m[1][1] - m[0][1]*m[1][0]) * idet;
+    return true;
+}
+
+inline std::uint64_t next_rng(std::uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ULL;
+    std::uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+inline double rng_uniform(std::uint64_t& state, double lo, double hi) {
+    const double u = static_cast<double>(next_rng(state) >> 11) * (1.0 / 9007199254740992.0);
+    return lo + (hi - lo) * u;
+}
+
+class FastGameWorld {
+public:
+    FastGameWorld(const VehicleParams& vehicle, const GameRoadDesc& road_desc, const GameWorldConfig& cfg)
+        : v_(vehicle),
+          road_(road_desc),
+          cfg_(cfg),
+          body_(vehicle.body),
+          drive_(vehicle.powertrain),
+          solver_(&GameRoad::contact_trampoline, &road_, vehicle.tire.geometry) {
+        // Deep-copy suspension curves so they remain valid even if caller releases its buffers.
+        for (int i = 0; i < 4; ++i) {
+            copy_curve(vehicle.suspension.spring[i], v_.suspension.spring[i], curve_bufs_[i]);
+            copy_curve(vehicle.suspension.damper[i], v_.suspension.damper[i], curve_bufs_[4 + i]);
+            copy_curve(vehicle.suspension.force[i], v_.suspension.force[i], curve_bufs_[8 + i]);
+        }
+        prepare_material(material_, v_.tire);
+        traffic_.setup_lanes(road_);
+        reset(cfg);
+    }
+
+    void reset(const GameWorldConfig& cfg) {
+        cfg_ = cfg;
+        body_ = RigidBody(v_.body);
+        drive_ = Powertrain(v_.powertrain);
+        steering_ = SteeringRack{};
+        brakes_ = Brakes{};
+        traction_ = Traction{};
+        stability_ = Stability{};
+        for (auto& w : wheels_) w = WheelState{};
+        seed_valid_ = inv_valid_ = false;
+        tick_ = 0;
+        collisions_ = 0;
+        last_rail_collision_tick_ = -120;
+        last_car_collision_tick_ = -120;
+        impact_count_ = 0;
+        last_throttle_ = last_brake_ = last_aero_drag_ = last_rolling_drag_ = 0.;
+        last_ax_ = last_ay_ = 0.;
+        observed_yaw_ = observed_beta_ = 0.;
+
+        place_body(cfg_.spawn_x, cfg_.spawn_y, cfg_.spawn_z, cfg_.spawn_heading_deg, cfg_.spawn_pitch_deg);
+        observe();
+        if (cfg_.settle_on_create) {
+            settle_on_road();
+        }
+        tick_ = 0;
+        collisions_ = 0;
+        last_rail_collision_tick_ = -120;
+        last_car_collision_tick_ = -120;
+        impact_count_ = 0;
+        previous_velocity_ = body_.linear_vel;
+        init_traffic();
+        observe();
+    }
+
+    int step(const Command& cmd) {
+        impact_count_ = 0;
+        const auto k = body_.read_kinematics();
+        double local_v[3];
+        matvec<3, 3, true>(&k.rotation[0][0], body_.linear_vel.data(), local_v);
+        const double speed = local_v[1];
+
+        steering_.advance(cmd.steering, tick_dt, v_.steering);
+        const auto angles = wheel_angles(steering_.angle, v_.steering);
+        Wheels requests = cmd.has_wheel_brakes ? cmd.wheel_brakes
+                                               : Wheels{cmd.brake, cmd.brake, cmd.brake, cmd.brake};
+
+        double driven = 0.;
+        for (int i = 0; i < 4; ++i) driven += v_.powertrain.drive_weights[i] * wheels_[i].omega;
+
+        if (cfg_.tcs_enabled && v_.traction.tcs_enabled) {
+            traction_.advance(v_, wheels_, cmd.throttle, drive_.gear, requests, true);
+        } else {
+            traction_.active = false;
+            traction_.scale = 1.;
+        }
+        stability_.advance(v_, cfg_.esc_enabled != 0, body_, k, wheels_, steering_.angle, requests);
+        brakes_.advance(v_.braking, cfg_.abs_enabled != 0, requests, wheels_, tick_dt);
+        drive_.prepare(speed, driven, cmd, traction_.scale * stability_.scale);
+
+        const int nsub = std::max(1, static_cast<int>(std::llround(v_.tire_substeps)));
+        const double sub_dt = tick_dt / nsub;
+        const int road_ids[1] = {0};
+
+        for (int s = 0; s < nsub; ++s) {
+            const RigidBody saved_body = body_;
+            const Powertrain saved_drive = drive_;
+            WheelState saved_wheels[4];
+            std::copy_n(wheels_, 4, saved_wheels);
+
+            int status = substep(road_ids, angles, sub_dt, s > 0);
+            if (status != 0) {
+                // High-impact transient fallback: split into 2 half-steps without Jacobian seed.
+                body_ = saved_body;
+                drive_ = saved_drive;
+                std::copy_n(saved_wheels, 4, wheels_);
+                seed_valid_ = inv_valid_ = false;
+                int s1 = substep(road_ids, angles, 0.5 * sub_dt, s > 0);
+                int s2 = (s1 == 0) ? substep(road_ids, angles, 0.5 * sub_dt, true) : s1;
+                if (s2 != 0) {
+                    // Bounded emergency damping step to guarantee zero game crashes.
+                    body_ = saved_body;
+                    drive_ = saved_drive;
+                    std::copy_n(saved_wheels, 4, wheels_);
+                    emergency_damped_step(sub_dt);
+                }
+            }
+            resolve_guardrails_and_ground();
+        }
+
+        const auto k_after = body_.read_kinematics();
+        const Vec3 ref_pos = body_.reference_position(k_after);
+        const GameRoadSample player_road = road_.project(ref_pos[0], ref_pos[1]);
+        step_traffic(player_road, ref_pos, k_after);
+
+        // Compute longitudinal/lateral accelerations in body frame.
+        Vec3 dv;
+        for (int j = 0; j < 3; ++j) dv[j] = (body_.linear_vel[j] - previous_velocity_[j]) / tick_dt;
+        double local_a[3];
+        matvec<3, 3, true>(&k_after.rotation[0][0], dv.data(), local_a);
+        last_ax_ = local_a[1];
+        last_ay_ = local_a[0];
+        previous_velocity_ = body_.linear_vel;
+        last_throttle_ = cmd.throttle;
+        last_brake_ = cmd.brake;
+
+        ++tick_;
+        observe();
+        return 0;
+    }
+
+    void snapshot(GameSnapshot& out) const {
+        std::memset(&out, 0, sizeof(out));
+        const auto k = body_.read_kinematics();
+        const Vec3 ref_pos = body_.reference_position(k);
+        const GameRoadSample road_s = road_.project(ref_pos[0], ref_pos[1]);
+
+        out.tick = tick_;
+        out.collisions = collisions_;
+        out.impact_count = impact_count_;
+        out.time = tick_ * tick_dt;
+        out.origin_y = 0.;
+
+        for (int j = 0; j < 3; ++j) {
+            out.ref_position[j] = ref_pos[j];
+            out.velocity[j] = body_.linear_vel[j];
+            out.angular_velocity[j] = body_.angular_vel[j];
+        }
+        for (int j = 0; j < 4; ++j) out.ref_quaternion[j] = body_.quaternion[j];
+
+        // Heading, pitch, roll matching Panda3D HPR convention.
+        const double fx = k.rotation[0][1], fy = k.rotation[1][1], fz = k.rotation[2][1];
+        const double rx = k.rotation[0][0], ry = k.rotation[1][0], rz = k.rotation[2][0];
+        const double uz = k.rotation[2][2];
+        out.heading = std::atan2(-fx, fy) / radians;
+        out.pitch = std::asin(std::clamp(fz, -1., 1.)) / radians;
+        out.roll = std::atan2(-rz, std::max(1e-9, std::hypot(rx, ry)) * (uz >= 0. ? 1. : -1.)) / radians;
+
+        double local_v[3];
+        matvec<3, 3, true>(&k.rotation[0][0], body_.linear_vel.data(), local_v);
+        out.speed = local_v[1];
+        out.acceleration = last_ax_;
+        out.lateral_acceleration = last_ay_;
+        out.yaw_rate = lab_dot(body_.angular_vel.data(), k.up);
+        out.sideslip = std::fabs(local_v[1]) > 1. ? std::atan2(local_v[0], std::fabs(local_v[1])) / radians : 0.;
+        out.steering = steering_.angle;
+        out.throttle = last_throttle_;
+        out.brake = last_brake_;
+        out.rpm = drive_.rpm;
+        out.gear = drive_.gear;
+        out.engine_throttle = drive_.throttle;
+        out.clutch = drive_.clutch;
+        out.engine_omega = drive_.engine_omega;
+        out.shaft_omega = drive_.shaft_omega;
+        out.aero_drag = last_aero_drag_;
+        out.rolling_drag = last_rolling_drag_;
+        out.front_load = wheels_[0].load + wheels_[1].load;
+        out.rear_load = wheels_[2].load + wheels_[3].load;
+        out.road_s = road_s.s;
+        out.road_lateral = road_s.lateral;
+        out.road_grade = road_s.grade;
+
+        bool all_asphalt = true;
+        bool any_abs = false;
+        for (int i = 0; i < 4; ++i) {
+            const auto& w = wheels_[i];
+            for (int j = 0; j < 3; ++j) out.wheel_pos[i][j] = body_.centers[i][j];
+            out.wheel_steering[i] = w.steering;
+            out.wheel_rotation[i] = w.rotation;
+            out.wheel_omega[i] = w.omega;
+            out.wheel_vx[i] = w.longitudinal_speed;
+            out.wheel_vy[i] = w.lateral_speed;
+            out.wheel_fx[i] = w.fx;
+            out.wheel_fy[i] = w.fy;
+            out.wheel_normal_load[i] = w.load;
+            out.wheel_compression[i] = k.q[i] + v_.body.unsprung_reference[i];
+            out.wheel_kappa[i] = std::isfinite(w.kappa) ? w.kappa : 0.;
+            out.wheel_alpha[i] = std::isfinite(w.alpha) ? w.alpha : 0.;
+            out.wheel_in_contact[i] = w.contact.surface >= 0. ? 1. : 0.;
+            out.wheel_asphalt[i] = wheel_asphalt_[i] ? 1. : 0.;
+            if (!wheel_asphalt_[i]) all_asphalt = false;
+            out.wheel_brake_pressure[i] = brakes_.pressure[i];
+            out.wheel_abs_active[i] = brakes_.active[i] ? 1. : 0.;
+            if (brakes_.active[i]) any_abs = true;
+        }
+        out.on_asphalt = all_asphalt ? 1 : 0;
+        out.abs_active = any_abs ? 1 : 0;
+        out.tcs_active = traction_.active ? 1 : 0;
+        out.esc_active = (stability_.scale < 0.999) ? 1 : 0;
+        out.traction_limited = (traction_.active || any_abs) ? 1 : 0;
+
+        for (int i = 0; i < impact_count_; ++i) out.impacts[i] = impacts_[i];
+
+        traffic_.write_snapshot(out.traffic, out.traffic_count);
+    }
+
+private:
+    struct CurveBuffer {
+        std::vector<double> q, x, m, sq, cb;
+    };
+
+    static void copy_curve(const LabNormalCurve& src, LabNormalCurve& dst, CurveBuffer& buf) {
+        dst = src;
+        if (src.count <= 0) return;
+        const int n = src.count;
+        buf.q.assign(src.q, src.q + n);
+        buf.x.assign(src.x, src.x + n);
+        buf.m.assign(src.m, src.m + n);
+        buf.sq.assign(src.square, src.square + std::max(0, n - 1));
+        buf.cb.assign(src.cubic, src.cubic + std::max(0, n - 1));
+        dst.q = buf.q.data();
+        dst.x = buf.x.data();
+        dst.m = buf.m.data();
+        dst.square = buf.sq.data();
+        dst.cubic = buf.cb.data();
+    }
+
+    void place_body(double ref_x, double ref_y, double ref_z, double heading_deg, double pitch_deg) {
+        body_.quaternion = quat_from_heading_pitch(heading_deg, pitch_deg);
+        double R[3][3];
+        body_.rotation(R);
+        double part_world[3];
+        matvec<3, 3>(&R[0][0], v_.body.partition_center, part_world);
+        body_.position = {ref_x + part_world[0], ref_y + part_world[1], ref_z + part_world[2]};
+        body_.linear_vel = {0., 0., 0.};
+        body_.angular_vel = {0., 0., 0.};
+        for (int i = 0; i < 4; ++i) {
+            double local_hub[3] = {
+                v_.body.wheel_arms[i][0],
+                v_.body.wheel_arms[i][1],
+                v_.body.wheel_arms[i][2] - v_.body.unsprung_reference[i],
+            };
+            double world_off[3];
+            matvec<3, 3>(&R[0][0], local_hub, world_off);
+            for (int j = 0; j < 3; ++j) {
+                body_.centers[i][j] = body_.position[j] + world_off[j];
+                body_.speeds[i][j] = 0.;
+            }
+        }
+    }
+
+    void settle_on_road() {
+        Command hold{};
+        hold.brake = 1.;
+        hold.gear = 1;
+        hold.clutch = 0.;
+        hold.direction = 1;
+        int quiet = 0;
+        for (int i = 0; i < 180; ++i) {
+            step_player_only(hold);
+            if (body_.settled()) {
+                if (++quiet >= 12) break;
+            } else {
+                quiet = 0;
+            }
+        }
+        // Zero residual creeping velocity after settling on hills.
+        body_.linear_vel = {0., 0., 0.};
+        body_.angular_vel = {0., 0., 0.};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 3; ++j) body_.speeds[i][j] = 0.;
+            wheels_[i].omega = 0.;
+            wheels_[i].feedback_omega = 0.;
+            wheels_[i].rotation = 0.;
+        }
+        drive_.shaft_omega = 0.;
+        for (double& d : drive_.downstream_omega) d = 0.;
+        seed_valid_ = inv_valid_ = false;
+    }
+
+    void step_player_only(const Command& cmd) {
+        const auto k = body_.read_kinematics();
+        steering_.advance(cmd.steering, tick_dt, v_.steering);
+        const auto angles = wheel_angles(steering_.angle, v_.steering);
+        Wheels requests{cmd.brake, cmd.brake, cmd.brake, cmd.brake};
+        brakes_.advance(v_.braking, false, requests, wheels_, tick_dt);
+        drive_.prepare(0., 0., cmd, 1.);
+        const int nsub = std::max(1, static_cast<int>(std::llround(v_.tire_substeps)));
+        const double sub_dt = tick_dt / nsub;
+        const int road_ids[1] = {0};
+        for (int s = 0; s < nsub; ++s) {
+            if (substep(road_ids, angles, sub_dt, s > 0) != 0) {
+                emergency_damped_step(sub_dt);
+            }
+        }
+        observe();
+    }
+
+    void read_state(const Kinematics& k, State& state) const {
+        for (int j = 0; j < 3; ++j) {
+            state[j] = body_.linear_vel[j];
+            state[3 + j] = body_.angular_vel[j];
+        }
+        for (int i = 0; i < 4; ++i) state[6 + i] = k.relative[i];
+        state[10] = drive_.engine_omega;
+        state[11] = drive_.shaft_omega;
+        for (int i = 0; i < 4; ++i) state[12 + i] = wheels_[i].omega;
+    }
+
+    WheelMaterial current_wheel_material() {
+        road_.update_wheel_planes(body_.centers, wheel_asphalt_);
+        WheelMaterial wm{};
+        const double mu_asphalt = cfg_.asphalt_mu > 0. ? cfg_.asphalt_mu : 1.0;
+        const double mu_grass = cfg_.grass_mu > 0. ? cfg_.grass_mu : 0.65;
+        const double grass_roll = cfg_.grass_rolling_scale > 0. ? cfg_.grass_rolling_scale : 3.0;
+        for (int i = 0; i < 4; ++i) {
+            const bool on_a = wheel_asphalt_[i];
+            wm.mu[i] = on_a ? mu_asphalt : mu_grass;
+            wm.rolling[i] = v_.tire.rolling_coefficient * (on_a ? 1.0 : grass_roll);
+        }
+        wm.split = false;
+        wm.boundary = 0.;
+        wm.right_mu = mu_asphalt;
+        return wm;
+    }
+
+    void observe() {
+        const auto k = body_.read_kinematics();
+        drive_.observe(body_, k);
+        const auto wm = current_wheel_material();
+        for (int i = 0; i < 4; ++i) {
+            auto& w = wheels_[i];
+            const auto axis = mechanical_axis(k, w.steering);
+            w.contact = solver_.road_contact(body_.centers[i], axis.data(), i);
+            const auto frame = contact_frame(w.contact, body_.centers[i], axis.data(), k.up, v_.tire.geometry);
+            const double rel = w.omega + lab_dot(body_.angular_vel.data(), axis.data());
+            const auto spin = cross3(axis.data(), frame.offset.data());
+            Vec3 offset = frame.offset;
+            for (int j = 0; j < 3; ++j) offset[j] += w.deformation[j];
+            auto surface_speed = [&](const Vec3& arm, const Vec3& direction) {
+                Vec3 velocity = cross3(body_.angular_vel.data(), arm.data());
+                for (int j = 0; j < 3; ++j) velocity[j] = (body_.speeds[i][j] + velocity[j]) - rel * spin[j];
+                return lab_dot(velocity.data(), direction.data());
+            };
+            const double sx = surface_speed(frame.offset, frame.tangent);
+            const double sy = surface_speed(offset, frame.lateral);
+            w.radius = lab_dot(axis.data(), cross3(frame.offset.data(), frame.tangent.data()).data());
+            w.longitudinal_speed = sx + w.radius * w.omega;
+            w.lateral_speed = sy;
+            w.sample_support = w.contact.surface >= 0. && w.load > 0.;
+            const double denom = std::fmax(std::fabs(w.longitudinal_speed), v_.tire.slip_speed);
+            w.relative_omega = rel;
+            w.sample_tick = tick_;
+            w.kappa = w.sample_support ? -sx / denom : NAN;
+            w.alpha = w.sample_support ? std::atan2(sy, denom) : NAN;
+            UnsprungConfiguration geom{};
+            tire_material(material_, i, w.sample_support ? w.load : 0., geom, wm.mu[i]);
+            w.grip = geom.parameters[i][0];
+        }
+    }
+
+    int substep(const int* ids, Wheels angles, double dt, bool accumulate) {
+        const auto k = body_.read_kinematics();
+        const auto wm = current_wheel_material();
+        State state{}, scale{}, rows{};
+        read_state(k, state);
+        MotionConfig motion{};
+        motion.dt = dt;
+        for (int i = 0; i < 4; ++i) motion.compression[i] = k.q[i] + v_.body.unsprung_reference[i];
+        Wheels inclination{};
+        wheel_kinematics(v_.steering, steering_.angle, motion.compression, angles, inclination);
+        Mechanics mechanics;
+        if (!fast_assemble_mechanics(v_.body.sprung_mass, v_.body.wheel_masses, v_.body.wheel_arms,
+                                     &v_.body.inertia[0][0], &k.rotation[0][0], k.q, state.data(), &mechanics)) {
+            return -2;
+        }
+        std::memcpy(motion.centers, body_.centers, sizeof(motion.centers));
+        std::memcpy(motion.position, body_.position.data(), sizeof(motion.position));
+        std::memcpy(motion.guide, k.up, sizeof(motion.guide));
+        std::memcpy(motion.jacobians, mechanics.jacobians, sizeof(motion.jacobians));
+        body_.velocity_bias(k, dt, motion.bias);
+
+        UnsprungFixed f{};
+        f.dt = dt;
+        f.ratio = drive_.mechanical_ratio();
+        f.synchronizing = drive_.phase == Powertrain::synchronizing;
+        f.body_gyro = true;
+        f.share = v_.powertrain.front_drive_share;
+        f.final_drive = v_.powertrain.final_drive;
+        f.efficiency = v_.powertrain.drivetrain_efficiency;
+        f.clutch = drive_.capacity();
+        f.sync_capacity = v_.powertrain.synchronizer_capacity;
+        f.engine_torque = drive_.engine_torque_request;
+        f.engine_drag = drive_.engine_drag_coefficient;
+        f.engine_inertia = v_.powertrain.engine_inertia;
+        f.shaft_inertia = v_.powertrain.input_shaft_inertia;
+        f.wheel_inertia = v_.powertrain.wheel_inertia;
+        f.rolling_speed = v_.tire.rolling_transition_speed;
+        f.slip_speed = v_.tire.slip_speed;
+        f.stiffness = v_.tire.tire_contact_stiffness;
+        f.damping = v_.tire.tire_contact_damping;
+        f.shape = v_.tire.tire_shape;
+        f.curvature = v_.tire.tire_curvature;
+        std::memcpy(f.arms, mechanics.arms, sizeof(f.arms));
+        std::memcpy(f.guides, mechanics.guides, sizeof(f.guides));
+        std::memcpy(f.world_inertia, mechanics.inertia, sizeof(f.world_inertia));
+        std::memcpy(f.start_angular, body_.angular_vel.data(), sizeof(f.start_angular));
+        std::memcpy(f.capacity, v_.powertrain.differential_capacity, sizeof(f.capacity));
+        std::memcpy(f.bias, v_.powertrain.axle_torque_bias_ratios, sizeof(f.bias));
+        std::memcpy(f.viscosity, v_.powertrain.differential_damping, sizeof(f.viscosity));
+        for (int i = 0; i < 4; ++i) {
+            const auto axis = mechanical_axis(k, angles[i]);
+            std::copy_n(axis.data(), 3, f.axes[i]);
+            const double share = i < 2 ? v_.braking.front_brake_share : 1. - v_.braking.front_brake_share;
+            f.brakes[i] = v_.braking.brake_torque * share / 2. * brakes_.pressure[i];
+        }
+        make_drivetrain(drive_, k, f);
+
+        for (int i = 0; i < 10; ++i) std::copy_n(mechanics.mass[i], 10, f.inertia[i]);
+        f.inertia[10][10] = f.engine_inertia;
+        f.inertia[11][11] = f.shaft_inertia;
+        for (int i = 12; i < 16; ++i) f.inertia[i][i] = f.wheel_inertia;
+        for (int i = 0; i < 16; ++i) {
+            f.momentum[i] = unsprung_dot(f.inertia[i], state.data(), 16);
+            for (int r = 0; r < 3; ++r)
+                f.momentum[i] += f.downstream[r][i] * (f.downstream_inertias[r] * f.old_down[r]);
+            for (int j = 0; j < 16; ++j)
+                for (int r = 0; r < 3; ++r)
+                    f.inertia[i][j] += f.downstream[r][i] * (f.downstream_inertias[r] * f.downstream[r][j]);
+        }
+        if (!port_response(f)) return -2;
+
+        Vec3 relative_air;
+        for (int j = 0; j < 3; ++j) relative_air[j] = body_.linear_vel[j] - v_.wind[j];
+        const double drag = v_.aerodynamic_factor * norm3(relative_air.data());
+        for (int j = 0; j < 3; ++j) f.known[j] = -drag * relative_air[j];
+        last_aero_drag_ = norm3(f.known);
+        f.known[2] -= v_.body.sprung_mass * gravity;
+        std::memcpy(material_.arms, f.arms, sizeof(material_.arms));
+        std::memcpy(material_.guides, f.guides, sizeof(material_.guides));
+        std::memcpy(material_.brakes, f.ports + 3, sizeof(material_.brakes));
+        std::memcpy(motion.axes, f.axes, sizeof(motion.axes));
+
+        for (int i = 0; i < 4; ++i) {
+            const auto& wheel = wheels_[i];
+            const double mass = v_.body.wheel_masses[i];
+            f.wheel_known[i][2] = -mass * gravity;
+            for (int j = 0; j < 10; ++j) {
+                double corr = 0.;
+                for (int a = 0; a < 3; ++a)
+                    corr += mechanics.jacobians[i][a][j] *
+                            (mass * (body_.speeds[i][a] - mechanics.wheel_velocity[i][a] - motion.bias[i][a]));
+                f.momentum[j] += corr;
+                f.known[j] += mechanics.jacobians[i][2][j] * f.wheel_known[i][2];
+            }
+            const auto old_axis = mechanical_axis(k, wheel.steering);
+            const auto hit = solver_.road_contact(body_.centers[i], f.axes[i], i);
+            const auto initial = solver_.road_contact(body_.centers[i], old_axis.data(), i + 4);
+            material_.target_deflection[i] = deflection(hit, v_.tire.geometry);
+            material_.initial_deflection[i] = material_.previous_deflection[i] = deflection(initial, v_.tire.geometry);
+            material_.target_body[i] = hit.plane && hit.surface >= 0. ? ids[0] : -1.;
+            material_.target_offset[i] = hit.offset;
+            std::copy_n(hit.normal, 3, material_.target_normal[i]);
+            for (int j = 0; j < 3; ++j) material_.steering[i][j] = -(angles[i] - wheel.steering) * radians / dt * k.up[j];
+            const auto steer_torque = cross3(material_.steering[i], f.axes[i]);
+            for (int j = 0; j < 3; ++j) f.known[3 + j] += f.wheel_inertia * wheel.omega * steer_torque[j];
+            std::copy_n(wheel.deformation.data(), 3, material_.deformation[i]);
+
+            const double old_load = wheel.road_support && hit.surface >= 0. ? wheel.load : 0.;
+            UnsprungConfiguration old{};
+            tire_material(material_, i, old_load, old, wm.mu[i]);
+            const double gamma = inclination[i];
+            const double cg = old_load > 0. && gamma != 0.
+                ? material_.camber_stiffness[i / 2] * std::pow(old_load / material_.reference_load, material_.camber_exponent) *
+                  std::fmin(1., std::fabs(wheel.longitudinal_speed) / f.slip_speed)
+                : 0.;
+            const auto& p = old.parameters[i];
+            material_.trails[i] = brush_trail(v_.tire, wheel, p[0], p[1], p[2], cg, gamma);
+
+            const auto frame = contact_frame(hit, body_.centers[i], f.axes[i], k.up, v_.tire.geometry);
+            double row[16]{}, steer_vel;
+            const double radius = tangent_port(material_, i, f.axes[i], frame.tangent.data(), frame.offset.data(), row, steer_vel);
+            const double wheel_speed = radius * wheel.omega;
+            const double vx = unsprung_dot(row, state.data(), 16) + wheel_speed;
+            f.rolling[i] = std::fmax(std::fabs(vx), std::fabs(wheel_speed)) >= v_.tire.static_contact_speed;
+            material_.camber_factor[i] = f.rolling[i] && gamma != 0.
+                ? std::sin(gamma) * std::fmin(1., std::fabs(vx + steer_vel + guide_component(motion.bias[i], frame.tangent.data())) / f.slip_speed)
+                : 0.;
+        }
+
+        for (int i = 0; i < 34; ++i) {
+            scale[i] = i < 10 ? 1. : i < 16 ? 100. : i < 24 ? 1000. : 100.;
+            rows[i] = i < 16 ? std::fmax(f.inertia[i][i] * scale[i], 1.) : scale[i];
+        }
+        const bool seed_match = seed_valid_ && seed_dt_ == dt && seed_ratio_ == f.ratio &&
+                                seed_sync_ == static_cast<bool>(f.synchronizing);
+        const Matrix* seed = seed_match ? &jacobian_ : nullptr;
+        bool use_inv = seed_match && inv_valid_;
+        JointOutput output;
+        SolveResult result{};
+        const int status = solver_.solve(f, motion, ids, v_.suspension, material_, scale.data(), rows.data(),
+                                         seed, state, jacobian_, result, {.polish = false}, &wm, &output,
+                                         &inverse_jacobian_, &use_inv);
+        if (status != 0) return status;
+
+        seed_dt_ = dt;
+        seed_ratio_ = f.ratio;
+        seed_sync_ = f.synchronizing;
+        seed_valid_ = result.has_jacobian;
+        inv_valid_ = use_inv;
+        drive_.accept_step(state, f, output.details);
+        last_rolling_drag_ = 0.;
+        for (int i = 0; i < 4; ++i) {
+            auto& w = wheels_[i];
+            const auto& contact = output.details.contact[i];
+            const auto& g = output.geometry;
+            w.feedback_omega = w.omega = state[12 + i];
+            w.relative_omega = state[12 + i] + lab_dot(state.data() + 3, f.axes[i]);
+            w.rotation += w.relative_omega * dt;
+            w.radius = g.radii[i];
+            w.longitudinal_speed = output.details.surface[i][0] + w.radius * w.omega;
+            w.lateral_speed = output.details.surface[i][1];
+            w.steering = angles[i];
+            w.load = g.normal[i];
+            w.suspension_force = g.suspension[i];
+            w.road_support = w.load > 0. && output.end[i].surface >= 0.;
+            w.force_radial = deflection(output.end[i], v_.tire.geometry);
+            w.fx = state[16 + 2 * i];
+            w.fy = state[17 + 2 * i];
+            w.brake_capacity = f.brakes[i];
+            w.brake_torque = state[27 + i];
+            w.force_grip = g.parameters[i][0];
+            w.force_residual = result.errors[1];
+            w.force_contact_tick = tick_ + 1;
+            w.patch_kappa = w.road_support ? contact.kappa : 0.;
+            w.patch_alpha = w.road_support
+                ? std::atan2(-contact.patch[1], std::fmax(std::fabs(w.longitudinal_speed), v_.tire.slip_speed))
+                : 0.;
+            w.trail = material_.trails[i];
+            w.aligning_moment = w.trail * w.fy;
+            if (w.radius != 0.) last_rolling_drag_ += std::fabs(output.details.rolling[i]) / std::fabs(w.radius);
+            for (int j = 0; j < 3; ++j) {
+                w.deformation[j] = contact.elastic[0] * output.basis[i][0][j] + contact.elastic[1] * output.basis[i][1][j];
+                w.steering_angular[j] = material_.steering[i][j];
+            }
+            (void)accumulate;
+        }
+        body_.integrate(state.data(), output.motion, dt);
+        return 0;
+    }
+
+    void emergency_damped_step(double dt) {
+        body_.linear_vel[2] -= gravity * dt;
+        for (int j = 0; j < 3; ++j) {
+            body_.linear_vel[j] *= 0.96;
+            body_.angular_vel[j] *= 0.85;
+            body_.position[j] += body_.linear_vel[j] * dt;
+        }
+        const auto k = body_.read_kinematics();
+        for (int i = 0; i < 4; ++i) {
+            double local_hub[3] = {
+                v_.body.wheel_arms[i][0],
+                v_.body.wheel_arms[i][1],
+                v_.body.wheel_arms[i][2] - v_.body.unsprung_reference[i],
+            };
+            double world_off[3];
+            matvec<3, 3>(&k.rotation[0][0], local_hub, world_off);
+            for (int j = 0; j < 3; ++j) {
+                body_.centers[i][j] = body_.position[j] + world_off[j];
+                body_.speeds[i][j] = body_.linear_vel[j];
+            }
+        }
+        seed_valid_ = inv_valid_ = false;
+    }
+
+    void push_impact(int material, int side, int source_id, double speed, double impulse, double tangent_speed) {
+        if (impact_count_ >= kMaxGameImpacts) return;
+        impacts_[impact_count_++] = {material, side, source_id, speed, impulse, tangent_speed};
+    }
+
+    void apply_body_impulse(const double point[3], const double impulse[3]) {
+        const double inv_m = 1. / v_.body.mass;
+        double R[3][3];
+        body_.rotation(R);
+        // World inertia tensor I_w = R * I_local * R^T
+        double tmp[3][3]{}, iw[3][3]{}, iw_inv[3][3]{};
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                for (int c = 0; c < 3; ++c) tmp[a][b] += R[a][c] * v_.body.inertia[c][b];
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                for (int c = 0; c < 3; ++c) iw[a][b] += tmp[a][c] * R[b][c];
+        if (!invert3x3(iw, iw_inv)) return;
+
+        double r[3] = {point[0] - body_.position[0], point[1] - body_.position[1], point[2] - body_.position[2]};
+        const auto torque = cross3(r, impulse);
+        double dw[3];
+        matvec<3, 3>(&iw_inv[0][0], torque.data(), dw);
+
+        double dv[3] = {impulse[0] * inv_m, impulse[1] * inv_m, impulse[2] * inv_m};
+        for (int j = 0; j < 3; ++j) {
+            body_.linear_vel[j] += dv[j];
+            body_.angular_vel[j] += dw[j];
+        }
+        // Keep unsprung wheel velocities kinematically consistent with rigid body impulse.
+        for (int i = 0; i < 4; ++i) {
+            double arm[3] = {
+                body_.centers[i][0] - body_.position[0],
+                body_.centers[i][1] - body_.position[1],
+                body_.centers[i][2] - body_.position[2],
+            };
+            const auto dspin = cross3(dw, arm);
+            for (int j = 0; j < 3; ++j) body_.speeds[i][j] += dv[j] + dspin[j];
+        }
+        seed_valid_ = inv_valid_ = false;
+    }
+
+    void translate_whole_vehicle(const double delta[3]) {
+        for (int j = 0; j < 3; ++j) body_.position[j] += delta[j];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 3; ++j) body_.centers[i][j] += delta[j];
+    }
+
+    double effective_inv_mass(const double point[3], const double dir[3]) const {
+        double R[3][3];
+        body_.rotation(R);
+        double tmp[3][3]{}, iw[3][3]{}, iw_inv[3][3]{};
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                for (int c = 0; c < 3; ++c) tmp[a][b] += R[a][c] * v_.body.inertia[c][b];
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                for (int c = 0; c < 3; ++c) iw[a][b] += tmp[a][c] * R[b][c];
+        if (!invert3x3(iw, iw_inv)) return 1. / v_.body.mass;
+        double r[3] = {point[0] - body_.position[0], point[1] - body_.position[1], point[2] - body_.position[2]};
+        const auto rn = cross3(r, dir);
+        double inv_rn[3];
+        matvec<3, 3>(&iw_inv[0][0], rn.data(), inv_rn);
+        return 1. / v_.body.mass + lab_dot(rn.data(), inv_rn);
+    }
+
+    void resolve_guardrails_and_ground() {
+        const auto k = body_.read_kinematics();
+        const Vec3 ref_pos = body_.reference_position(k);
+        const double hw = cfg_.body_half_width > 0. ? cfg_.body_half_width : 0.92;
+        const double hl = cfg_.body_half_length > 0. ? cfg_.body_half_length : 2.15;
+        const double z_lo = -0.22;
+        const double z_hi = (cfg_.body_height > 0. ? cfg_.body_height : 1.25) - 0.35;
+        const double rail_limit = road_.rail_half_width();
+
+        double worst_pen = 0.;
+        double best_pt[3]{}, best_normal[3]{};
+        int best_side = 0;
+
+        double worst_ground_pen = 0.;
+        double ground_pt[3]{}, ground_n[3]{0., 0., 1.};
+
+        // Single center projection; compute all 8 corner lateral offsets & road elevations in O(1).
+        const auto cs = road_.project(ref_pos[0], ref_pos[1]);
+        const double slope_tan = std::tan(cs.grade * radians);
+        const double hr = cs.heading * radians;
+        const double fwd_x = -std::sin(hr), fwd_y = std::cos(hr);
+
+        for (int sx : {-1, 1}) {
+            for (int sy : {-1, 1}) {
+                for (double lz : {z_lo, z_hi}) {
+                    double local_pt[3] = {sx * hw, sy * hl, lz};
+                    double off[3];
+                    matvec<3, 3>(&k.rotation[0][0], local_pt, off);
+                    double wp[3] = {ref_pos[0] + off[0], ref_pos[1] + off[1], ref_pos[2] + off[2]};
+                    const double lat = cs.lateral + off[0] * cs.right[0] + off[1] * cs.right[1];
+                    const double over = std::fabs(lat) - rail_limit;
+                    if (over > worst_pen) {
+                        worst_pen = over;
+                        best_side = lat >= 0. ? 1 : -1;
+                        const double sign = lat >= 0. ? -1. : 1.;
+                        best_normal[0] = sign * cs.right[0];
+                        best_normal[1] = sign * cs.right[1];
+                        best_normal[2] = 0.;
+                        for (int j = 0; j < 3; ++j) best_pt[j] = wp[j];
+                    }
+                    if (lz == z_lo) {
+                        const double ds_fwd = off[0] * fwd_x + off[1] * fwd_y;
+                        const double z_local = cs.z + ds_fwd * slope_tan;
+                        const double gpen = (z_local + 0.05) - wp[2];
+                        if (gpen > worst_ground_pen) {
+                            worst_ground_pen = gpen;
+                            for (int j = 0; j < 3; ++j) {
+                                ground_pt[j] = wp[j];
+                                ground_n[j] = cs.normal[j];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (worst_pen > 0.) {
+            // Immediate positional projection prevents high-speed barrier tunneling.
+            const double push = worst_pen + 0.002;
+            const double delta[3] = {best_normal[0] * push, best_normal[1] * push, 0.};
+            translate_whole_vehicle(delta);
+
+            double r[3] = {best_pt[0] - body_.position[0], best_pt[1] - body_.position[1], best_pt[2] - body_.position[2]};
+            const auto rot_v = cross3(body_.angular_vel.data(), r);
+            double vp[3] = {body_.linear_vel[0] + rot_v[0], body_.linear_vel[1] + rot_v[1], body_.linear_vel[2] + rot_v[2]};
+            const double vn = lab_dot(vp, best_normal);
+            if (vn < 0.) {
+                constexpr double restitution = 0.25;
+                constexpr double mu_rail = 0.30;
+                const double k_n = effective_inv_mass(best_pt, best_normal);
+                const double j_n = -(1. + restitution) * vn / std::max(1e-9, k_n);
+
+                double vt[3] = {
+                    vp[0] - vn * best_normal[0],
+                    vp[1] - vn * best_normal[1],
+                    vp[2] - vn * best_normal[2],
+                };
+                const double vt_mag = norm3(vt);
+                double imp[3] = {j_n * best_normal[0], j_n * best_normal[1], j_n * best_normal[2]};
+                if (vt_mag > 1e-4) {
+                    double tdir[3] = {vt[0] / vt_mag, vt[1] / vt_mag, vt[2] / vt_mag};
+                    const double k_t = effective_inv_mass(best_pt, tdir);
+                    const double j_t = std::min(mu_rail * j_n, vt_mag / std::max(1e-9, k_t));
+                    for (int j = 0; j < 3; ++j) imp[j] -= j_t * tdir[j];
+                }
+                apply_body_impulse(best_pt, imp);
+
+                const double impact_speed = -vn;
+                if (impact_speed >= 0.8 || vt_mag >= 3.0) {
+                    push_impact(1, best_side, best_side > 0 ? 1 : 2, impact_speed, j_n, vt_mag);
+                }
+                if (impact_speed >= 1.2 && (tick_ - last_rail_collision_tick_) >= 30) {
+                    ++collisions_;
+                    last_rail_collision_tick_ = tick_;
+                }
+            }
+        }
+
+        if (worst_ground_pen > 0.) {
+            const double delta[3] = {
+                ground_n[0] * worst_ground_pen,
+                ground_n[1] * worst_ground_pen,
+                ground_n[2] * worst_ground_pen,
+            };
+            translate_whole_vehicle(delta);
+            const double vn = lab_dot(body_.linear_vel.data(), ground_n);
+            if (vn < 0.) {
+                const double k_n = effective_inv_mass(ground_pt, ground_n);
+                const double j_n = -1.1 * vn / std::max(1e-9, k_n);
+                const double imp[3] = {j_n * ground_n[0], j_n * ground_n[1], j_n * ground_n[2]};
+                apply_body_impulse(ground_pt, imp);
+            }
+        }
+    }
+
+    void init_traffic() {
+        const auto k = body_.read_kinematics();
+        const Vec3 ref_pos = body_.reference_position(k);
+        const auto p_road = road_.project(ref_pos[0], ref_pos[1]);
+        traffic_.reset(road_, cfg_.traffic_count, cfg_.traffic_seed, cfg_.traffic_span, p_road.s);
+    }
+
+    void step_traffic(const GameRoadSample& player_road, const Vec3& player_ref, const Kinematics& pk) {
+        const double fx = pk.rotation[0][1], fy = pk.rotation[1][1], fz = pk.rotation[2][1];
+        const double rx = pk.rotation[0][0], ry = pk.rotation[1][0], rz = pk.rotation[2][0];
+        const double uz = pk.rotation[2][2];
+        const double p_heading = std::atan2(-fx, fy) / radians;
+        const double p_pitch = std::asin(std::clamp(fz, -1., 1.)) / radians;
+        const double p_roll = std::atan2(-rz, std::max(1e-9, std::hypot(rx, ry)) * (uz >= 0. ? 1. : -1.)) / radians;
+        double local_v[3];
+        matvec<3, 3, true>(&pk.rotation[0][0], body_.linear_vel.data(), local_v);
+        const double p_speed = local_v[1];
+        const double p_yaw_rate = lab_dot(body_.angular_vel.data(), pk.up);
+
+        traffic_.step(
+            road_, player_road, player_ref, body_.linear_vel, pk,
+            p_heading, p_pitch, p_roll, p_speed, last_ax_, p_yaw_rate, steering_.angle,
+            cfg_.body_half_width, cfg_.body_half_length,
+            cfg_.asphalt_mu, cfg_.grass_mu, cfg_.traffic_span, tick_, tick_dt,
+            collisions_, last_car_collision_tick_,
+            [this](const double pt[3], const double imp[3]) { apply_body_impulse(pt, imp); },
+            [this](const double delta[3]) { translate_whole_vehicle(delta); },
+            [this](const double pt[3], const double dir[3]) { return effective_inv_mass(pt, dir); },
+            [this](int mat, int side, int src, double spd, double imp, double tspd) {
+                push_impact(mat, side, src, spd, imp, tspd);
+            });
+    }
+
+    VehicleParams v_;
+    CurveBuffer curve_bufs_[12];
+    GameRoad road_;
+    GameWorldConfig cfg_;
+    RigidBody body_;
+    Powertrain drive_;
+    SteeringRack steering_;
+    Brakes brakes_;
+    Traction traction_;
+    Stability stability_;
+    WheelState wheels_[4]{};
+    bool wheel_asphalt_[4]{true, true, true, true};
+    Material material_{};
+    JointSolver solver_;
+    Matrix jacobian_{}, inverse_jacobian_{};
+    double seed_dt_ = 0., seed_ratio_ = 0.;
+    bool seed_sync_ = false, seed_valid_ = false, inv_valid_ = false;
+    int tick_ = 0;
+    int collisions_ = 0;
+    int last_rail_collision_tick_ = -120;
+    int last_car_collision_tick_ = -120;
+    int impact_count_ = 0;
+    GameImpactInfo impacts_[kMaxGameImpacts]{};
+    Vec3 previous_velocity_{};
+    double last_throttle_ = 0., last_brake_ = 0., last_aero_drag_ = 0., last_rolling_drag_ = 0.;
+    double last_ax_ = 0., last_ay_ = 0., observed_yaw_ = 0., observed_beta_ = 0.;
+    traffic_sim::TrafficSystem traffic_;
+};
+
+}  // namespace
+}  // namespace fast_solver
+
+extern "C" {
+
+FAST_GAME_API int fast_game_create(
+    const fast_solver::VehicleParams* vehicle,
+    const fast_solver::GameRoadDesc* road,
+    const fast_solver::GameWorldConfig* world_cfg,
+    void** out_handle,
+    fast_solver::GameSnapshot* out_snapshot) {
+    if (!vehicle || !road || !world_cfg || !out_handle) return -1;
+    try {
+        auto world = std::make_unique<fast_solver::FastGameWorld>(*vehicle, *road, *world_cfg);
+        if (out_snapshot) world->snapshot(*out_snapshot);
+        *out_handle = world.release();
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_step(
+    void* handle,
+    const fast_solver::Command* command,
+    fast_solver::GameSnapshot* out_snapshot) {
+    if (!handle || !command) return -1;
+    try {
+        auto* world = static_cast<fast_solver::FastGameWorld*>(handle);
+        const int rc = world->step(*command);
+        if (out_snapshot) world->snapshot(*out_snapshot);
+        return rc;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_snapshot(
+    void* handle,
+    fast_solver::GameSnapshot* out_snapshot) {
+    if (!handle || !out_snapshot) return -1;
+    try {
+        static_cast<const fast_solver::FastGameWorld*>(handle)->snapshot(*out_snapshot);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_reset(
+    void* handle,
+    const fast_solver::GameWorldConfig* world_cfg,
+    fast_solver::GameSnapshot* out_snapshot) {
+    if (!handle || !world_cfg) return -1;
+    try {
+        auto* world = static_cast<fast_solver::FastGameWorld*>(handle);
+        world->reset(*world_cfg);
+        if (out_snapshot) world->snapshot(*out_snapshot);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API void fast_game_destroy(void* handle) {
+    delete static_cast<fast_solver::FastGameWorld*>(handle);
+}
+
+}  // extern "C"

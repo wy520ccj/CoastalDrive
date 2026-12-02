@@ -1,0 +1,119 @@
+#pragma once
+
+#include "fast_game_road.hpp"
+#include "fast_subsystems.hpp"
+
+namespace fast_solver {
+
+static constexpr int kMaxGameTraffic = 24;
+static constexpr int kMaxGameImpacts = 4;
+
+struct GameWorldConfig {
+    double spawn_x, spawn_y, spawn_z;
+    double spawn_heading_deg, spawn_pitch_deg;
+    double asphalt_mu, grass_mu;
+    double grass_rolling_scale;
+    double body_half_width, body_half_length, body_height;
+    int abs_enabled, tcs_enabled, esc_enabled;
+    int traffic_count;
+    double traffic_span;
+    int traffic_seed;
+    int settle_on_create; // 1 = settle suspension on road at spawn
+};
+
+struct GameImpactInfo {
+    int material;      // 0 = none, 1 = metal_barrier, 2 = vehicle
+    int side;          // -1 = left, 0 = none, 1 = right
+    int source_id;
+    double speed;
+    double normal_impulse;
+    double tangent_speed;
+};
+
+struct GameTrafficSnapshot {
+    int active;
+    int generation;
+    int signal;        // -1 = left, 0 = none, 1 = right
+    int hazards;       // 0/1
+    int lane;
+    int braking;       // 复用双精度坐标之前的对齐空间
+    double x, y, z;
+    double heading, pitch, roll;
+    double speed;
+    double s, lateral;
+};
+
+struct GameSnapshot {
+    int tick;
+    int collisions;
+    int impact_count;
+    int traffic_count;
+    double time;
+    double origin_y;
+
+    // Player pose & kinematics
+    double ref_position[3];
+    double ref_quaternion[4];
+    double velocity[3];
+    double angular_velocity[3];
+    double heading, pitch, roll;
+    double speed, acceleration, lateral_acceleration;
+    double yaw_rate, sideslip;
+    double steering, throttle, brake;
+    double rpm, engine_throttle, clutch, engine_omega, shaft_omega;
+    int gear;
+    int on_asphalt;
+    int abs_active, tcs_active, esc_active, traction_limited;
+    double aero_drag, rolling_drag, front_load, rear_load;
+    double road_s, road_lateral, road_grade;
+
+    // 4 wheels
+    double wheel_pos[4][3];
+    double wheel_steering[4];
+    double wheel_rotation[4];
+    double wheel_omega[4];
+    double wheel_vx[4], wheel_vy[4];
+    double wheel_fx[4], wheel_fy[4];
+    double wheel_normal_load[4];
+    double wheel_compression[4];
+    double wheel_kappa[4], wheel_alpha[4];
+    double wheel_in_contact[4];
+    double wheel_asphalt[4];
+    double wheel_brake_pressure[4];
+    double wheel_abs_active[4];
+
+    // Impacts & traffic
+    GameImpactInfo impacts[kMaxGameImpacts];
+    GameTrafficSnapshot traffic[kMaxGameTraffic];
+};
+
+}  // namespace fast_solver
+
+#ifdef FAST_GAME_ENGINE_BUILD
+#define FAST_GAME_API extern "C" __declspec(dllexport)
+#else
+#define FAST_GAME_API extern "C" __declspec(dllimport)
+#endif
+
+FAST_GAME_API int fast_game_create(
+    const fast_solver::VehicleParams* vehicle,
+    const fast_solver::GameRoadDesc* road,
+    const fast_solver::GameWorldConfig* world_cfg,
+    void** out_handle,
+    fast_solver::GameSnapshot* out_snapshot);
+
+FAST_GAME_API int fast_game_step(
+    void* handle,
+    const fast_solver::Command* command,
+    fast_solver::GameSnapshot* out_snapshot);
+
+FAST_GAME_API int fast_game_snapshot(
+    void* handle,
+    fast_solver::GameSnapshot* out_snapshot);
+
+FAST_GAME_API int fast_game_reset(
+    void* handle,
+    const fast_solver::GameWorldConfig* world_cfg,
+    fast_solver::GameSnapshot* out_snapshot);
+
+FAST_GAME_API void fast_game_destroy(void* handle);

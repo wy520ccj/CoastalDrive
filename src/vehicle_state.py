@@ -166,6 +166,7 @@ class CarState:
     suspension_state: SuspensionState | None = None
     orientation: tuple = (1., 0., 0., 0.)  # 完成物理步的body→world四元数，Hamilton标量在前。
     unsprung_state: UnsprungState | None = None
+    braking: bool = False
 
 
 def forward(heading):

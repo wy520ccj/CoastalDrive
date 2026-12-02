@@ -18,6 +18,12 @@ from chassis_observer import ChassisObserver, EstimatedNativeStabilityController
 from driving_experiment import DrivingExperiment, ExperimentOptions
 from driving_modes import DrivingMode
 from iso_ride import install_iso_road
+from lab_fast_backend import (
+    FastLabDrivingExperiment,
+    fast_backend_available,
+    run_lab_batch,
+    run_m2_batch,
+)
 from lab_inputs import LabInputError, active_fields, validate_number
 from lab_maneuvers import (
     CIRCLE_BRAKING_MANEUVERS,
@@ -165,7 +171,15 @@ class LabExperiment:
                  steady_criteria: SteadyStateCriteria | None = None,
                  precheck_feasibility: bool = True,
                  observer_sensor_config: AutomotiveSensorConfig | None = None,
-                 observer_params: LabEstimatorParams | None = None):
+                 observer_params: LabEstimatorParams | None = None,
+                 backend: str = "auto",
+                 reuse_settle: bool = True,
+                 iso_road_entry: str = "continuous",
+                 keep_native_controls: bool | None = None):
+        if backend not in ("auto", "fast_cpp", "reference"):
+            raise ValueError(f"未知求解器后端：{backend!r}，须为 auto / fast_cpp / reference")
+        if iso_road_entry not in ("continuous", "reference"):
+            raise ValueError(f"未知 ISO 路面引入模式：{iso_road_entry!r}")
         if controller is None and options.controller_mode == "coord_abs_dyc":
             controller = load_coordinated_controller()
         elif controller is None and options.controller_mode in ("course_A", "course_B", "course_C", "course_D"):
@@ -187,10 +201,15 @@ class LabExperiment:
         if runtime_profile not in ("reference", "game"):
             raise ValueError("未知实验积分配置")
         self.runtime_profile = runtime_profile
-        internal_controls = controller is None and options.feedback_source not in ("sensor_ekf", "observer")
+        if keep_native_controls is None:
+            internal_controls = controller is None and options.feedback_source not in ("sensor_ekf", "observer")
+            tcs_override = False if controller is not None else None
+        else:
+            internal_controls = bool(keep_native_controls)
+            tcs_override = None if internal_controls else False
         config = DrivingMode.SIMULATION.configured_vehicle(
             options.abs_enabled if internal_controls else False,
-            tcs_enabled=False if controller is not None else None,
+            tcs_enabled=tcs_override,
             esc_enabled=options.esc_enabled if internal_controls else False,
             base_config=self.design.config if config is None else config)
         config = replace(config, road_friction=options.friction)
@@ -226,11 +245,31 @@ class LabExperiment:
             raise LabInputError("steer", f"目标转角须在当前模型的±{config.steering_degrees:g}°范围内。")
         if options.maneuver in ("ride_bump","ride_braking") and not config.unsprung_enabled:
             raise ValueError("轮跳/颠簸制动需要独立轮心模型，请先导入对应工程配置")
+        if backend == "fast_cpp":
+            if not fast_backend_available():
+                raise RuntimeError("C++20 高速求解后端 fast_engine.dll 不可用，请先编译 native/fast_solver/build.py")
+            if not config.unsprung_enabled:
+                config = replace(config, unsprung_enabled=True)
+                self.config = config
+                if nominal_config is None:
+                    self.nominal_config = config
+            self.backend = "fast_cpp"
+        elif backend == "auto":
+            if fast_backend_available() and runtime_profile == "reference":
+                if not config.unsprung_enabled:
+                    config = replace(config, unsprung_enabled=True)
+                    self.config = config
+                    if nominal_config is None:
+                        self.nominal_config = config
+                self.backend = "fast_cpp"
+            else:
+                self.backend = "reference"
+        else:
+            self.backend = "reference"
         self.source_start = model_fingerprint()
         self.runtime_start = runtime_fingerprint()
         self.controller = controller
         self.controller_telemetry = getattr(controller, "telemetry", None)
-        self.experiment = DrivingExperiment(config, ExperimentOptions(seed=options.seed, track="lab"))
         self.compute_seconds = 0.
         self.error = None
         self.reason = None
@@ -252,40 +291,54 @@ class LabExperiment:
             if options.maneuver == "steady_cornering_braking"
             else None
         )
+        self.iso_road_info = None
+        if self.backend == "fast_cpp":
+            self.experiment = FastLabDrivingExperiment(
+                options,
+                self.config,
+                cruise_gear=self.cruise_gear,
+                reuse_settle=reuse_settle,
+                iso_road_entry=iso_road_entry,
+            )
+            self.iso_road_info = self.experiment.simulation.iso_road_info
+        else:
+            self.experiment = DrivingExperiment(config, ExperimentOptions(seed=options.seed, track="lab"))
         try:
-            simulation = self.experiment.simulation
-            if options.maneuver == "split_braking":
-                # 道路分类读取实际轮胎接触点x；车轮跨越分界线时随空间位置改变。
-                boundary = simulation.spawn[0]
-                simulation.on_asphalt = lambda x, y: x < boundary
-            elif options.maneuver == "mu_jump_cornering_braking":
-                # 完成拍累计质心水平路程，达阈值后下一拍四轮同时进入新附着。
-                simulation.on_asphalt = lambda x, y: self.braking_distance < MU_JUMP_DISTANCE_M
-            if options.maneuver in ("split_braking", "mu_jump_cornering_braking"):
-                simulation.player.on_asphalt = simulation.on_asphalt
-            simulation.settle_initial()
             initial_command = VehicleCommand(gear=0, clutch=0.)
-            # 先在真实固定步释放落地锁车制动，再施加研究初速；不把预载压力带入试验。
-            for _ in range(max(1, math.ceil(8*config.braking.response_time/FIXED_DT))):
-                simulation.step(initial_command)
-            if options.maneuver in ("ride_bump","ride_braking"):
-                install_bump(simulation,options,config)
-            self.iso_road_info = None
-            if options.maneuver == "iso_rough_road":
-                self.iso_road_info = install_iso_road(
-                    simulation,
-                    road_class=options.road_class,
-                    length_m=max(160.0, (options.speed_kph / 3.6) * options.duration + 40.0),
-                    seed=options.seed,
-                )
-            # 只在初始化设置滚动初值；试验中的姿态/轮速全部由真实物理推进。
-            player = simulation.player
-            player.initialize_rolling(options.speed_kph/3.6, gear=self.cruise_gear)
-            initial = simulation.snapshot()
-            if not config.unsprung_enabled:
-                player.tires.observe(player._chassis,
-                    read_wheel_contacts(player._vehicle, player.on_asphalt), initial.tick)
-            initial = simulation.snapshot()
+            if self.backend == "fast_cpp":
+                initial = self.experiment.simulation.snapshot()
+            else:
+                simulation = self.experiment.simulation
+                if options.maneuver == "split_braking":
+                    # 道路分类读取实际轮胎接触点x；车轮跨越分界线时随空间位置改变。
+                    boundary = simulation.spawn[0]
+                    simulation.on_asphalt = lambda x, y: x < boundary
+                elif options.maneuver == "mu_jump_cornering_braking":
+                    # 完成拍累计质心水平路程，达阈值后下一拍四轮同时进入新附着。
+                    simulation.on_asphalt = lambda x, y: self.braking_distance < MU_JUMP_DISTANCE_M
+                if options.maneuver in ("split_braking", "mu_jump_cornering_braking"):
+                    simulation.player.on_asphalt = simulation.on_asphalt
+                simulation.settle_initial()
+                # 先在真实固定步释放落地锁车制动，再施加研究初速；不把预载压力带入试验。
+                for _ in range(max(1, math.ceil(8*config.braking.response_time/FIXED_DT))):
+                    simulation.step(initial_command)
+                if options.maneuver in ("ride_bump","ride_braking"):
+                    install_bump(simulation,options,config)
+                if options.maneuver == "iso_rough_road":
+                    self.iso_road_info = install_iso_road(
+                        simulation,
+                        road_class=options.road_class,
+                        length_m=max(160.0, (options.speed_kph / 3.6) * options.duration + 40.0),
+                        seed=options.seed,
+                    )
+                # 只在初始化设置滚动初值；试验中的姿态/轮速全部由真实物理推进。
+                player = simulation.player
+                player.initialize_rolling(options.speed_kph/3.6, gear=self.cruise_gear)
+                initial = simulation.snapshot()
+                if not config.unsprung_enabled:
+                    player.tires.observe(player._chassis,
+                        read_wheel_contacts(player._vehicle, player.on_asphalt), initial.tick)
+                initial = simulation.snapshot()
             self.start_time = initial.time
             self.initial_collisions = initial.collisions
             self.snapshots = [initial]
@@ -330,7 +383,7 @@ class LabExperiment:
                 self.lab_estimator = LabStateEstimator(obs_nom, params=e_params)
                 if options.maneuver != "steady_cornering_braking":
                     self._reset_lab_observer(initial)
-                    if controller is not None and isinstance(controller, CourseBrakingController):
+                    if controller is not None and hasattr(controller, "set_estimate"):
                         controller.set_estimate(self.latest_lab_estimate)
             if controller is not None and options.maneuver != "steady_cornering_braking":
                 controller.reset(self.nominal_config, options, initial)
@@ -467,18 +520,20 @@ class LabExperiment:
         controller_active = self.controller is not None and (not is_steady_cb or after_onset)
         try:
             if controller_active:
-                if self.lab_estimator is not None and isinstance(self.controller, CourseBrakingController):
+                if self.lab_estimator is not None and hasattr(self.controller, "set_estimate"):
                     lab_est = self._step_lab_observer(previous, self.commands[-1])
                     self.controller.set_estimate(lab_est)
                     controller_snapshot = previous
                 elif self.observer is not None and not isinstance(self.controller, EstimatedNativeStabilityController):
                     est = self.observer.observe(previous)
-                    if isinstance(self.controller, CourseBrakingController):
+                    if hasattr(self.controller, "set_estimate"):
                         self.controller.set_estimate(est)
                     controller_snapshot = self.observer.adapt_snapshot(previous, est)
                 else:
                     controller_snapshot = previous
                 command = self.controller.compute(controller_snapshot, command, elapsed, FIXED_DT)
+            if self.backend == "fast_cpp" and maneuver == "mu_jump_cornering_braking":
+                self.experiment.simulation.set_mu_jump(self.braking_distance >= MU_JUMP_DISTANCE_M)
             self.experiment.simulation.step(command)
             state = self.experiment.simulation.snapshot()
             telemetry = None if (not controller_active or self.controller_telemetry is None) else dict(self.controller_telemetry())
@@ -531,10 +586,10 @@ class LabExperiment:
                 self.brake_onset_time = self.elapsed
                 self.brake_onset_state_sha256 = snapshot_state_digest(state)
                 if self.controller is not None:
-                    if self.lab_estimator is not None and isinstance(self.controller, CourseBrakingController):
+                    if self.lab_estimator is not None and hasattr(self.controller, "set_estimate"):
                         self._reset_lab_observer(state)
                         self.controller.set_estimate(self.latest_lab_estimate)
-                    elif self.observer is not None and isinstance(self.controller, CourseBrakingController):
+                    elif self.observer is not None and hasattr(self.controller, "set_estimate"):
                         self.controller.set_estimate(self.observer.observe(state))
                     self.controller.reset(self.nominal_config, self.options, state)
             elif self.elapsed >= self.steady_criteria.max_entry_s - 1e-9:
@@ -577,6 +632,7 @@ class LabExperiment:
     def summary(self):
         errors = [abs(row["path_error"]) for row in self.samples if row["path_error"] is not None]
         summary = {"status": self.reason or ("paused" if self.paused else "running"),
+                "backend": self.backend,
                 "reason": self.reason, "error": self.error,
                 "simulation_seconds": self.elapsed, "compute_seconds": self.compute_seconds,
                 "distance_m": self.distance,
