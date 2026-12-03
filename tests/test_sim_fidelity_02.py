@@ -362,6 +362,8 @@ def test_m3_unsprung_c_kernel_speed_energy_and_iso_rough_road(monkeypatch):
     run = LabExperiment(
         LabOptions(maneuver="ride_bump", speed_kph=25.0, duration=1.5),
         config=unsprung_cfg,
+        # 能量账读取 Python/C 参考核的每拍求解返回值。
+        backend="reference",
     )
     try:
         t0 = perf_counter()
@@ -424,7 +426,9 @@ def test_m5_chassis_observer_and_sensor_ekf_closed_loop():
                 onset=1.0,
                 duration=3.0,
                 **kwargs,
-            )
+            ),
+            # 保留原先的参考动力学口径，原生协同控制另由专项矩阵验证。
+            backend="reference",
         )
         try:
             observer = ChassisObserver(run.snapshots[0], run.config, seed=0) if kwargs["feedback_source"] == "truth" else None

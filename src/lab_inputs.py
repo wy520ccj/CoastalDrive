@@ -10,6 +10,9 @@ FIELDS = {
     "duration": ("时长", "s", FIXED_DT, 60.),
     "steer": ("目标转角", "°", -90., 90.),
     "onset": ("输入起始", "s", 0., 60.),
+    "sine_freq": ("正弦频率", "Hz", .05, 5.),
+    "chirp_end": ("扫频终频", "Hz", .3, 8.),
+    "dwell": ("停滞时长", "s", 0., 3.),
     "radius": ("定圆半径", "m", 15., 150.),
     "right_mu": ("右侧附着系数", "", .1, 2.),
     "bump_height": ("凸起高度", "m", .001, .05),
@@ -46,6 +49,12 @@ MANEUVER_FIELDS = {
     "mu_jump_cornering_braking": COMMON_FIELDS | {"radius", "onset", "right_mu"},
     "quasi_steady_circle": COMMON_FIELDS | {"radius", "sweep_end"},
     "iso_rough_road": COMMON_FIELDS,
+    "full_throttle_accel": COMMON_FIELDS,
+    "coastdown": COMMON_FIELDS,
+    "sine_with_dwell": COMMON_FIELDS | STEERING_FIELDS | {"sine_freq", "dwell"},
+    "iso_3888_2": COMMON_FIELDS,
+    "chirp_steer": COMMON_FIELDS | STEERING_FIELDS | {"sine_freq", "chirp_end"},
+    "fishhook": COMMON_FIELDS | STEERING_FIELDS,
 }
 MANEUVER_HINTS = {
     "braking": "直线制动：起点即全制动，转向和输入起始不参与。",
@@ -64,6 +73,12 @@ MANEUVER_HINTS = {
     "mu_jump_cornering_braking": "沿定圆入弯并锁角制动，制动后行驶10 m切换附着系数。",
     "quasi_steady_circle": "准稳态定圆扫点：沿定圆路径从初速线性缓增至扫点末速，拟合实算不足转向梯度。",
     "iso_rough_road": "标准等级随机路面：直行维持目标车速，测量 ISO 2631-1 加权平顺性与频谱。",
+    "full_throttle_accel": "直线全油门，按发动机转速自动换挡。",
+    "coastdown": "空挡直线滑行，用于测量滚阻与风阻造成的减速。",
+    "sine_with_dwell": "空挡滑行，按设定频率转向，在第二个峰值保持后回正。",
+    "iso_3888_2": "维持初速进入走廊，入段松油门并带挡通过。记录碰桩与最小净空。",
+    "chirp_steer": "定挡维持目标车速，从起始频率线性扫至终频。",
+    "fishhook": "空挡滑行，首次转向后根据侧倾角速度触发反打，保持 3 s 再回正。",
 }
 
 

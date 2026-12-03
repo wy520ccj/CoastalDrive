@@ -545,3 +545,51 @@ def test_vehicle_menu_covers_every_design_vehicle(workbench):
     app.set_options(LabOptions(vehicle_id=DESIGN_VEHICLES[-1].id))
     assert app.vehicle_menu.selectedIndex == len(DESIGN_VEHICLES) - 1
     app.set_options(LabOptions())
+
+
+def test_stage3_ui_play_speed_tire_observer_cones_and_standard_panel(workbench):
+    from lab_records import LabRecord
+    from parameter_help import explanation
+
+    app = workbench
+    assert app.play_speed == 1.0
+    app.cycle_play_speed()
+    assert app.play_speed == 2.0 and app.play_speed_button["text"] == "2×"
+    app.cycle_play_speed()
+    assert app.play_speed == 0.25 and app.play_speed_button["text"] == "0.25×"
+    app.set_play_speed("1×")
+    assert app.play_speed == 1.0 and app.play_speed_button["text"] == "1×"
+
+    # 轮胎模型与分轮附着观测器选择读写往返
+    app.set_options(LabOptions(
+        maneuver="iso_3888_2", speed_kph=60.0, friction=0.9, duration=0.2,
+        feedback_source="observer", tire_model="pacejka52",
+    ))
+    opts = app.read_options()
+    assert opts.feedback_source == "observer"
+    assert opts.tire_model == "pacejka52"
+
+    # 3D 视窗自动构建 ISO 3888-2 锥桶走廊节点与 A/B 双轨迹叠加
+    app.start_experiment()
+    while not app.run_state.done:
+        app.run_state.step()
+    app.record = LabRecord.from_run(app.run_state)
+    cone_nodes = app.scene.surface_node.findAllMatches("**/cone-*")
+    assert cone_nodes.getNumPaths() >= 20
+    app.pin_baseline()
+    app.refresh_plots()
+    assert not app.scene.baseline_path_node.isEmpty()
+
+    # 新曲线组与工程指标第 5 组“标准工况 / 动力性”自动选中及 F1 帮助说明
+    for group_name in ("动力传动", "四轮制动压力", "横摆 / 侧向响应"):
+        app.set_plot_group(group_name)
+    app.show_engineering()
+    assert app.engineering_panel.group_menu.get() == "标准工况 / 动力性"
+    assert explanation("metric.std.moose_hit_count").title == "碰桩总数"
+    assert explanation("tire_model").title == "轮胎联合滑移模型"
+    app.engineering_panel.hide()
+    app.clear_baseline()
+    app.run_state.close()
+    app.run_state = None
+    app.record = None
+    app.set_options(LabOptions())

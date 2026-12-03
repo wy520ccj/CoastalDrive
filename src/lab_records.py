@@ -10,7 +10,13 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from course_coordinates import samples_to_iso
-from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, PATH_MANEUVERS, path_error, reference_path
+from lab_maneuvers import (
+    CIRCLE_BRAKING_MANEUVERS,
+    ISO_3888_2_ENTRY_LEAD_M,
+    PATH_MANEUVERS,
+    path_error,
+    reference_path,
+)
 from lab_metrics import engineering_analysis
 from lab_runtime import runtime_fingerprint, validate_runtime_document
 from lab_signals import (
@@ -33,6 +39,7 @@ from tire_calibration import validate_fit_metadata
 from vehicle_designs import vehicle_design
 from vehicle_parameters import config_from_document
 from vehicle_state import VehicleCommand
+from vv_metrics import compare_record_waveforms
 
 SCHEMA = "coastal-vehicle-lab-v1"
 
@@ -74,6 +81,21 @@ class LabRecord:
             }
         elif maneuver in CIRCLE_BRAKING_MANEUVERS:
             driver.update(steering_hold="actual_center_angle", onset_s=run.options.onset)
+        elif maneuver == "full_throttle_accel":
+            driver = {"kind": "full_throttle_auto_shift"}
+        elif maneuver == "coastdown":
+            driver = {"kind": "neutral_coastdown"}
+        elif maneuver == "sine_with_dwell":
+            driver = {"kind": "neutral_sine_with_dwell", "onset_s": run.options.onset,
+                      "frequency_hz": run.options.sine_freq_hz, "dwell_s": run.options.dwell_s}
+        elif maneuver == "iso_3888_2":
+            driver = {"kind": "corridor_multi_preview", "entry_lead_m": ISO_3888_2_ENTRY_LEAD_M,
+                      "cruise_gear": run.cruise_gear, "in_corridor": "in_gear_coast"}
+        elif maneuver == "chirp_steer":
+            driver = {"kind": "linear_chirp_speed_pi", "cruise_gear": run.cruise_gear, "onset_s": run.options.onset,
+                      "start_hz": run.options.sine_freq_hz, "end_hz": run.options.chirp_end_hz}
+        elif maneuver == "fishhook":
+            driver = {"kind": "roll_rate_triggered_fishhook", "onset_s": run.options.onset}
         controller_trace = (
             list(run.controller_trace)
             if any(entry is not None for entry in run.controller_trace)
@@ -90,7 +112,7 @@ class LabRecord:
                         if run.nominal_config is not run.config else None
                     ),
                     "summary": run.summary(),
-                    "reference_path": reference_path(run.options, run.snapshots[0].player),
+                    "reference_path": reference_path(run.options, run.snapshots[0].player, run.config),
                     "driver": driver,
                     "controller_trace": controller_trace,
                     "source_start": run.source_start, "source_end": model_fingerprint(),
@@ -238,8 +260,22 @@ def export_record(record, folder, baseline=None):
     ride_table = _metrics_rows(analyses, lambda analysis: analysis["ride"]["metrics"])
     iso_table = _metrics_rows(analyses, lambda analysis: analysis["iso_ride"]["metrics"])
     theory_table = _metrics_rows(analyses, lambda analysis: analysis["theory"]["metrics"])
+    std_latest = analyses[-1]["standard"]["metrics"]
+    std_maps = [{item["key"]: item for item in analysis["standard"]["metrics"]} for analysis in analyses]
+    standard_table = "".join(
+        f'<tr><td>{html.escape(item["label"])}</td>'
+        + "".join(
+            f'<td>{mapping[item["key"]]["value"]:.4g}</td>'
+            if item["key"] in mapping and mapping[item["key"]]["value"] is not None
+            else '<td>不适用</td>'
+            for mapping in std_maps
+        )
+        + f'<td>{html.escape(item["unit"])}</td><td>{html.escape(item["note"])}</td></tr>'
+        for item in std_latest
+    )
     iso_note = html.escape(analyses[-1]["iso_ride"]["notes"])
     theory_note = html.escape(analyses[-1]["theory"]["notes"])
+    standard_note = html.escape(analyses[-1]["standard"]["notes"])
     opts = record.metadata["summary"]["options"]
     maneuver = opts["maneuver"]
     keys = ("speed", "path_error", "ay", "yaw", "steering", "kappa_fl") if record.metadata["driver"] else (
@@ -252,6 +288,16 @@ def export_record(record, folder, baseline=None):
         keys = ("sprung_az", "hub_az_fl", "travel_fl", "load_fl", "speed", "ax")
     elif maneuver == "quasi_steady_circle":
         keys = ("speed", "ay", "yaw", "steering", "roll", "camber_fl")
+    elif maneuver == "full_throttle_accel":
+        keys = ("speed", "ax", "rpm", "gear", "engine_throttle", "kappa_rl")
+    elif maneuver == "coastdown":
+        keys = ("speed", "ax", "kappa_fl", "load_fl")
+    elif maneuver in ("sine_with_dwell", "chirp_steer"):
+        keys = ("steering", "yaw", "ay", "beta", "roll", "speed")
+    elif maneuver == "iso_3888_2":
+        keys = ("path_error", "speed", "steering", "ay", "yaw", "beta")
+    elif maneuver == "fishhook":
+        keys = ("steering", "roll", "ay", "ltr_front", "ltr_rear", "sample_load_fl")
     if opts.get("feedback_source") == "sensor_ekf":
         if maneuver == "iso_rough_road":
             keys = ("sprung_az", "hub_az_fl", "travel_fl", "load_fl", "est_speed", "est_mu")
@@ -262,11 +308,31 @@ def export_record(record, folder, baseline=None):
     runtime = record.metadata.get("runtime_start")
     precision = "未记录数值精度" if runtime is None else f"{runtime['math_scalar_bits']} 位原生数学"
     comparison = changed_conditions(baseline, record) if baseline else {}
+    waveform_vv = compare_record_waveforms(baseline.samples, record.samples) if baseline else None
     if baseline:
         export_record(baseline, folder/"baseline-A")
         (folder/"comparison.json").write_text(json.dumps({"conditions": comparison,
-            "A": baseline.metadata["summary"], "B": record.metadata["summary"]}, ensure_ascii=False,
+            "A": baseline.metadata["summary"], "B": record.metadata["summary"],
+            "waveform_vv": waveform_vv}, ensure_ascii=False,
             indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    vv_section = ""
+    if waveform_vv and waveform_vv.get("available"):
+        vv_rows = "".join(
+            f'<tr><td>{html.escape(ch)}</td>'
+            f'<td>{info["iso_18571"]["score"]:.4f} ({html.escape(info["iso_18571"]["grade"])})</td>'
+            f'<td>{info["sprague_geers"]["combined_error"]:.4f}</td>'
+            f'<td>{info["theil_u1"]["u1"]:.4f}</td>'
+            f'<td>{info["rmse"]:.4g}</td>'
+            f'<td>{info["max_abs_error"]:.4g}</td></tr>'
+            for ch, info in waveform_vv["channels"].items()
+        )
+        vv_section = (
+            f'<h2>A/B 波形客观 V&amp;V 评分</h2>'
+            f'<p>重叠采样 {waveform_vv["overlap_samples"]} 拍；平均 ISO/TS 18571 评分 '
+            f'<strong>{waveform_vv["mean_iso_18571"]:.4f}</strong>（{html.escape(waveform_vv["mean_grade"])}）。</p>'
+            f'<table><tr><td>通道</td><td>ISO/TS 18571</td><td>Sprague-Geers C</td>'
+            f'<td>Theil U1</td><td>RMSE</td><td>最大绝对差</td></tr>{vv_rows}</table>'
+        )
     change_text = html.escape(json.dumps(comparison, ensure_ascii=False, indent=2))
     bench_text = html.escape(json.dumps(coverage, ensure_ascii=False, indent=2))
     catalog = "".join(f'<tr><td>{signal.key}</td><td>{html.escape(signal.label)}</td>'
@@ -275,7 +341,7 @@ def export_record(record, folder, baseline=None):
 <style>body{{background:#f3efe3;color:#102b3a;font:15px system-ui;max-width:1000px;margin:40px auto;padding:0 24px}}svg{{width:100%;margin:10px 0}}pre{{white-space:pre-wrap;background:#fefcf5;padding:20px;border-radius:8px}}td{{border-bottom:1px solid #c9d3cc;padding:8px}}h1{{color:#247e96}}</style>
 <h1>CoastalDrive · 车辆动力学实验</h1><p>{html.escape(record.metadata["vehicle_name"])} · 120 Hz · 离线固定步 · {html.escape(precision)}</p>
 <p>{html.escape(record.metadata["model_basis"])}</p><p>曲线源自 120 Hz 固定步仿真记录（A 线海蓝，B 线橙色；单次试验为橙色）。立即制动工况以三维行驶距离统计停车距离，延迟制动工况以制动请求前瞬时位置至停稳的质心水平路径统计（停稳判据：水平速度 ≤ 0.1 m/s）。</p>
-<h2>试验结果</h2><pre>{summary}</pre><h2>工程指标</h2><p>列顺序：{"A / B" if baseline else "本次"}；各指标统计窗口与适用状态详见 engineering.json。</p><table>{metrics_table}</table><h2>乘坐运动与接地</h2><p>垂向加速度采用世界 Z 轴簧上质心与轮心未加权惯性加速度；当工况未完整经过凸起段或未启用独立轮心时标记为不适用。</p><table>{ride_table}</table><h2>ISO 随机路面平顺性</h2><p>{iso_note}</p><table>{iso_table}</table><h2>《汽车理论》解析对账</h2><p>{theory_note}</p><table>{theory_table}</table>{plots}<h2>比较条件</h2><pre>{change_text}</pre>
+<h2>试验结果</h2><pre>{summary}</pre><h2>工程指标</h2><p>列顺序：{"A / B" if baseline else "本次"}；各指标统计窗口与适用状态详见 engineering.json。</p><table>{metrics_table}</table><h2>标准工况 / 动力性评价</h2><p>{standard_note}</p><table>{standard_table}</table>{vv_section}<h2>乘坐运动与接地</h2><p>垂向加速度采用世界 Z 轴簧上质心与轮心未加权惯性加速度；当工况未完整经过凸起段或未启用独立轮心时标记为不适用。</p><table>{ride_table}</table><h2>ISO 随机路面平顺性</h2><p>{iso_note}</p><table>{iso_table}</table><h2>《汽车理论》解析对账</h2><p>{theory_note}</p><table>{theory_table}</table>{plots}<h2>比较条件</h2><pre>{change_text}</pre>
 <h2>悬架部件台架适用域</h2><p>基于 120 Hz 完成步采样的部件行程与活塞速度区间核对（固定台架温度；null 表示未载入对应台架标定）。</p><pre>{bench_text}</pre>
 <h2>信号单位与字段来源</h2><table>{catalog}</table><p>完整参数配置、控制指令序列与版本指纹见 experiment.json；120 Hz 时域数据见 signals.csv，三维回放快照见 snapshots.bin。离线计算耗时不含初始化与文件导出。</p></html>'''
     (folder/"report.html").write_text(report, encoding="utf-8")
@@ -331,7 +397,7 @@ def load_record(folder):
             or not all(math.isfinite(value) for value in (*state.player.position, *state.player.orientation))):
             raise ValueError("信号与动画的120Hz时间或姿态不一致")
         expected = sample_signals(state, command, snapshots[0].time, config=config)
-        expected["path_error"] = path_error(options, state.player, snapshots[0].player)
+        expected["path_error"] = path_error(options, state.player, snapshots[0].player, config)
         # 旧记录严格验证原字段，再从其已有快照补新显示字段，不重算物理或覆盖原文件；
         # 若记录包含 sensor_ekf 导出的非空 est_* 估计字段，校验真值字段一致后予以保留。
         for key in row:
@@ -351,7 +417,7 @@ def load_record(folder):
     if set(samples[0]) != set(expected):
         document["display_signal_upgrade"] = {"basis": "original snapshots", "analysis": "current lab_signals"}
         samples = tuple({**sample_signals(state, command, snapshots[0].time, config=config),
-                         "path_error": path_error(options, state.player, snapshots[0].player)}
+                         "path_error": path_error(options, state.player, snapshots[0].player, config)}
                         for state, command in zip(snapshots, commands, strict=True))
     return LabRecord(document, samples, snapshots, commands)
 
@@ -377,7 +443,8 @@ def recalculate(record):
                         abs_enabled=config.braking.abs_enabled,
                         esc_enabled=config.stability.esc_enabled)
     run = LabExperiment(effective, config=config, parameter_metadata=parameter_metadata,
-                        runtime_profile=record.metadata.get("runtime_profile", "reference"))
+                        runtime_profile=record.metadata.get("runtime_profile", "reference"),
+                        backend=record.metadata["summary"].get("backend", "auto"))
     try:
         for command in record.commands[1:]:
             run.step(command)

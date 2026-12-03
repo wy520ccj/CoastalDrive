@@ -14,7 +14,6 @@ import math
 import sys
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 from powertrain import PowertrainState
 from simulation import LAB_SPAWN, Snapshot
@@ -22,7 +21,6 @@ from unsprung_state import UnsprungState
 from vehicle_brakes import BrakeState
 from vehicle_dynamics import DynamicsState
 from vehicle_state import (
-    FIXED_DT,
     CarState,
     VehicleCommand,
     WheelContactState,
@@ -146,6 +144,7 @@ class FastLabSimulation:
         self._world = _WorldStub(tuple(body_names))
         effective_options = replace(
             options,
+            maneuver=options.maneuver if options.maneuver in self.fs.MANEUVERS else "manual",
             abs_enabled=bool(config.braking.abs_enabled),
             esc_enabled=bool(config.stability.esc_enabled),
         )
@@ -163,7 +162,6 @@ class FastLabSimulation:
 
     def _build_iso_road(self, options, tire, *, continuous_lead: bool = True):
         import numpy as np
-
         from fast_iso_profile import generate_iso_road_profile
 
         length_m = max(160.0, (options.speed_kph / 3.6) * options.duration + 40.0)
@@ -250,7 +248,7 @@ class FastLabSimulation:
         raw = self._session.raw_snapshot()
         body_q = tuple(float(x) for x in raw.ref_quaternion)
         stepped = raw.has_stepped > 0.5
-        tick = int(round(raw.tick))
+        tick = round(raw.tick)
 
         wheels = tuple(
             WheelState(
@@ -294,12 +292,12 @@ class FastLabSimulation:
                 normal_load=float(raw.wheel_normal_load[i]),
                 road_support=bool(raw.wheel_road_support[i] > 0.5),
                 steering=float(raw.wheel_steering[i]),
-                force_contact_tick=int(round(raw.wheel_force_tick[i])),
+                force_contact_tick=round(raw.wheel_force_tick[i]),
                 force_residual=float(raw.wheel_force_residual[i]),
                 force_kappa=_opt_float(raw.wheel_kappa[i]),
                 force_alpha=_opt_float(raw.wheel_alpha[i]),
                 sample_support=bool(raw.wheel_sample_support[i] > 0.5),
-                sample_tick=int(round(raw.wheel_sample_tick[i])),
+                sample_tick=round(raw.wheel_sample_tick[i]),
                 force_mode="fast_cpp",
                 force_grip=float(raw.wheel_force_grip[i]),
                 sample_grip=float(raw.wheel_sample_grip[i]),
@@ -325,7 +323,7 @@ class FastLabSimulation:
             for i in range(4)
         )
 
-        gear = int(round(raw.gear))
+        gear = round(raw.gear)
         gear_ratio = (
             0.0
             if gear == 0

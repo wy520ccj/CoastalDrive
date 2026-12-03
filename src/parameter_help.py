@@ -28,8 +28,12 @@ EDITOR_INFO = {
     "esc": ("ESC / 协调稳定控制", "bool", "电控机制开关", "基于实际横摆角速度、车身侧偏角与参考模型的偏差生成差动制动指令。", "支持标准分轮制动 ESC 与 ABS–DYC 协调控制两种策略，通过轮端制动力矩实现横摆稳定性控制。", "src/vehicle_stability.py；src/vehicle_controls_native.h"),
     "plot": ("遥测曲线组", "1", "信号显示选择", "切换 120 Hz 仿真记录的遥测通道组合。", "用于同图对比多组时域信号；实线与虚线分别对应同通道的参考请求与实际响应。", "src/lab_signals.py；src/ui/lab_plot.py"),
     "sweep_end": ("扫点末速", "km/h", "扫点工况参数", "vref(t) = v0 + (vend − v0) · min(1, t/T)。", "适用于准稳态定圆扫点工况；令车速沿定圆线性缓增并维持较低纵向加速度 |ax|，以辨识线性至非线性侧向区的不足转向梯度。", "src/lab_experiment.py · command_at / step；src/lab_maneuvers.py"),
+    "sine_freq": ("正弦频率", "Hz", "转向激励输入", "T = 1/f。", "设定停滞正弦的频率或扫频的起始频率。", "src/lab_maneuvers.py"),
+    "chirp_end": ("扫频终频", "Hz", "转向激励输入", "f(t) = f0 + (f1 − f0)·t/T。", "设定扫频结束时的瞬时频率。", "src/lab_maneuvers.py"),
+    "dwell": ("停滞时长", "s", "转向激励输入", "从正弦第二峰值开始计时。", "设定第二峰值负转角的保持时间。", "src/lab_maneuvers.py"),
     "road_class": ("ISO 随机路面等级", "1", "路谱等级输入", "Gq(n) = Gq(n0) · (n/n0)^(-2)，n0 = 0.1 m⁻¹。", "依据 ISO 8608 / GB/T 4970 A–D 级路面功率谱密度标准，合成左右轮迹随机高程路面用于平顺性仿真。", "src/iso_ride.py · generate_iso_road_profile / install_iso_road"),
-    "feedback_source": ("控制器反馈源", "1", "观测闭环模式", "truth 直接读取仿真状态真值；sensor_ekf 由 15 维误差状态 EKF 融合 IMU、轮速与 GNSS 信号输出估计状态。", "用于对比理想状态反馈与带噪传感器状态估计闭环下的 ABS/ESC 及协调控制性能。", "src/chassis_observer.py · ChassisObserver / EstimatedNativeStabilityController"),
+    "feedback_source": ("控制器反馈源", "1", "观测闭环模式", "truth 直接读取仿真真值；sensor_ekf 使用 15 维 ES-EKF；observer 使用文献级 DEKF 与分轮 μ̂i 观测器。", "用于对比理想状态反馈、带噪 EKF 闭环与分轮附着观测闭环下的 ABS/ESC 及协调控制性能。", "src/chassis_observer.py；src/lab_state_estimator.py"),
+    "tire_model": ("轮胎联合滑移模型", "1", "轮胎本构开关", "isotropic_circle 采用各向同性摩擦圆；pacejka52 采用标准非圆联合滑移魔术公式（μx/μy=1.15）。", "允许在同一车型上做正圆模型与 Pacejka 5.2 非圆联合滑移模型的直接 A/B 对照；留空沿用车型默认。", "src/tire_pacejka52.py；src/tire_forces.py"),
 }
 ALIASES = {"mu": "road_friction", "right_mu": "grass_friction", "cg": "center_of_mass_height", "tire_load": "tire_reference_load"}
 CONTROL_FIELDS = {"braking": BRAKE_FIELDS, "traction": TRACTION_FIELDS, "stability": STABILITY_FIELDS}
@@ -122,6 +126,51 @@ for _key, _title, _unit, _formula, _use in (
         _title, _unit, "《汽车理论》解析对账", _formula, _use,
         "src/theory_baselines.py；src/lab_metrics.py",
     )
+
+
+for _key, _title, _unit, _formula, _use in (
+    ("accel_0_60", "0–60 km/h 加速时间", "s", "线性插值求 v_h(t) 首次达到 60 km/h 的时刻。", "衡量直线全油门起步及低速段动力响应。"),
+    ("accel_0_100", "0–100 km/h 加速时间", "s", "线性插值求 v_h(t) 首次达到 100 km/h 的时刻。", "与《汽车理论》驱动力—行驶阻力平衡解析值直接对账。"),
+    ("accel_400m_time", "0–400 m 冲刺时间", "s", "线性插值求水平行驶路径达到 400 m 的时刻。", "评估整车中高速全油门持续加速与换挡性能。"),
+    ("accel_400m_speed", "400 m 冲线车速", "km/h", "通过 400 m 终点瞬间的水平车速。", "配合 400 m 时间共同表征高段动力储备。"),
+    ("accel_peak_ax", "峰值纵向加速度", "m/s²", "a_max = max(ax)。", "受驱动力外特性、轴荷转移与驱动轮附着共同限制。"),
+    ("accel_final_speed", "试验末速", "km/h", "仿真终止时刻的水平车速。", "检验当前试验时长内所能达到的最高车速。"),
+    ("accel_theory_delta", "实算−理论 0–100 偏差", "s", "Δt = t_sim,0-100 − t_theory,0-100。", "量化真实离合接合、换挡中断与轮胎滑转相对理想模型的差异。"),
+    ("coast_start_speed", "滑行初速", "km/h", "空挡自由滑行起始车速。", "滑行阻力辨识的高速端基准。"),
+    ("coast_end_speed", "滑行末速", "km/h", "空挡自由滑行结束车速。", "与初速构成阻力拟合的速度区间。"),
+    ("coast_crr_est", "辨识等效滚阻系数 f̂", "1", "−dv/dt = g·f̂ + (ρ·CdA/(2m))·v² 常数项反演。", "跳过前 0.35 s 脱挡瞬态，检验轮端滚动阻力建模精度。"),
+    ("coast_cda_est", "辨识等效风阻面积 CdA", "m²", "二次项系数 c2 = ρ·CdA / (2m) 反演。", "校验高速段气动阻力与配置 Cd·A 的一致性。"),
+    ("coast_fit_r2", "滑行阻力拟合优度 R²", "1", "R² = 1 − Σ(d − d̂)² / Σ(d − d̄)²。", "接近 1 说明滑行过程平稳、无异常扰动。"),
+    ("coast_crr_err_pct", "滚阻辨识相对误差", "%", "(f̂ − f_cfg) / f_cfg × 100%。", "衡量实算滑行与标称滚阻系数的吻合度。"),
+    ("coast_cda_err_pct", "风阻辨识相对误差", "%", "(CdA_est − CdA_cfg) / CdA_cfg × 100%。", "衡量实算滑行与标称空气阻力的吻合度。"),
+    ("swd_cos_time", "转向结束时刻 T0", "s", "T0 = t_onset + 1/f + t_dwell。", "FMVSS 126 / UN R140 横摆衰减计时的基准时刻（COS）。"),
+    ("swd_peak_yaw", "峰值横摆角速度", "rad/s", "r_peak = max|r(t)|，t ∈ [t_onset, T0 + 0.25]。", "作为 1.00 s 与 1.75 s 横摆衰减比的分母基准。"),
+    ("swd_yaw_ratio_100", "T0+1.00 s 横摆衰减比", "%", "|r(T0 + 1.00)| / r_peak × 100%。", "FMVSS 126 稳定判据 1：须 ≤ 35%。"),
+    ("swd_yaw_ratio_175", "T0+1.75 s 横摆衰减比", "%", "|r(T0 + 1.75)| / r_peak × 100%。", "FMVSS 126 稳定判据 2：须 ≤ 20%。"),
+    ("swd_lat_disp_107", "1.07 s 侧向位移响应", "m", "|x(t_onset + 1.07) − x(t_onset)|。", "FMVSS 126 响应判据 3：须 ≥ 1.83 m，防止过度干预导致转向迟钝。"),
+    ("swd_pass_flag", "FMVSS 126 三判据通过", "1", "同时满足 1.00 s ≤ 35%、1.75 s ≤ 20% 与 1.07 s ≥ 1.83 m。", "1 表示通过全部三项法规裁决，0 表示未通过。"),
+    ("moose_entry_speed", "走廊入口车速", "km/h", "进入 ISO 3888-2 第 1 段起点瞬间的水平车速。", "表征麋鹿测试的起始入弯速度。"),
+    ("moose_exit_speed", "走廊出口车速", "km/h", "驶出 61 m 走廊出口（或仿真结束）瞬间的水平车速。", "反映松油带挡滑行与剧烈侧滑造成的动能损耗。"),
+    ("moose_hit_count", "碰桩总数", "个", "车体 2D OBB 与全部直径 0.30 m 桩桶的唯一干涉计数。", "0 碰桩为通过 ISO 3888-2 的必要条件。"),
+    ("moose_min_clearance", "最小桩桶净空", "m", "全程车体四边与最近桩桶边缘的最小欧氏净距。", "正值越大通过裕度越充裕，负值表示碰桩侵入量。"),
+    ("moose_peak_ay", "峰值侧向加速度", "m/s²", "max|ay(t)|。", "反映紧急避障过程中的侧向极限利用率。"),
+    ("moose_peak_beta", "峰值车身侧偏角", "deg", "max|β(t)|。", "评估麋鹿测试中后轴甩尾风险与姿态可控性。"),
+    ("moose_pass_flag", "ISO 3888-2 通过判定", "1", "完整通过 61 m 走廊且碰桩数为 0。", "1=通过，0=碰桩或未能完整驶出走廊。"),
+    ("chirp_dc_yaw_gain", "低频横摆增益 G_r(0)", "1/s", "≤ 0.45 Hz 频段 |H(f)| = |S_uy / S_uu| 均值。", "反映车辆低频稳态转向灵敏度。"),
+    ("chirp_peak_yaw_gain", "谐振峰值横摆增益", "1/s", "max|H(f)|。", "相对低频增益的放大倍率反映横摆阻尼比大小。"),
+    ("chirp_peak_freq_hz", "横摆谐振峰值频率", "Hz", "argmax_f |H(f)|。", "对应整车偏航固有响应主峰频率。"),
+    ("chirp_bw_3db_hz", "横摆 −3 dB 响应带宽", "Hz", "|H(f)| 跌至 0.707·G_r(0) 的截止频率。", "衡量转向瞬态跟踪的高频响应带宽。"),
+    ("chirp_phase_1hz_deg", "1 Hz 横摆相位角", "deg", "∠H(1.0 Hz)。", "1 Hz 操稳关注频点处的横摆相位滞后。"),
+    ("chirp_mean_coherence", "频带平均相干度 γ²", "1", "γ²(f) = |S_uy|² / (S_uu·S_yy)。", "接近 1 表示扫频区间内线性响应信噪比高。"),
+    ("fishhook_counter_time", "反打触发时刻", "s", "首峰转向后监测侧倾角速度过零触发反打的时刻。", "NHTSA 鱼钩试验的关键动态时序节点。"),
+    ("fishhook_peak_roll", "峰值车身侧倾角", "deg", "max|φ(t)|。", "衡量剧烈反打激励下的车身最大侧倾姿态。"),
+    ("fishhook_peak_ltr", "峰值横向载荷转移率", "1", "max(|LTR_f|, |LTR_r|)。", "接近 1.0 意味着单轴内侧车轮濒临离地。"),
+    ("fishhook_min_side_load", "同侧双轮最小总轮荷", "N", "min(Fz_FL + Fz_RL, Fz_FR + Fz_RR)。", "用于量化抗侧翻安全余量，归零即发生双轮离地。"),
+    ("fishhook_peak_ay", "峰值侧向加速度", "m/s²", "max|ay(t)|。", "反映反打阶段产生的峰值侧向惯性载荷。"),
+    ("fishhook_wheel_lift", "双轮同时离地判定", "1", "同侧前后两轮在同一拍法向载荷同时归零。", "0=未发生双轮离地，1=发生双轮离地侧翻风险。"),
+):
+    METRIC_INFO["metric.std." + _key] = (_title, _unit, "标准工况 / 动力性指标", _formula, _use,
+                                         "src/lab_metrics.py · standard_maneuver_analysis")
 
 
 @dataclass(frozen=True)

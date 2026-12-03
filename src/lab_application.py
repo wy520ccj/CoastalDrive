@@ -18,7 +18,7 @@ from direct.showbase.DirectObject import DirectObject
 from direct.showbase.ShowBase import ShowBase
 from panda3d.core import GraphicsWindow, TextNode, TransparencyAttrib, loadPrcFileData
 
-from lab_experiment import MANEUVERS, LabExperiment, LabOptions
+from lab_experiment import ENGINEERING_PRESETS, MANEUVERS, LabExperiment, LabOptions
 from lab_inputs import MANEUVER_HINTS, LabInputError, active_fields, read_number
 from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, PATH_MANEUVERS
 from lab_metrics import BRAKING_MANEUVERS, NEW_BRAKING_MANEUVERS
@@ -58,14 +58,17 @@ BUTTON = LAB_SURFACE
 DISABLED_FIELD = LAB_FIELD_DISABLED
 DISABLED_INK = LAB_DISABLED_TEXT
 ROAD_CLASSES = ("A", "B", "C", "D")
-FEEDBACK_SOURCES = ("truth", "sensor_ekf")
+FEEDBACK_SOURCES = ("truth", "sensor_ekf", "observer")
+TIRE_MODELS = (None, "pacejka52", "isotropic_circle")
+PLAY_SPEEDS = ("0.25×", "0.5×", "1×", "2×")
 
 
 def control_mode_label(options):
     """根据试验选项字典返回简洁的电子稳定控制短标；缺省键时返回 None。"""
     if not isinstance(options, dict):
         return None
-    suffix = "·EKF" if options.get("feedback_source") == "sensor_ekf" else ""
+    fb = options.get("feedback_source")
+    suffix = "·EKF" if fb == "sensor_ekf" else "·OBS" if fb == "observer" else ""
     if options.get("controller_mode") == "coord_abs_dyc":
         return "ABS–DYC" + suffix
     if "abs_enabled" not in options and "esc_enabled" not in options:
@@ -132,6 +135,7 @@ class VehicleLab(DirectObject):
         self.pointer_pressed = False
         self.entries = {}
         self.field_labels = {}
+        self.field_targets = {}
         self._option_menus = []
         self.hovered_parameter = None
         self.focused_parameter = "speed"
@@ -202,6 +206,7 @@ class VehicleLab(DirectObject):
         self.field_labels[key] = self.text(label, x, z-.010, .032, MUTED, parent=parent)
         target = DirectFrame(parent=parent or self.root, frameColor=(0, 0, 0, 0), relief=None,
                              frameSize=(0, .32, -.032, .032), pos=(x, 0, z), state=DGG.NORMAL)
+        self.field_targets[key] = target
         self.bind_parameter(target, key)
         scale = .034
         pad_x = .28
@@ -342,8 +347,12 @@ class VehicleLab(DirectObject):
             esc_enabled=self.esc_menu.selectedIndex == 1,
             controller_mode="coord_abs_dyc" if coordinated else "native",
             sweep_end_kph=read("sweep_end", defaults.sweep_end_kph),
+            sine_freq_hz=read("sine_freq", defaults.sine_freq_hz),
+            chirp_end_hz=read("chirp_end", defaults.chirp_end_hz),
+            dwell_s=read("dwell", defaults.dwell_s),
             road_class=ROAD_CLASSES[self.road_class_menu.selectedIndex],
-            feedback_source=FEEDBACK_SOURCES[self.feedback_menu.selectedIndex])
+            feedback_source=FEEDBACK_SOURCES[self.feedback_menu.selectedIndex],
+            tire_model=TIRE_MODELS[self.tire_model_menu.selectedIndex])
         if "onset" in available and options.onset >= options.duration:
             raise LabInputError("onset", "输入起始须小于试验时长，否则试验结束前不会施加输入。")
         return options
@@ -365,13 +374,19 @@ class VehicleLab(DirectObject):
             for state in range(entry["numStates"]):
                 entry.guiItem.setTextDef(state, entry.onscreenText.textNode)
             self.field_labels[key].setFg(MUTED if enabled else DISABLED_INK)
+        # 波形参数沿用原有网格中互斥的凸起参数位置。
+        waveform_fields = ("sine_freq", "chirp_end", "dwell")
+        for key in ("bump_height", "bump_length", "bump_distance", *waveform_fields):
+            visible = key in available if key in waveform_fields else mode not in ("sine_with_dwell", "chirp_steer")
+            for node in (self.entries[key], self.field_labels[key], self.field_targets[key]):
+                node.show() if visible else node.hide()
         road_active = mode == "iso_rough_road"
         road_state = DGG.NORMAL if road_active else DGG.DISABLED
         self.road_class_menu["state"] = road_state
         self.road_class_menu["popupMarker_state"] = road_state
         self.road_class_menu["text_fg"] = INK if road_active else DISABLED_INK
         maintains_speed = ((mode in PATH_MANEUVERS and mode not in CIRCLE_BRAKING_MANEUVERS
-                            and mode != "quasi_steady_circle") or mode == "iso_rough_road")
+                            and mode != "quasi_steady_circle") or mode in ("iso_rough_road", "chirp_steer"))
         self.field_labels["speed"].setText("目标车速 km/h" if maintains_speed else "初速 km/h")
         self.field_labels["right_mu"].setText("突变后附着 μ" if mode == "mu_jump_cornering_braking"
                                              else "右侧附着 μ")
@@ -552,12 +567,17 @@ class VehicleLab(DirectObject):
                            ("duration", options.duration), ("steer", options.steering_deg),
                            ("onset", options.onset), ("radius", options.radius_m), ("right_mu", options.right_friction),
                            ("bump_height", options.bump_height_m), ("bump_length", options.bump_length_m),
-                           ("bump_distance", options.bump_distance_m), ("sweep_end", options.sweep_end_kph)):
+                           ("bump_distance", options.bump_distance_m), ("sweep_end", options.sweep_end_kph),
+                           ("sine_freq", options.sine_freq_hz), ("chirp_end", options.chirp_end_hz),
+                           ("dwell", options.dwell_s)):
             self.entries[key].enterText(str(value))
         self.abs_menu.set(0 if options.abs_enabled else 1)
         self.esc_menu.set(2 if options.controller_mode == "coord_abs_dyc" else int(options.esc_enabled))
         self.road_class_menu.set(ROAD_CLASSES.index(options.road_class), fCommand=0)
-        self.feedback_menu.set(FEEDBACK_SOURCES.index(options.feedback_source), fCommand=0)
+        fb = options.feedback_source if options.feedback_source in FEEDBACK_SOURCES else "truth"
+        self.feedback_menu.set(FEEDBACK_SOURCES.index(fb), fCommand=0)
+        tm = options.tire_model if options.tire_model in TIRE_MODELS else None
+        self.tire_model_menu.set(TIRE_MODELS.index(tm), fCommand=0)
         self.entries["cg"].enterText("" if options.cg_height is None else str(options.cg_height))
         self.entries["tire_load"].enterText("" if options.tire_reference_load is None else str(options.tire_reference_load))
         self.refresh_parameter_availability()
@@ -619,11 +639,12 @@ class VehicleLab(DirectObject):
         for key, value in (("speed", options.speed_kph), ("duration", options.duration),
                            ("onset", options.onset)):
             self.entries[key].enterText(str(value))
-        if mode in (*NEW_BRAKING_MANEUVERS, "quasi_steady_circle", "iso_rough_road"):
+        if mode in (*NEW_BRAKING_MANEUVERS, "quasi_steady_circle", "iso_rough_road", *ENGINEERING_PRESETS):
             available = active_fields(mode)
             for key, value in (("mu", options.friction), ("radius", options.radius_m),
                                ("right_mu", options.right_friction), ("steer", options.steering_deg),
-                               ("sweep_end", options.sweep_end_kph)):
+                               ("sweep_end", options.sweep_end_kph), ("sine_freq", options.sine_freq_hz),
+                               ("chirp_end", options.chirp_end_hz), ("dwell", options.dwell_s)):
                 if key in available:
                     self.entries[key].enterText(str(value))
         if mode == "iso_rough_road":
@@ -635,6 +656,8 @@ class VehicleLab(DirectObject):
         design = DESIGN_VEHICLES[self.vehicle_menu.selectedIndex]
         config = self.engineered_config or design.config
         options = LabOptions(vehicle_id=design.id, maneuver=mode, friction=config.road_friction)
+        if mode in ENGINEERING_PRESETS:
+            return replace(options, **ENGINEERING_PRESETS[mode])
         if mode in ("constant_radius", "double_lane_change"):
             return replace(options, speed_kph=60.)
         if mode == "quasi_steady_circle":
@@ -665,9 +688,17 @@ class VehicleLab(DirectObject):
     def select_maneuver_plot(self, mode):
         if mode == "quasi_steady_circle":
             self.set_plot_group("转向响应")
+        elif mode == "full_throttle_accel":
+            self.set_plot_group("动力传动")
+        elif mode == "coastdown":
+            self.set_plot_group("制动响应")
+        elif mode in ("sine_with_dwell", "chirp_steer"):
+            self.set_plot_group("横摆 / 侧向响应")
+        elif mode == "fishhook":
+            self.set_plot_group("车身侧偏 / 侧倾")
         elif mode in ("ride_bump", "iso_rough_road"):
             self.set_plot_group("车身 / 轮心振动")
-        elif mode in PATH_MANEUVERS:
+        elif mode in (*PATH_MANEUVERS, "iso_3888_2"):
             self.set_plot_group("路径跟踪")
         elif mode in BRAKING_MANEUVERS:
             self.set_plot_group("制动响应")
@@ -867,7 +898,8 @@ class VehicleLab(DirectObject):
             self.timeline["range"] = (0, max(duration, 1/120))
             self.timeline["pageSize"] = max(duration, 1/120)
             snapshots = active.snapshots
-            self.scene.trajectory(snapshots)
+            base_snaps = None if self.baseline is None else self.baseline.snapshots
+            self.scene.trajectory(snapshots, base_snaps)
 
     def clear_current_result(self):
         """新试验尚无有效B；A基线仍保留供后续比较。"""
@@ -894,14 +926,17 @@ class VehicleLab(DirectObject):
 
     def set_plot_group(self, selection):
         self.plot_menu.set(self.plot_menu["items"].index(selection), fCommand=0)
-        names = ("制动响应", "转向响应",
-                 "四轮法向载荷", "四轮滑移率", "轮胎力 / 轮速", "路径跟踪", "执行器响应",
+        names = ("制动响应", "转向响应", "横摆 / 侧向响应", "动力传动",
+                 "四轮法向载荷", "四轮滑移率", "四轮制动压力", "轮胎力 / 轮速", "路径跟踪", "执行器响应",
                  "轮胎侧偏角", "附着利用率", "车身侧偏 / 侧倾", "左右载荷转移", "轮胎回正力矩",
                  "质心运动", "车身 / 轮心振动", "悬架行程 / 速度", "轮胎径向压缩",
                  "K&C 外倾 / 转角", "状态估计对比")
         groups = ((("speed",), ("ax",)), (("yaw",), ("steering_request", "steering")),
+                  (("yaw",), ("ay",)),
+                  (("rpm",), ("gear", "engine_throttle")),
                   (("sample_load_fl", "sample_load_fr"), ("sample_load_rl", "sample_load_rr")),
                   (("kappa_fl", "kappa_fr"), ("kappa_rl", "kappa_rr")),
+                  (("pressure_fl", "pressure_fr"), ("pressure_rl", "pressure_rr")),
                   (("fx_fl", "fy_fl"), ("omega_fl", "omega_rl")), (("path_error",), ("speed",)),
                   (("throttle_request", "engine_throttle"), ("brake_request", "pressure_fl")),
                   (("alpha_fl", "alpha_fr"), ("alpha_rl", "alpha_rr")),
@@ -991,6 +1026,14 @@ class VehicleLab(DirectObject):
 
     def set_play_speed(self, selection):
         self.play_speed = {"1×": 1., "0.25×": .25, "0.5×": .5, "2×": 2.}[selection]
+        if hasattr(self, "play_speed_button"):
+            self.play_speed_button["text"] = selection
+
+    def cycle_play_speed(self):
+        current = next((label for label, factor in (("0.25×", .25), ("0.5×", .5), ("1×", 1.), ("2×", 2.))
+                        if abs(self.play_speed - factor) < 1e-6), "1×")
+        next_label = PLAY_SPEEDS[(PLAY_SPEEDS.index(current) + 1) % len(PLAY_SPEEDS)]
+        self.set_play_speed(next_label)
 
     def cycle_camera(self):
         self.scene.camera_mode = (self.scene.camera_mode+1)%3
@@ -1167,9 +1210,16 @@ class VehicleLab(DirectObject):
                     self.show_error("物理求解失败，已停止并保留记录", error)
                 self.show_sample(len(run.samples)-1)
             labels = {"stopped": "制动完成", "time_limit": "时长完成", "collision": "碰撞终止",
-                      "reset": "复位终止", "failed": "求解失败"}
-            self.status.setText(labels[run.reason] if run.done else "已暂停" if run.paused else "离线计算中")
+                      "reset": "复位终止", "failed": "求解失败", "corridor_finished": "已驶出走廊"}
             summary = run.summary()
+            status_text = labels[run.reason] if run.done else "已暂停" if run.paused else "离线计算中"
+            if run.done and run.options.maneuver == "iso_3888_2" and "iso_3888_2_report" in summary:
+                rep = summary["iso_3888_2_report"]
+                status_text = "走廊通过 (0 桩)" if rep["passed"] else f"走廊碰桩 {rep['hit_count']} 个"
+            elif run.done and run.options.maneuver == "fishhook" and "fishhook_report" in summary:
+                rep = summary["fishhook_report"]
+                status_text = "鱼钩双轮离地" if rep.get("two_wheel_lift") else "鱼钩无离地"
+            self.status.setText(status_text)
             self.present_summary(summary)
             if run.done and self.record is None:
                 self.record = LabRecord.from_run(run)

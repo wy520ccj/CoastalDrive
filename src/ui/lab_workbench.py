@@ -117,7 +117,8 @@ def build_workbench(app):
     # ── 左栏下段：曲线切换与工坊入口 ──
     DirectFrame(parent=root, frameColor=BORDER, frameSize=(-1.64, -1.04, -.348, -.344))
     app.text("曲线组", -1.64, -.402, .029, MUTED)
-    app.plot_menu = app.option(["制动响应", "转向响应", "四轮法向载荷", "四轮滑移率", "轮胎力 / 轮速", "路径跟踪", "执行器响应",
+    app.plot_menu = app.option(["制动响应", "转向响应", "横摆 / 侧向响应", "动力传动",
+                               "四轮法向载荷", "四轮滑移率", "四轮制动压力", "轮胎力 / 轮速", "路径跟踪", "执行器响应",
                                "轮胎侧偏角", "附着利用率", "车身侧偏 / 侧倾", "左右载荷转移", "轮胎回正力矩",
                                "质心运动", "车身 / 轮心振动", "悬架行程 / 速度", "轮胎径向压缩",
                                "K&C 外倾 / 转角", "状态估计对比"],
@@ -135,9 +136,10 @@ def build_workbench(app):
     app.model_note.textNode.setWordwrap(38)
     app.cursor_label = app.text("t = 0.000 s", .88, .012, .033, LAB_TEXT, align=TextNode.ARight)
 
-    app.button("暂停", -.75, -.066, .26, app.toggle_pause)
-    app.button("单步", -.46, -.066, .26, app.single_step)
-    app.button("回放", -.17, -.066, .26, app.toggle_playback)
+    app.button("暂停", -.79, -.066, .21, app.toggle_pause)
+    app.button("单步", -.56, -.066, .21, app.single_step)
+    app.button("回放", -.33, -.066, .21, app.toggle_playback)
+    app.play_speed_button = app.button("1×", -.11, -.066, .18, app.cycle_play_speed)
     app.timeline = DirectSlider(parent=root, range=(0, 1), value=0, pageSize=1, scrollSize=0,
         frameSize=(-.38, .38, -.032, .032), frameVisibleScale=(1, .14), frameColor=LAB_TRACK,
         thumb_frameColor=LAB_ACCENT_B, thumb_frameSize=(-.014, .014, -.024, .024),
@@ -221,7 +223,7 @@ def build_workbench(app):
     app.record_menu.hide()
 
     app.advanced_panel = _modal_backdrop(root, 90)
-    _card(app.advanced_panel, "advanced-card", (-1.12, 1.12, -.64, .68), .026)
+    _card(app.advanced_panel, "advanced-card", (-1.12, 1.12, -.74, .68), .026)
     DirectFrame(parent=app.advanced_panel, frameColor=LAB_ACCENT_B, frameSize=(-1.03, -1.02, .548, .604))
     app.text("高级试验参数", -.99, .562, .045, LAB_TEXT, parent=app.advanced_panel, font=app.heading_font)
     app.advanced_reset_button = app.button("重置当前工况", .45, .576, .38, app.reset_parameters,
@@ -238,15 +240,21 @@ def build_workbench(app):
     app.field("bump_height", "凸起高度 m", .01, .06, x=.30, width=.34, parent=app.advanced_panel)
     app.field("bump_length", "凸起长度 m", .9, -.06, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("bump_distance", "凸起距离 m", 6, -.06, x=.30, width=.34, parent=app.advanced_panel)
+    app.field("sine_freq", "正弦频率 Hz", .5, .06, x=.30, width=.34, parent=app.advanced_panel)
+    app.field("chirp_end", "扫频终频 Hz", 3.5, -.06, x=-.98, width=.34, parent=app.advanced_panel)
+    app.field("dwell", "停滞时长 s", .5, -.06, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("sweep_end", "扫点末速 km/h", 90, -.18, x=-.98, width=.34, parent=app.advanced_panel)
     app.button("导入悬架台架数据", .64, -.18, .68, app.open_suspension_bench, parent=app.advanced_panel)
     app.road_class_menu = app.option(["路谱 ISO-A 级", "路谱 ISO-B 级", "路谱 ISO-C 级", "路谱 ISO-D 级"],
                                      -.98, -.31, .68, parent=app.advanced_panel, parameter="road_class")
     app.road_class_menu.set(2, fCommand=0)
-    app.feedback_menu = app.option(["反馈：仿真真值", "反馈：传感器 EKF"],
+    app.feedback_menu = app.option(["反馈：仿真真值", "反馈：传感器 EKF", "反馈：分轮附着观测器"],
                                    .30, -.31, .68, parent=app.advanced_panel, parameter="feedback_source")
     app.feedback_menu.set(0, fCommand=0)
-    app.parameter_hint = app.text("", -.98, -.46, .029, MUTED, parent=app.advanced_panel)
+    app.tire_model_menu = app.option(["轮胎：车型默认", "轮胎：Pacejka 5.2", "轮胎：各向同性正圆"],
+                                     -.98, -.43, .68, parent=app.advanced_panel, parameter="tire_model")
+    app.tire_model_menu.set(0, fCommand=0)
+    app.parameter_hint = app.text("", -.98, -.56, .029, MUTED, parent=app.advanced_panel)
     app.parameter_hint.textNode.setWordwrap(66)
     app.advanced_panel.hide()
 

@@ -68,6 +68,7 @@ VEHICLE_FIELDS = {
     "tire_reference_load": ("N", "轮胎标称参考轮荷；轮胎魔术公式各刚度与载荷幂律的固定参考载荷 Fn0"),
     "lateral_stiffness": ("N/rad", "前轮标称侧偏刚度；标称单轮法向载荷 Fn0 下前轴单轮侧偏刚度 Cy0"),
     "rear_lateral_stiffness": ("N/rad", "后轮标称侧偏刚度；标称单轮法向载荷 Fn0 下后轴单轮侧偏刚度 Cy0"),
+    "tire_model": ("1", "轮胎力模型；选择各向同性摩擦圆或 Pacejka 5.2 联合滑移模型"),
     "tire_shape": ("1", "轮胎魔术公式形状因子；联合滑移魔术公式中的形状参数 C"),
     "tire_curvature": ("1", "轮胎魔术公式曲率因子；联合滑移魔术公式中的峰后曲率参数 E"),
     "slip_speed": ("m/s", "低速滑移正则化尺度；低速工况下滑移率分母的平滑截断速度"),

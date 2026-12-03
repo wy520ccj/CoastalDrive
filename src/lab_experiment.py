@@ -27,13 +27,19 @@ from lab_fast_backend import (
 from lab_inputs import LabInputError, active_fields, validate_number
 from lab_maneuvers import (
     CIRCLE_BRAKING_MANEUVERS,
+    ISO_3888_2_ENTRY_LEAD_M,
     PATH_MANEUVERS,
     SteadyStateCriteria,
     bump_geometry,
+    chirp_steering,
     cruise_gear_for_speed,
+    evaluate_iso_3888_2_cones,
     evaluate_steady_circle_window,
+    iso_3888_2_finish_distance,
+    iso_3888_2_steering,
     path_command,
     path_error,
+    sine_with_dwell_steering,
     steady_circle_step,
     target_speed_mps,
 )
@@ -56,6 +62,12 @@ from vehicle_contacts import read_wheel_contacts
 from vehicle_designs import vehicle_design
 from vehicle_state import FIXED_DT, VehicleCommand
 
+__all__ = [
+    "ENGINEERING_PRESETS", "LAB_DEFAULTS", "LAB_DEFAULT_TIRE_MODEL", "MANEUVERS",
+    "LabExperiment", "LabOptions", "install_bump", "load_coordinated_controller",
+    "run_lab_batch", "run_m2_batch", "snapshot_state_digest",
+]
+
 MANEUVERS = {"braking": "直线制动", "step_steer": "阶跃转向", "circle": "固定转角",
              "sine_steer": "正弦转向", "manual": "执行器输入", "constant_radius": "定圆试验",
              "quasi_steady_circle": "准稳态定圆扫点",
@@ -64,7 +76,30 @@ MANEUVERS = {"braking": "直线制动", "step_steer": "阶跃转向", "circle": 
              "iso_rough_road": "标准等级随机路面",
              "cornering_braking": "定圆弯道制动", "steady_cornering_braking": "稳态定圆弯道制动",
              "step_steer_braking": "阶跃转向同步制动",
-             "mu_jump_cornering_braking": "对接附着弯道制动"}
+             "mu_jump_cornering_braking": "对接附着弯道制动",
+             "full_throttle_accel": "直线全油门加速",
+             "coastdown": "空挡自由滑行",
+             "sine_with_dwell": "正弦停滞 (FMVSS 126)",
+             "iso_3888_2": "紧急双移线 (ISO 3888-2)",
+             "chirp_steer": "正弦扫频频响 (ISO 7401)",
+             "fishhook": "鱼钩抗侧翻 (NHTSA)"}
+
+ENGINEERING_PRESETS = {
+    "full_throttle_accel": {"speed_kph": 0., "duration": 16.},
+    "coastdown": {"speed_kph": 100., "duration": 30.},
+    "sine_with_dwell": {"speed_kph": 80., "steering_deg": 8., "sine_freq_hz": .7, "duration": 5., "friction": .9},
+    "iso_3888_2": {"speed_kph": 65., "duration": 8., "friction": .9},
+    "chirp_steer": {"speed_kph": 80., "steering_deg": 2., "sine_freq_hz": .1, "duration": 16.},
+    "fishhook": {"speed_kph": 80., "steering_deg": 6.5, "duration": 6.5, "friction": .9},
+}
+STEERING_ROBOT_MANEUVERS = ("sine_with_dwell", "fishhook")
+FISHHOOK_INITIAL_RAMP_S = .25
+FISHHOOK_MIN_DWELL_S = .15
+FISHHOOK_MAX_DWELL_S = .85
+FISHHOOK_ROLL_RATE_THRESHOLD_DEGPS = 1.5
+FISHHOOK_ROLL_RATE_FILTER_S = .05
+FISHHOOK_COUNTER_HOLD_S = 3.
+FISHHOOK_RECOVERY_S = .5
 
 MU_JUMP_DISTANCE_M = 10.
 GRAVITY_MPS2 = 9.81
@@ -114,6 +149,9 @@ class LabOptions:
     brake_demand: float = 1.0
     tire_model: str | None = None
     controller_version: str = "v4.0"
+    sine_freq_hz: float = .5
+    chirp_end_hz: float = 3.5
+    dwell_s: float = .5
 
     def __post_init__(self):
         vehicle_design(self.vehicle_id)
@@ -132,7 +170,8 @@ class LabOptions:
                 ("duration", self.duration), ("onset", self.onset),
                 ("bump_height", self.bump_height_m), ("bump_length", self.bump_length_m),
                 ("bump_distance", self.bump_distance_m), ("sweep_end", self.sweep_end_kph),
-                ("brake_demand", self.brake_demand)):
+                ("brake_demand", self.brake_demand), ("sine_freq", self.sine_freq_hz),
+                ("chirp_end", self.chirp_end_hz), ("dwell", self.dwell_s)):
             validate_number(key, value)
         validate_number("steer", self.steering_deg)
         if self.cg_height is not None:
@@ -146,11 +185,11 @@ LAB_DEFAULT_TIRE_MODEL = "pacejka52"
 
 
 def load_coordinated_controller():
-    """从同一暑期项目目录下的课程源码加载，原生模式无需课程依赖。"""
+    """显式调用时兼容旧课程控制器，独立仓库使用内置 D。"""
     homework = Path(__file__).resolve().parents[2] / "汽车理论" / "作业"
     source = homework / "cornering_braking_control" / "src" / "abs_dyc_controller.py"
     if not source.is_file():
-        raise ValueError(f"缺少 ABS–DYC 协调控制器：{source}")
+        return make_course_controller("D", version="v4.0", feedback_source="truth")
     import_root = str(homework)
     added = import_root not in sys.path
     if added:
@@ -180,11 +219,11 @@ class LabExperiment:
             raise ValueError(f"未知求解器后端：{backend!r}，须为 auto / fast_cpp / reference")
         if iso_road_entry not in ("continuous", "reference"):
             raise ValueError(f"未知 ISO 路面引入模式：{iso_road_entry!r}")
-        if controller is None and options.controller_mode == "coord_abs_dyc":
-            controller = load_coordinated_controller()
-        elif controller is None and options.controller_mode in ("course_A", "course_B", "course_C", "course_D"):
+        if controller is None and options.controller_mode in (
+            "coord_abs_dyc", "course_A", "course_B", "course_C", "course_D"
+        ):
             controller = make_course_controller(
-                options.controller_mode[-1],
+                "D" if options.controller_mode == "coord_abs_dyc" else options.controller_mode[-1],
                 version=options.controller_version,
                 feedback_source=options.feedback_source,
             )
@@ -224,6 +263,14 @@ class LabExperiment:
             config = replace(config, tire_model=options.tire_model)
         if runtime_profile == "game":
             config = DrivingMode.GAME.configured_vehicle(base_config=config)
+        self.steering_robot = None
+        if options.maneuver in STEERING_ROBOT_MANEUVERS:
+            self.steering_robot = {
+                "steering_rate": max(config.steering_rate, 160.),
+                "steering_response": max(config.steering_response, 25.),
+                "steering_return": max(config.steering_return, 25.),
+            }
+            config = replace(config, **self.steering_robot)
         self.config = config
         self.nominal_config = config if nominal_config is None else nominal_config
         self.active_tire_model = self.config.tire_model
@@ -266,6 +313,15 @@ class LabExperiment:
                 self.backend = "reference"
         else:
             self.backend = "reference"
+        self._native_gr86_protocol = (
+            self.backend == "fast_cpp" and options.vehicle_id == "gr86-2022-premium-6mt"
+            and options.maneuver in ENGINEERING_PRESETS
+        )
+        if self._native_gr86_protocol and config.tire_substeps == 2:
+            # 两机械子步在现有 Lab DLL 的 GR86 静置落车阶段返回 -3。
+            self.config = config = replace(config, tire_substeps=1)
+            if nominal_config is None:
+                self.nominal_config = config
         self.source_start = model_fingerprint()
         self.runtime_start = runtime_fingerprint()
         self.controller = controller
@@ -282,21 +338,46 @@ class LabExperiment:
         self.braking_distance = 0.
         self.controller_trace = [None]
         self.phase: str | None = None
+        self.fishhook_report: dict | None = None
+        if options.maneuver == "fishhook":
+            self.phase = "approach"
+            amplitude = options.steering_deg
+            limit = self.config.steering_degrees
+            counter = max(-limit, min(limit, -2. * amplitude))
+            self.fishhook_report = {
+                "countersteer_time_s": None,
+                "countersteer_trigger": None,
+                "first_peak_steering_deg": amplitude,
+                "countersteer_target_deg": counter,
+                "min_two_wheel_load_N": None,
+                "two_wheel_lift": False,
+            }
+            self._fishhook_phase_start = options.onset
+            self._fishhook_roll_rate = 0.
+            # 反打沿用首段斜坡的转向速率。
+            self._fishhook_counter_ramp_s = (
+                FISHHOOK_INITIAL_RAMP_S * abs(counter - amplitude) / abs(amplitude)
+                if amplitude else FISHHOOK_INITIAL_RAMP_S
+            )
         self.brake_onset_tick: int | None = None
         self.brake_onset_time: float | None = None
         self.brake_onset_state_sha256: str | None = None
         self.steady_report: dict | None = None
-        self.cruise_gear: int | None = (
-            cruise_gear_for_speed(options.speed_kph / 3.6, config)
-            if options.maneuver == "steady_cornering_braking"
-            else None
-        )
+        self.cruise_gear: int | None = None
+        if options.maneuver in ("steady_cornering_braking", "iso_3888_2", "chirp_steer"):
+            # GR86 原生扫频用较低巡航挡，避免默认挡在负荷反复变化时出现 -3。
+            target_rpm = 4200. if self._native_gr86_protocol and options.maneuver == "chirp_steer" else 3200.
+            self.cruise_gear = cruise_gear_for_speed(options.speed_kph / 3.6, config, target_rpm=target_rpm)
+        self.initial_gear = self.cruise_gear
+        if self._native_gr86_protocol and options.maneuver in ("coastdown", *STEERING_ROBOT_MANEUVERS):
+            # 先同步滚动初值。第一拍仍请求空挡与离合分离，保留真实脱挡瞬态。
+            self.initial_gear = cruise_gear_for_speed(options.speed_kph / 3.6, config)
         self.iso_road_info = None
         if self.backend == "fast_cpp":
             self.experiment = FastLabDrivingExperiment(
                 options,
                 self.config,
-                cruise_gear=self.cruise_gear,
+                cruise_gear=self.initial_gear,
                 reuse_settle=reuse_settle,
                 iso_road_entry=iso_road_entry,
             )
@@ -390,7 +471,9 @@ class LabExperiment:
             initial_estimate = self.observer.observe(initial) if self.observer is not None else None
             self.samples = [sample_signals(initial, self.commands[0], self.start_time,
                                            config=self.config, estimate=initial_estimate, phase=self.phase)]
-            self.samples[0]["path_error"] = path_error(options, initial.player, initial.player)
+            self.samples[0]["path_error"] = path_error(options, initial.player, initial.player, self.config)
+            if self.fishhook_report is not None:
+                self._record_fishhook_load(self.samples[0])
             self.distance = 0.
         except Exception:
             self.experiment.close()
@@ -444,10 +527,82 @@ class LabExperiment:
         self.latest_lab_estimate = self.lab_estimator.step(meas, FIXED_DT)
         return self.latest_lab_estimate
 
+    def _advance_fishhook_phase(self, time):
+        if time < self.options.onset:
+            return
+        prev_rate = self._fishhook_roll_rate
+        if len(self.snapshots) > 1:
+            rate = (self.current.player.roll - self.snapshots[-2].player.roll) / FIXED_DT
+            alpha = FIXED_DT / (FISHHOOK_ROLL_RATE_FILTER_S + FIXED_DT)
+            self._fishhook_roll_rate += alpha * (rate - prev_rate)
+        phase_time = time - self._fishhook_phase_start + 1e-9
+        if self.phase == "approach":
+            self.phase = "ramp_1"
+        if self.phase == "ramp_1" and phase_time >= FISHHOOK_INITIAL_RAMP_S:
+            self.phase = "dwell_for_roll_zero"
+            self._fishhook_phase_start = time
+        elif self.phase == "dwell_for_roll_zero" and phase_time >= FISHHOOK_MIN_DWELL_S:
+            roll_rate = self._fishhook_roll_rate
+            near_zero = abs(roll_rate) <= FISHHOOK_ROLL_RATE_THRESHOLD_DEGPS or prev_rate * roll_rate < 0.
+            if near_zero or phase_time >= FISHHOOK_MAX_DWELL_S:
+                self.phase = "counter_ramp"
+                self._fishhook_phase_start = time
+                self.fishhook_report["countersteer_time_s"] = time
+                self.fishhook_report["countersteer_trigger"] = "roll_rate_zero" if near_zero else "timeout"
+        elif self.phase == "counter_ramp" and phase_time >= self._fishhook_counter_ramp_s:
+            self.phase = "counter_hold"
+            self._fishhook_phase_start = time
+        elif self.phase == "counter_hold" and phase_time >= FISHHOOK_COUNTER_HOLD_S:
+            self.phase = "recovery"
+            self._fishhook_phase_start = time
+
+    def _record_fishhook_load(self, row):
+        # 同侧前后轮必须在同一拍卸载。
+        report = self.fishhook_report
+        for front, rear in (("fl", "rl"), ("fr", "rr")):
+            front_n, rear_n = row[f"sample_load_{front}"], row[f"sample_load_{rear}"]
+            side_load = front_n + rear_n
+            minimum = report["min_two_wheel_load_N"]
+            report["min_two_wheel_load_N"] = side_load if minimum is None else min(minimum, side_load)
+            report["two_wheel_lift"] |= front_n <= 0. and rear_n <= 0.
+
+    def _fishhook_steering(self, time):
+        elapsed = time - self._fishhook_phase_start
+        initial = self.fishhook_report["first_peak_steering_deg"]
+        counter = self.fishhook_report["countersteer_target_deg"]
+        if self.phase == "ramp_1":
+            return initial * min(1., max(0., elapsed / FISHHOOK_INITIAL_RAMP_S))
+        if self.phase == "dwell_for_roll_zero":
+            return initial
+        if self.phase == "counter_ramp":
+            fraction = min(1., elapsed / self._fishhook_counter_ramp_s)
+            return initial + (counter - initial) * fraction
+        if self.phase == "counter_hold":
+            return counter
+        if self.phase == "recovery":
+            fraction = min(1., elapsed / FISHHOOK_RECOVERY_S)
+            return counter * (1. - fraction*fraction*(3. - 2.*fraction))
+        return 0.
+
     def command_at(self, time):
         options = self.options
         if options.maneuver == "manual":
             return self.manual_command
+        if options.maneuver == "full_throttle_accel":
+            return VehicleCommand(throttle=1., direction=1)
+        if options.maneuver == "coastdown":
+            return VehicleCommand(gear=0, clutch=0.)
+        if options.maneuver == "sine_with_dwell":
+            return VehicleCommand(steering=sine_with_dwell_steering(time, options), gear=0, clutch=0.)
+        if options.maneuver == "fishhook":
+            return VehicleCommand(steering=self._fishhook_steering(time), gear=0, clutch=0.)
+        if options.maneuver == "iso_3888_2":
+            initial = self.snapshots[0].player
+            state = self.current.player
+            if state.position[1] - initial.position[1] >= ISO_3888_2_ENTRY_LEAD_M:
+                steering = iso_3888_2_steering(state, initial, self.config)
+                return VehicleCommand(steering=steering, direction=1, gear=self.cruise_gear, clutch=1.)
+            return self._cruise_command(0.)
         if options.maneuver=="ride_bump":
             return VehicleCommand(gear=0,clutch=0.)
         if options.maneuver=="ride_braking":
@@ -474,10 +629,9 @@ class LabExperiment:
             return path_command(options, self.current.player, self.snapshots[0].player,
                                 self.config, self.speed_integral, target_speed_mps(options, time))
         if options.maneuver == "iso_rough_road":
-            error = options.speed_kph / 3.6 - self.current.player.speed
-            throttle = max(0., min(1., .12 + .20 * error + self.speed_integral))
-            brake = max(0., min(1., -.12 * error)) if error < -1. else 0.
-            return VehicleCommand(steering=0., throttle=throttle, brake=brake, direction=1)
+            return self._cruise_command(0.)
+        if options.maneuver == "chirp_steer":
+            return self._cruise_command(chirp_steering(time, options))
         steering, brake = 0., 0.
         if options.maneuver in ("braking", "split_braking"):
             brake = options.brake_demand
@@ -486,8 +640,15 @@ class LabExperiment:
             if options.maneuver == "step_steer_braking":
                 brake = options.brake_demand
             elif options.maneuver == "sine_steer":
-                steering *= math.sin(2*math.pi*.5*(time-options.onset))
+                steering *= math.sin(2*math.pi*options.sine_freq_hz*(time-options.onset))
         return VehicleCommand(steering=steering, brake=brake, gear=0, clutch=0.)
+
+    def _cruise_command(self, steering):
+        error = self.options.speed_kph / 3.6 - self.current.player.speed
+        throttle = max(0., min(1., .12 + .20 * error + self.speed_integral))
+        brake = max(0., min(1., -.12 * error)) if error < -1. else 0.
+        return VehicleCommand(steering=steering, throttle=throttle, brake=brake, direction=1,
+                              gear=self.cruise_gear, clutch=1. if self.cruise_gear is not None else None)
 
     def step(self, command=None):
         """单步不受暂停按钮影响；每次严格完成一个外层机械拍。"""
@@ -498,6 +659,8 @@ class LabExperiment:
         is_steady_cb = maneuver == "steady_cornering_braking"
         after_onset = (self.phase in ("brake_latch", "braking")) if is_steady_cb else (elapsed >= self.options.onset)
         previous = self.current
+        if maneuver == "fishhook":
+            self._advance_fishhook_phase(elapsed)
         if is_steady_cb and self.phase == "brake_latch":
             self.phase = "braking"
         if not is_steady_cb and maneuver in CIRCLE_BRAKING_MANEUVERS and after_onset and self.latched_steering is None:
@@ -512,7 +675,9 @@ class LabExperiment:
                 if maneuver in PATH_MANEUVERS and maneuver not in CIRCLE_BRAKING_MANEUVERS:
                     error = target_speed_mps(self.options, elapsed) - self.current.player.speed
                     self.speed_integral = max(-.1, min(.4, self.speed_integral+.08*error*FIXED_DT))
-                elif maneuver == "iso_rough_road":
+                elif (maneuver in ("iso_rough_road", "chirp_steer")
+                      or (maneuver == "iso_3888_2" and
+                          previous.player.position[1] - self.snapshots[0].player.position[1] < ISO_3888_2_ENTRY_LEAD_M)):
                     error = self.options.speed_kph/3.6 - self.current.player.speed
                     self.speed_integral = max(-.1, min(.4, self.speed_integral+.08*error*FIXED_DT))
                 command = self.command_at(elapsed)
@@ -548,8 +713,10 @@ class LabExperiment:
         step_phase = self.phase
         sample = sample_signals(state, command, self.start_time,
                                 config=self.config, estimate=estimate, phase=step_phase)
-        sample["path_error"] = path_error(self.options, state.player, self.snapshots[0].player)
+        sample["path_error"] = path_error(self.options, state.player, self.snapshots[0].player, self.config)
         self.samples.append(sample)
+        if self.fishhook_report is not None:
+            self._record_fishhook_load(sample)
         if self.controller is not None:
             if estimate is not None and telemetry is not None:
                 telemetry.setdefault("est_vx_mps", estimate.vx_mps)
@@ -604,6 +771,11 @@ class LabExperiment:
             self.reason = "collision"
         elif "player_reset" in state.events:
             self.reason = "reset"
+        elif (maneuver == "iso_3888_2" and
+              state.player.position[1] - self.snapshots[0].player.position[1] >= iso_3888_2_finish_distance(self.config)):
+            self.reason = "corridor_finished"
+        elif maneuver == "coastdown" and math.hypot(*state.player.velocity[:2]) < .5:
+            self.reason = "stopped"
         elif stop_check:
             velocity = (cg_motion(state.player)[1] if maneuver in DELAYED_BRAKING_MANEUVERS
                         else state.player.velocity)
@@ -672,6 +844,18 @@ class LabExperiment:
             summary["brake_onset_time_s"] = self.brake_onset_time
             summary["brake_onset_state_sha256"] = self.brake_onset_state_sha256
             summary["steady_report"] = self.steady_report
+        if self.steering_robot is not None:
+            summary["steering_robot"] = dict(self.steering_robot)
+        if self._native_gr86_protocol:
+            summary["native_initialization"] = {
+                "tire_substeps": self.config.tire_substeps,
+                "initial_gear": self.snapshots[0].player.gear,
+            }
+        if self.options.maneuver == "iso_3888_2":
+            summary["iso_3888_2_report"] = evaluate_iso_3888_2_cones(self.snapshots, self.config)
+        if self.fishhook_report is not None:
+            summary["phase"] = self.phase
+            summary["fishhook_report"] = dict(self.fishhook_report)
         return summary
 
     def close(self):

@@ -6,7 +6,7 @@ from itertools import pairwise
 from statistics import mean
 
 from iso_ride import rough_road_ride_analysis
-from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS
+from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, evaluate_iso_3888_2_cones
 from theory_baselines import (
     braking_curves,
     constant_speed_fuel_curve,
@@ -311,6 +311,7 @@ def engineering_analysis(rows, snapshots, options, reason, *, config=None):
         "ride": ride_analysis(rows, snapshots, options, reason),
         "iso_ride": iso_ride_analysis(snapshots, options, reason, resolved_config),
         "theory": theory_analysis(motion_rows, options, reason, resolved_config),
+        "standard": standard_maneuver_analysis(motion_rows, snapshots, options, reason, resolved_config),
         "braking_phase": braking_phase_metrics(motion_rows, snapshots, options, reason),
     }
 
@@ -722,3 +723,383 @@ def ride_analysis(rows, snapshots, options, reason):
              "左前轮法向载荷相对初始静载的均方根波动比")
     return {"metrics":[metric(key,label,unit,float(value) if value is not None else None,note,window)
                        for (key,label,unit),value,note in zip(definitions,values,notes,strict=True)]}
+
+
+STANDARD_MANEUVERS = (
+    "full_throttle_accel",
+    "coastdown",
+    "sine_with_dwell",
+    "iso_3888_2",
+    "chirp_steer",
+    "fishhook",
+)
+
+
+def _interp_at_time(rows, target_time: float, key: str) -> float | None:
+    if not rows or target_time < float(rows[0]["time"]) - 1e-9 or target_time > float(rows[-1]["time"]) + 1e-9:
+        return None
+    for idx in range(len(rows) - 1):
+        t0, t1 = float(rows[idx]["time"]), float(rows[idx + 1]["time"])
+        if t0 - 1e-12 <= target_time <= t1 + 1e-12:
+            v0, v1 = rows[idx].get(key), rows[idx + 1].get(key)
+            if v0 is None or v1 is None:
+                return None
+            if abs(t1 - t0) <= 1e-12:
+                return float(v0)
+            frac = max(0.0, min(1.0, (target_time - t0) / (t1 - t0)))
+            return float(v0) + frac * (float(v1) - float(v0))
+    val = rows[-1].get(key)
+    return None if val is None else float(val)
+
+
+def _crossing_time(times: list[float], values: list[float], threshold: float) -> float | None:
+    if not values or values[0] >= threshold:
+        return None
+    for idx in range(1, len(values)):
+        if values[idx] >= threshold > values[idx - 1]:
+            span = values[idx] - values[idx - 1]
+            frac = 0.0 if span <= 1e-12 else (threshold - values[idx - 1]) / span
+            return times[idx - 1] + frac * (times[idx] - times[idx - 1])
+    return None
+
+
+def _analyze_accel(rows, snapshots, config):
+    times = [float(r["time"]) for r in rows]
+    speeds_kph = [float(r["horizontal_speed"]) * 3.6 for r in rows]
+    positions = [cg_motion(s.player)[0] for s in snapshots]
+    dists = [0.0]
+    for a, b in pairwise(positions):
+        dists.append(dists[-1] + math.dist(a[:2], b[:2]))
+
+    t0 = times[0]
+    t60 = _crossing_time(times, speeds_kph, 60.0)
+    t100 = _crossing_time(times, speeds_kph, 100.0)
+    t400 = _crossing_time(times, dists, 400.0)
+    v400 = _interp_at_time(rows, t400, "horizontal_speed") * 3.6 if t400 is not None else None
+    peak_ax = max((float(r["ax"]) for r in rows[1:]), default=None)
+    final_kph = speeds_kph[-1] if speeds_kph else None
+
+    pb = power_balance_curves(config)
+    theo_100 = _finite(pb.get("time_0_100_s"))
+    delta_100 = (t100 - t0) - theo_100 if (t100 is not None and theo_100 is not None) else None
+
+    items = [
+        metric("std.accel_0_60", "0–60 km/h 加速时间", "s", None if t60 is None else t60 - t0,
+               "水平车速由初态线性插值达到 60 km/h 的实算用时"),
+        metric("std.accel_0_100", "0–100 km/h 加速时间", "s", None if t100 is None else t100 - t0,
+               "水平车速由初态线性插值达到 100 km/h 的实算用时"),
+        metric("std.accel_400m_time", "0–400 m 冲刺时间", "s", None if t400 is None else t400 - t0,
+               "水平行驶路径累计达到 400 m 的实算用时"),
+        metric("std.accel_400m_speed", "400 m 冲线车速", "km/h", v400,
+               "通过 400 m 终点瞬间的水平车速"),
+        metric("std.accel_peak_ax", "峰值纵向加速度", "m/s²", _finite(peak_ax),
+               "加速全程纵向加速度最大值"),
+        metric("std.accel_final_speed", "试验末速", "km/h", _finite(final_kph),
+               "仿真结束瞬间的水平车速"),
+        metric("std.accel_theory_delta", "实算−理论 0–100 偏差", "s", _finite(delta_100),
+               f"相对《汽车理论》理想换挡解析值（{theo_100:.2f} s）的差值" if theo_100 is not None else "缺少理论 0–100 基准"),
+    ]
+    verdict = "DONE" if t100 is not None else "PARTIAL"
+    notes = (
+        f"直线全油门加速完成：0–100 km/h={t100 - t0:.2f} s" if t100 is not None
+        else f"未在当前时长内达到 100 km/h（末速 {final_kph:.1f} km/h）"
+    )
+    return {"metrics": items, "verdict": verdict, "notes": notes}
+
+
+def _analyze_coastdown(rows, config):
+    import numpy as np
+
+    times = np.array([float(r["time"]) for r in rows], dtype=np.float64)
+    speeds = np.array([float(r["horizontal_speed"]) for r in rows], dtype=np.float64)
+    start_kph = float(speeds[0] * 3.6) if speeds.size else None
+    end_kph = float(speeds[-1] * 3.6) if speeds.size else None
+
+    crr_est = cda_est = fit_r2 = crr_err = cda_err = None
+    if speeds.size >= 40:
+        decel = -np.gradient(speeds, times)
+        mask = (times >= times[0] + 0.35) & (speeds >= 3.0) & np.isfinite(decel)
+        v_fit = speeds[mask]
+        d_fit = decel[mask]
+        if v_fit.size >= 20 and float(np.ptp(v_fit)) > 0.8:
+            design = np.column_stack([np.ones_like(v_fit), v_fit * v_fit])
+            coeffs, *_ = np.linalg.lstsq(design, d_fit, rcond=None)
+            c0, c2 = float(coeffs[0]), float(coeffs[1])
+            pred = design @ coeffs
+            ss_res = float(np.sum((d_fit - pred) ** 2))
+            ss_tot = float(np.sum((d_fit - np.mean(d_fit)) ** 2))
+            fit_r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else None
+            crr_est = c0 / 9.81
+            cda_est = c2 * 2.0 * float(config.mass) / max(float(config.air_density), 1e-6)
+            if float(config.rolling_coefficient) > 1e-9:
+                crr_err = (crr_est - float(config.rolling_coefficient)) / float(config.rolling_coefficient) * 100.0
+            cfg_cda = float(config.drag_coefficient) * float(config.frontal_area)
+            if cfg_cda > 1e-9:
+                cda_err = (cda_est - cfg_cda) / cfg_cda * 100.0
+
+    items = [
+        metric("std.coast_start_speed", "滑行初速", "km/h", _finite(start_kph), "空挡滑行起始瞬时车速"),
+        metric("std.coast_end_speed", "滑行末速", "km/h", _finite(end_kph), "空挡滑行结束瞬时车速"),
+        metric("std.coast_crr_est", "辨识等效滚阻系数 f̂", "1", _finite(crr_est),
+               "由 −dv/dt = g·f̂ + (ρ·CdA/(2m))·v² 最小二乘反演（跳过前 0.35 s 脱挡瞬态）"),
+        metric("std.coast_cda_est", "辨识等效风阻面积 CdA", "m²", _finite(cda_est),
+               "滑行阻力二次项系数反演的等效空气阻力面积"),
+        metric("std.coast_fit_r2", "滑行阻力拟合优度 R²", "1", _finite(fit_r2), "实算滑行减速度与二次阻力模型拟合优度"),
+        metric("std.coast_crr_err_pct", "滚阻辨识相对误差", "%", _finite(crr_err),
+               f"相对配置 rolling_coefficient={config.rolling_coefficient:.5f} 的偏差"),
+        metric("std.coast_cda_err_pct", "风阻辨识相对误差", "%", _finite(cda_err),
+               f"相对配置 Cd·A={config.drag_coefficient * config.frontal_area:.4f} m² 的偏差"),
+    ]
+    verdict = "DONE" if (fit_r2 is not None and fit_r2 >= 0.90) else "PARTIAL"
+    notes = (
+        f"滑行阻力反演完成：f̂={crr_est:.5f}，CdA={cda_est:.3f} m²，R²={fit_r2:.4f}。"
+        if crr_est is not None and cda_est is not None and fit_r2 is not None
+        else "滑行车速跨度或有效样本不足，未能完成二次阻力反演。"
+    )
+    return {"metrics": items, "verdict": verdict, "notes": notes}
+
+
+def _analyze_sine_with_dwell(rows, options):
+    onset = float(options.get("onset", 0.5))
+    freq = float(options.get("sine_freq_hz", 0.7))
+    dwell = float(options.get("dwell_s", 0.5))
+    cos_t0 = onset + 1.0 / max(freq, 1e-6) + dwell
+
+    peak_window = [abs(float(r["yaw"])) for r in rows if onset <= float(r["time"]) <= cos_t0 + 0.25]
+    peak_yaw = max(peak_window) if peak_window else None
+    yaw_100 = _interp_at_time(rows, cos_t0 + 1.00, "yaw")
+    yaw_175 = _interp_at_time(rows, cos_t0 + 1.75, "yaw")
+    ratio_100 = (abs(yaw_100) / peak_yaw * 100.0) if (yaw_100 is not None and peak_yaw and peak_yaw > 1e-6) else None
+    ratio_175 = (abs(yaw_175) / peak_yaw * 100.0) if (yaw_175 is not None and peak_yaw and peak_yaw > 1e-6) else None
+
+    x_start = _interp_at_time(rows, onset, "pos_x")
+    x_107 = _interp_at_time(rows, onset + 1.07, "pos_x")
+    lat_disp_107 = abs(x_107 - x_start) if (x_start is not None and x_107 is not None) else None
+
+    checks = []
+    if ratio_100 is not None:
+        checks.append(ratio_100 <= 35.0)
+    if ratio_175 is not None:
+        checks.append(ratio_175 <= 20.0)
+    if lat_disp_107 is not None:
+        checks.append(lat_disp_107 >= 1.83)
+    if len(checks) == 3:
+        verdict = "PASS" if all(checks) else "FAIL"
+    else:
+        verdict = "INCOMPLETE"
+
+    items = [
+        metric("std.swd_cos_time", "转向结束时刻 T0", "s", _finite(cos_t0),
+               "T0 = onset + 1/f + dwell（Completion of Steer）"),
+        metric("std.swd_peak_yaw", "峰值横摆角速度", "rad/s", _finite(peak_yaw),
+               "转向激励窗内横摆角速度绝对峰值"),
+        metric("std.swd_yaw_ratio_100", "T0+1.00 s 横摆衰减比", "%", _finite(ratio_100),
+               "FMVSS 126 / UN R140 稳定判据 1：须 ≤ 35%"),
+        metric("std.swd_yaw_ratio_175", "T0+1.75 s 横摆衰减比", "%", _finite(ratio_175),
+               "FMVSS 126 / UN R140 稳定判据 2：须 ≤ 20%"),
+        metric("std.swd_lat_disp_107", "1.07 s 侧向位移响应", "m", _finite(lat_disp_107),
+               "FMVSS 126 / UN R140 响应判据 3：转向起始后 1.07 s 须 ≥ 1.83 m"),
+        metric("std.swd_pass_flag", "FMVSS 126 三判据通过", "1", 1.0 if verdict == "PASS" else (0.0 if verdict == "FAIL" else None),
+               f"综合裁决：{verdict}（1=三项全通，0=未通过）"),
+    ]
+    notes = (
+        f"FMVSS 126 / UN R140 裁决：{verdict}（T0={cos_t0:.2f} s，"
+        + (f"1.00 s={ratio_100:.1f}%、" if ratio_100 is not None else "1.00 s=缺失、")
+        + (f"1.75 s={ratio_175:.1f}%、" if ratio_175 is not None else "1.75 s=缺失、")
+        + (f"1.07 s 位移={lat_disp_107:.2f} m）。" if lat_disp_107 is not None else "1.07 s 位移=缺失）。")
+    )
+    return {"metrics": items, "verdict": verdict, "notes": notes}
+
+
+def _analyze_iso_3888_2(rows, snapshots, config):
+    report = evaluate_iso_3888_2_cones(snapshots, config)
+    peak_ay = max((abs(float(r["ay"])) for r in rows), default=None)
+    betas = [abs(float(r["beta"])) for r in rows if r.get("beta") is not None]
+    peak_beta = max(betas) if betas else None
+    verdict = "PASS" if report["passed"] else "FAIL"
+
+    items = [
+        metric("std.moose_entry_speed", "走廊入口车速", "km/h", _finite(report["entry_speed_kph"]),
+               "进入 Section 1 起点瞬间的车速"),
+        metric("std.moose_exit_speed", "走廊出口车速", "km/h", _finite(report["exit_speed_kph"]),
+               "通过 61 m 走廊出口（或仿真末态）车速"),
+        metric("std.moose_hit_count", "碰桩总数", "个", float(report["hit_count"]),
+               "车体 2D 外廓与直径 0.30 m 桩桶发生干涉的唯一桩桶计数"),
+        metric("std.moose_min_clearance", "最小桩桶净空", "m", _finite(report["min_clearance_m"]),
+               "全程车体 OBB 与全部桩桶边缘最小净距（<0 表示侵入桩桶）"),
+        metric("std.moose_peak_ay", "峰值侧向加速度", "m/s²", _finite(peak_ay), "走廊全程最大侧向加速度"),
+        metric("std.moose_peak_beta", "峰值车身侧偏角", "deg", _finite(peak_beta), "走廊全程最大车身侧偏角"),
+        metric("std.moose_pass_flag", "ISO 3888-2 通过判定", "1", 1.0 if report["passed"] else 0.0,
+               f"综合裁决：{verdict}（须完整通过 61 m 走廊且 0 碰桩）"),
+    ]
+    notes = (
+        f"ISO 3888-2 紧急双移线裁决：{verdict}；入口 {report['entry_speed_kph'] or 0:.1f} km/h，"
+        f"碰桩 {report['hit_count']} 个，最小净空 {report['min_clearance_m']:.3f} m。"
+    )
+    return {"metrics": items, "verdict": verdict, "notes": notes, "corridor_report": report}
+
+
+def _analyze_chirp_steer(rows, options):
+    import numpy as np
+
+    onset = float(options.get("onset", 0.5))
+    f0 = float(options.get("sine_freq_hz", 0.1))
+    f1 = float(options.get("chirp_end_hz", 3.5))
+    seg = [r for r in rows if float(r["time"]) >= onset - 1e-9]
+
+    dc_gain = peak_gain = peak_freq = bw_3db = phase_1hz = mean_coh = None
+    bode_data = {"freq_hz": [], "yaw_gain": [], "yaw_phase_deg": [], "coherence": []}
+
+    if len(seg) >= 64:
+        dt = float(seg[1]["time"]) - float(seg[0]["time"])
+        fs = 1.0 / max(dt, 1e-6)
+        # 右转为正统一符号：输入实际中心前轮转角 (rad)，输出右正横摆角速度 (-yaw)
+        u = np.array([math.radians(float(r["steering"])) for r in seg], dtype=np.float64)
+        y = np.array([-float(r["yaw"]) for r in seg], dtype=np.float64)
+        u = u - np.mean(u)
+        y = y - np.mean(y)
+        n = u.size
+        win = np.hanning(n)
+        uf = np.fft.rfft(u * win)
+        yf = np.fft.rfft(y * win)
+        freqs = np.fft.rfftfreq(n, d=dt)
+
+        # 使用 5 点局部频率平滑估计互功率谱与自功率谱，获得稳健 FRF 与相干度
+        s_uu = np.abs(uf) ** 2
+        s_yy = np.abs(yf) ** 2
+        s_uy = np.conj(uf) * yf
+        kernel = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float64)
+        s_uu_s = np.convolve(s_uu, kernel, mode="same")
+        s_yy_s = np.convolve(s_yy, kernel, mode="same")
+        s_uy_s = np.convolve(s_uy.real, kernel, mode="same") + 1j * np.convolve(s_uy.imag, kernel, mode="same")
+
+        band = (freqs >= max(0.15, f0)) & (freqs <= min(f1, 0.4 * fs)) & (s_uu_s > 1e-12)
+        if np.count_nonzero(band) >= 4:
+            fb = freqs[band]
+            h_f = s_uy_s[band] / s_uu_s[band]
+            mag = np.abs(h_f)
+            phase_deg = np.degrees(np.unwrap(np.angle(h_f)))
+            denom = s_uu_s[band] * s_yy_s[band]
+            coh = np.where(denom > 1e-18, np.clip((np.abs(s_uy_s[band]) ** 2) / denom, 0.0, 1.0), 0.0)
+
+            low_mask = fb <= max(fb[0] + 0.25, 0.45)
+            dc_gain = float(np.mean(mag[low_mask])) if np.any(low_mask) else float(mag[0])
+            p_idx = int(np.argmax(mag))
+            peak_gain = float(mag[p_idx])
+            peak_freq = float(fb[p_idx])
+            mean_coh = float(np.mean(coh))
+
+            thresh = dc_gain * (10.0 ** (-3.0 / 20.0))
+            below = np.flatnonzero((fb >= peak_freq) & (mag <= thresh))
+            if below.size:
+                bw_3db = float(fb[below[0]])
+            elif fb.size:
+                bw_3db = float(fb[-1])
+
+            if fb[0] <= 1.0 <= fb[-1]:
+                phase_1hz = float(np.interp(1.0, fb, phase_deg))
+
+            bode_data = {
+                "freq_hz": [round(float(v), 4) for v in fb],
+                "yaw_gain": [round(float(v), 4) for v in mag],
+                "yaw_phase_deg": [round(float(v), 3) for v in phase_deg],
+                "coherence": [round(float(v), 4) for v in coh],
+            }
+
+    items = [
+        metric("std.chirp_dc_yaw_gain", "低频横摆增益 G_r(0)", "1/s", _finite(dc_gain),
+               "扫频低频段（≤0.45 Hz）横摆角速度/前轮转角幅频增益"),
+        metric("std.chirp_peak_yaw_gain", "谐振峰值横摆增益", "1/s", _finite(peak_gain),
+               "扫频有效频带内横摆增益最大值"),
+        metric("std.chirp_peak_freq_hz", "横摆谐振峰值频率", "Hz", _finite(peak_freq),
+               "横摆幅频响应达到峰值对应的激励频率"),
+        metric("std.chirp_bw_3db_hz", "横摆 −3 dB 响应带宽", "Hz", _finite(bw_3db),
+               "横摆增益跌至低频增益 0.707 倍对应的截止频率"),
+        metric("std.chirp_phase_1hz_deg", "1 Hz 横摆相位角", "deg", _finite(phase_1hz),
+               "1.0 Hz 激励处横摆角速度相对前轮转角的相位滞后"),
+        metric("std.chirp_mean_coherence", "频带平均相干度 γ²", "1", _finite(mean_coh),
+               "有效扫频带内输入-输出互谱相干度均值（越近 1 线性度越高）"),
+    ]
+    verdict = "DONE" if (dc_gain is not None and mean_coh is not None and mean_coh >= 0.75) else "PARTIAL"
+    notes = (
+        f"ISO 7401 扫频频响辨识完成：低频增益={dc_gain:.2f} 1/s，峰值={peak_gain:.2f}@{peak_freq:.2f} Hz，"
+        f"−3 dB 带宽={bw_3db:.2f} Hz，平均相干度 γ²={mean_coh:.3f}。"
+        if dc_gain is not None and peak_gain is not None and peak_freq is not None and bw_3db is not None and mean_coh is not None
+        else "扫频有效激励点不足，未能完整辨识频响曲线。"
+    )
+    return {"metrics": items, "verdict": verdict, "notes": notes, "bode": bode_data}
+
+
+def _analyze_fishhook(rows, snapshots):
+    counter_time = next((float(r["time"]) for r in rows if r.get("phase") == "counter_ramp"), None)
+    peak_roll = max((abs(float(r["roll"])) for r in rows), default=None)
+    peak_ay = max((abs(float(r["ay"])) for r in rows), default=None)
+    ltr_vals = [
+        max(abs(float(r["ltr_front"])), abs(float(r["ltr_rear"])))
+        for r in rows
+        if r.get("ltr_front") is not None and r.get("ltr_rear") is not None
+    ]
+    peak_ltr = max(ltr_vals) if ltr_vals else None
+
+    min_side_load = None
+    two_wheel_lift = False
+    for snap in snapshots[1:]:
+        loads = [float(c.normal_load) for c in snap.player.wheel_contacts]
+        left_sum = loads[0] + loads[2]
+        right_sum = loads[1] + loads[3]
+        step_min = min(left_sum, right_sum)
+        if min_side_load is None or step_min < min_side_load:
+            min_side_load = step_min
+        if (loads[0] <= 1e-6 and loads[2] <= 1e-6) or (loads[1] <= 1e-6 and loads[3] <= 1e-6):
+            two_wheel_lift = True
+
+    verdict = "LIFT" if two_wheel_lift else "PASS"
+    items = [
+        metric("std.fishhook_counter_time", "反打触发时刻", "s", _finite(counter_time),
+               "首峰转向后监测侧倾角速度过零触发反打的时刻"),
+        metric("std.fishhook_peak_roll", "峰值车身侧倾角", "deg", _finite(peak_roll), "鱼钩全程车身侧倾角绝对峰值"),
+        metric("std.fishhook_peak_ltr", "峰值横向载荷转移率", "1", _finite(peak_ltr),
+               "前后轴最大 |LTR|（1.0 表示单轴内侧车轮完全离地）"),
+        metric("std.fishhook_min_side_load", "同侧双轮最小总轮荷", "N", _finite(min_side_load),
+               "全程 min(Fz_FL+Fz_RL, Fz_FR+Fz_RR)，归零即发生双轮离地"),
+        metric("std.fishhook_peak_ay", "峰值侧向加速度", "m/s²", _finite(peak_ay), "鱼钩全程侧向加速度绝对峰值"),
+        metric("std.fishhook_wheel_lift", "双轮同时离地判定", "1", 1.0 if two_wheel_lift else 0.0,
+               f"综合裁决：{verdict}（0=未双轮离地，1=发生双轮离地）"),
+    ]
+    notes = (
+        f"NHTSA Fishhook 抗侧翻裁决：{verdict}；"
+        + (f"反打时刻 {counter_time:.3f} s，" if counter_time is not None else "")
+        + f"峰值侧倾 {peak_roll or 0:.2f}°，峰值 LTR={peak_ltr or 0:.3f}，同侧最小轮荷 {min_side_load or 0:.0f} N。"
+    )
+    return {"metrics": items, "verdict": verdict, "notes": notes}
+
+
+def standard_maneuver_analysis(rows, snapshots, options, reason, config):
+    """六大工程与国际标准工况专属评价与自动裁决。"""
+    maneuver = options.get("maneuver")
+    if maneuver not in STANDARD_MANEUVERS:
+        return {
+            "metrics": [
+                metric("std.unavailable", "标准工况专属指标", "1", None,
+                       "仅适用于加速、滑行、正弦停滞、ISO 3888-2、扫频频响与鱼钩抗侧翻工况"),
+            ],
+            "verdict": None,
+            "notes": "当前工况不属于六大新增标准评价工况，请查看“操稳 / 制动”或其他对应分组。",
+        }
+    if reason in ("failed", "collision", "reset"):
+        return {
+            "metrics": [metric("std.aborted", "标准工况评价", "1", None, "试验异常终止，无有效标准工况裁决")],
+            "verdict": "ABORTED",
+            "notes": "试验异常终止。",
+        }
+    if maneuver == "full_throttle_accel":
+        return _analyze_accel(rows, snapshots, config)
+    if maneuver == "coastdown":
+        return _analyze_coastdown(rows, config)
+    if maneuver == "sine_with_dwell":
+        return _analyze_sine_with_dwell(rows, options)
+    if maneuver == "iso_3888_2":
+        return _analyze_iso_3888_2(rows, snapshots, config)
+    if maneuver == "chirp_steer":
+        return _analyze_chirp_steer(rows, options)
+    return _analyze_fishhook(rows, snapshots)

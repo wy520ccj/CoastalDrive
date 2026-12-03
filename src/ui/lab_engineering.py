@@ -4,12 +4,12 @@ from direct.gui import DirectGuiGlobals as DGG
 from direct.gui.DirectGui import DirectFrame
 from panda3d.core import TransparencyAttrib
 
-from lab_metrics import engineering_analysis
+from lab_metrics import STANDARD_MANEUVERS, engineering_analysis
 from ui.lab_widgets import BORDER, LAB_ACCENT_A, LAB_CARD, MUTED, rounded_panel
 from vehicle_designs import vehicle_design
 from vehicle_parameters import config_from_document
 
-ENGINEERING_GROUPS = ("操稳 / 制动", "乘坐 / 接地", "ISO 平顺性", "理论—仿真对账")
+ENGINEERING_GROUPS = ("操稳 / 制动", "标准工况 / 动力性", "乘坐 / 接地", "ISO 平顺性", "理论—仿真对账")
 
 
 def _analyze_record(record):
@@ -75,17 +75,21 @@ class EngineeringPanel:
                     group = "ISO 平顺性"
                 elif maneuver == "quasi_steady_circle":
                     group = "理论—仿真对账"
+                elif maneuver in STANDARD_MANEUVERS:
+                    group = "标准工况 / 动力性"
                 else:
                     group = "操稳 / 制动"
             self.group_menu.set(ENGINEERING_GROUPS.index(group), fCommand=0)
             selector = {
                 "操稳 / 制动": lambda data: data["metrics"],
+                "标准工况 / 动力性": lambda data: data["standard"]["metrics"],
                 "乘坐 / 接地": lambda data: data["ride"]["metrics"],
                 "ISO 平顺性": lambda data: data["iso_ride"]["metrics"],
                 "理论—仿真对账": lambda data: data["theory"]["metrics"],
             }[group]
             items = selector(analysis)
             previous_items = selector(old) if old else None
+            previous_map = {item["key"]: item for item in previous_items} if previous_items else None
             from lab_application import control_mode_label
 
             a_tag = control_mode_label(baseline.metadata["summary"]["options"]) if baseline is not None else None
@@ -107,15 +111,24 @@ class EngineeringPanel:
                 item = items[index]
                 unit = "" if item["unit"] == "1" else " " + item["unit"]
                 value = f"{item['value']:.4g}{unit}" if item["value"] is not None else "— 当前工况不适用"
-                if old is not None:
-                    previous = previous_items[index]["value"]
+                if old is not None and previous_map is not None:
+                    prev_entry = previous_map.get(item["key"])
+                    previous = None if prev_entry is None else prev_entry["value"]
                     a = f"{previous:.4g}" if previous is not None else "—"
                     b = f"{item['value']:.4g}" if item["value"] is not None else "—"
                     value = f"A {a}  ·  B {b}{unit}"
                 text.setText(f"{item['label']}\n{value}")
                 self.targets[index].show()
                 self.app.bind_parameter(self.targets[index], "metric."+item["key"])
-            if group == "乘坐 / 接地":
+            if group == "标准工况 / 动力性":
+                std = analysis["standard"]
+                lines = [std["notes"]]
+                if old is not None and old["standard"].get("verdict") is not None:
+                    lines.append(
+                        f"对照 A 裁决：{old['standard']['verdict']}；本次 B 裁决：{std.get('verdict') or '—'}。"
+                    )
+                lines.append("悬停任意指标名称按 F1 可查阅数学定义与判定依据。")
+            elif group == "乘坐 / 接地":
                 lines = ["垂向加速度基于世界 Z 轴簧上质心惯性加速度计算（未加权）。",
                          "统计区间覆盖全部仿真步；对比不同配置时应保持路面几何、初速与时长一致。",
                          "零轮荷采样占比表示离散采样步中四轮法向载荷为零的比例。"]
