@@ -141,12 +141,12 @@ private:
 
         bool differentiate(const UnsprungFixed& fixed, const State& state, const State& base,
                            const UnsprungDetails& details, const double* scale, const double* rows,
-                           bool forward, Matrix& jacobian) {
+                           bool forward, Matrix& jacobian, double eps_factor = 1e-5) {
             PhaseTimer timer(Phase::jacobian);
             AlgebraicJacobian sparse(fixed, geometry, state, base, details, gear_loss_transition);
             State perturbed = state;
             for (int col = 0; col < 34; ++col) {
-                const double epsilon = 1e-5 * scale[col];
+                const double epsilon = eps_factor * scale[col];
                 State high, low;
                 State expected_high, expected_low;
                 const int sides = forward ? 1 : 2;
@@ -264,6 +264,7 @@ inline int JointSolver::solve(const UnsprungFixed& fixed, const MotionConfig& mo
     }
 
     int iteration=0;
+    int fine_diff_stage=0;
     constexpr int max_iterations=50;
     for (;iteration<max_iterations;++iteration) {
         if (iteration==16 && use_updates) {
@@ -278,7 +279,9 @@ inline int JointSolver::solve(const UnsprungFixed& fixed, const MotionConfig& mo
         if (polishing && (!use_updates || !ready || (options.stop_at_tolerance && !options.polish))) break;
         const bool fresh=!ready;
         if(fresh) {
-            if (!step.differentiate(fixed,values,value,details,scale,rows,use_updates,jacobian)) return -1;
+            const bool forward_diff=fine_diff_stage==2 ? true : use_updates;
+            const double eps_factor=fine_diff_stage>0 ? 1e-8 : 1e-5;
+            if (!step.differentiate(fixed,values,value,details,scale,rows,forward_diff,jacobian,eps_factor)) return -1;
             ready=true;
             inv_valid=false;
         }
@@ -400,7 +403,14 @@ inline int JointSolver::solve(const UnsprungFixed& fixed, const MotionConfig& mo
             ready=false;
             inv_valid=false;
             if(!fresh) continue;
-            if(!use_updates) return -3;
+            if(!use_updates) {
+                // 非光滑黏滑拐点（如限滑差速器）被 1e-5 差分跨界时，收窄至 1e-8 局部切线重试；仍严格执行原残差门槛。
+                if(fine_diff_stage<2) {
+                    ++fine_diff_stage;
+                    continue;
+                }
+                return -3;
+            }
             use_updates=0;
         }
     }

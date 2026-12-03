@@ -446,8 +446,18 @@ int Engine::substep(JointSolver& solver,const int* ids,Wheels angles,double dt,b
     JointOutput output;
     result={};
     timer.finish();
-    const int status=solver.solve(f,motion,ids,v.suspension,material,scale.data(),rows.data(),seed,state,jacobian,result,
-                                  {.polish=false},&surface,&output,&inverse_jacobian,&use_inv);
+    int status=solver.solve(f,motion,ids,v.suspension,material,scale.data(),rows.data(),seed,state,jacobian,result,
+                            {.polish=false},&surface,&output,&inverse_jacobian,&use_inv);
+    if(status) {
+        // 仅在首次求解失败时清除陈旧雅可比并启用近零速齿轮损耗连续过渡，保持常态收敛路径逐位不变且残差门槛不放宽。
+        seed_valid=false;
+        inv_valid=false;
+        use_inv=false;
+        result={};
+        const double loss_transition=fabs(f.ratio)*v.tire.static_contact_speed/v.tire.geometry.radius;
+        status=solver.solve(f,motion,ids,v.suspension,material,scale.data(),rows.data(),nullptr,state,jacobian,result,
+                            {.polish=false,.gear_loss_transition=loss_transition},&surface,&output,&inverse_jacobian,&use_inv);
+    }
     if(status) return status;
     PhaseTimer integration(Phase::motion);
     seed_dt=dt;
@@ -543,10 +553,27 @@ int Engine::step(JointSolver& solver,const int* ids,const Command& c,RunSummary&
     const int steps=static_cast<int>(v.tire_substeps);
     const Wheels start{wheels[0].steering,wheels[1].steering,wheels[2].steering,wheels[3].steering};
     timer.finish();
+    const double sub_dt=tick_dt/steps;
+    Wheels prev_angles=start;
     for(int i=0;i<steps;++i) {
         Wheels angles=target;
         if(steps>1) for(int j=0;j<2;++j) angles[j]=start[j]+(target[j]-start[j])*(i+1)/steps;
-        const int status=substep(solver,ids,angles,tick_dt/steps,i>0);
+        int status=substep(solver,ids,angles,sub_dt,i>0);
+        if(status) {
+            // 首次子步仍未收敛时按同一物理方程与严格残差门槛做精确半步细分，不放宽精度、不加虚假阻尼。
+            seed_valid=false;
+            inv_valid=false;
+            Wheels mid_angles=angles;
+            for(int j=0;j<2;++j) mid_angles[j]=.5*(prev_angles[j]+angles[j]);
+            status=substep(solver,ids,mid_angles,.5*sub_dt,i>0);
+            if(!status) {
+                for(int j=0;j<3;++j) {
+                    summary.residual[j]=fmax(summary.residual[j],result.errors[j]);
+                    last_errors[j]=result.errors[j];
+                }
+                status=substep(solver,ids,angles,.5*sub_dt,true);
+            }
+        }
         if(status) {
             std::copy_n(result.errors,3,summary.residual);
             ++summary.solver_failures;
@@ -556,6 +583,7 @@ int Engine::step(JointSolver& solver,const int* ids,const Command& c,RunSummary&
             summary.residual[j]=fmax(summary.residual[j],result.errors[j]);
             last_errors[j]=result.errors[j];
         }
+        prev_angles=angles;
     }
     ++tick;
     observe(solver);

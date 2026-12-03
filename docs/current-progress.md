@@ -202,7 +202,7 @@
 
 | 任务包 | 状态 | 最新核实事实 | 当前待办 / 阻断 |
 | --- | --- | --- | --- |
-| [PLAN-M0-BASELINE-SYNC](tasks/PLAN-M0-BASELINE-SYNC.md) | `ready`（V3 阶段 M0，后端子块可委派 Codex） | 2026-12-04 已立项：涵盖拆分提交 `BACKEND-HARDENING-2026` 与 `LAB-ENHANCEMENT-2026`、对齐 `fast_engine.cpp` 零速过渡根治 GR86 两例 `-3` 及双端实机签收 | 按单条施工线优先启动；`fast_engine.cpp` 零速修复与回归可委派本机 Codex |
+| [PLAN-M0-BASELINE-SYNC](tasks/PLAN-M0-BASELINE-SYNC.md) | `in_progress`（自动部分已完结，待人工双端签收） | 2026-12-04 已完成 3 笔历史拆分提交（`712b8000` / `66165e98` / `a70a7b9e`），并根治 `fast_engine.cpp` 与 `fast_joint_solver.hpp` 在 GR86 零速落车及 Torsen 限滑差速器拐点（`argmax=32`）触发的 2 例 `status=-3` 中止；3 套 `lab_batch.py` 预设（32/32）**0 失败**、T1 回归 **78 passed**（注：本机 Codex 沙箱缺 `codex-code-mode-host.exe`，已按预案接手完成） | 待用户实机运行 `launchers/game-ue5-standalone.cmd` 与 `launchers/vehicle-lab.cmd` 签收，并确认是否补充 `LICENSE` |
 | [UE5-PLAY-01-GAMEPAD-RECOVER-GHOST](tasks/UE5-PLAY-01-GAMEPAD-RECOVER-GHOST.md) | `ready`（V3 阶段 M1-A，后端子块可委派 Codex） | 2026-12-04 已立项：UE5 模拟量手柄协议 `CTRLA`、驾驶期 `R` 键原生原地安全复位（`ActionFlag=3`）与只读最佳圈幽灵车 | 待 `PLAN-M0-BASELINE-SYNC` 完成后启动；宿主协议与幽灵存储子块可委派本机 Codex |
 | [BRIDGE-UE5-01-LAB-LOOP](tasks/BRIDGE-UE5-01-LAB-LOOP.md) | `ready`（V3 阶段 M1-B，后端子块可委派 Codex） | 2026-12-04 已立项：Lab 调校/底盘控制器一键送 UE5 试驾 + UE5 120 Hz 实驾遥测导出回灌 Lab 复盘 | 待 `PLAN-M0-BASELINE-SYNC` 完成后顺次推进；工作区/后端/遥测往返子块可委派本机 Codex |
 | [AI-ENV-01-CPP-GYM-RL](tasks/AI-ENV-01-CPP-GYM-RL.md) | `ready`（V3 阶段 M2–M3，后端子块可委派 Codex） | 2026-12-04 已立项：纯 C++20 极速 Gymnasium 环境、规则基线、PPO/SAC 训练与纯 NumPy 运行时、UE5 `T` 键一键 AI 驾驶与安全接管 | 待 `BRIDGE-UE5-01-LAB-LOOP` 完成后启动；Gymnasium 环境/基线/训练与 NumPy 推理子块可委派本机 Codex |

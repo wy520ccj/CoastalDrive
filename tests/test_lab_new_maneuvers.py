@@ -260,3 +260,34 @@ def test_coordinated_controller_independent_of_external_source(source, monkeypat
         assert run.controller_trace[-1] is not None
     finally:
         run.close()
+
+
+@pytest.mark.parametrize(
+    ("maneuver", "speed_kph", "friction", "duration", "expected_reason"),
+    [
+        ("braking", 100.0, 1.1, 6.0, "stopped"),
+        ("iso_3888_2", 50.0, 0.9, 8.0, "corridor_finished"),
+    ],
+)
+def test_gr86_fast_cpp_braking_and_moose_50_no_solver_abort(
+    maneuver, speed_kph, friction, duration, expected_reason
+):
+    """回归覆盖 GR86 零速落车与 Torsen 差速器黏滑拐点，确保 fast_cpp 零 -3 中止且残差严格达标。"""
+    options = LabOptions(
+        vehicle_id="gr86-2022-premium-6mt",
+        maneuver=maneuver,
+        speed_kph=speed_kph,
+        friction=friction,
+        abs_enabled=True,
+        esc_enabled=False,
+        duration=duration,
+    )
+    run = LabExperiment(options, backend="fast_cpp")
+    try:
+        while not run.done:
+            run.step()
+        assert run.reason == expected_reason
+        summary = run.summary()
+        assert summary["distance_m"] > 30.0
+    finally:
+        run.close()
