@@ -4,8 +4,10 @@
 #include "fast_roads.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 namespace fast_solver {
@@ -160,105 +162,34 @@ public:
 
     void reset(const GameWorldConfig& cfg) {
         cfg_ = cfg;
-        body_ = RigidBody(v_.body);
-        drive_ = Powertrain(v_.powertrain);
-        steering_ = SteeringRack{};
-        brakes_ = Brakes{};
-        traction_ = Traction{};
-        stability_ = Stability{};
-        for (auto& w : wheels_) w = WheelState{};
-        seed_valid_ = inv_valid_ = false;
         tick_ = 0;
         collisions_ = 0;
         last_rail_collision_tick_ = -120;
         last_car_collision_tick_ = -120;
-        impact_count_ = 0;
         solver_substep_count_ = 0;
         solver_fail_count_ = 0;
         half_step_retry_count_ = 0;
         emergency_damped_count_ = 0;
         last_solver_status_ = 0;
-        last_throttle_ = last_brake_ = last_aero_drag_ = last_rolling_drag_ = 0.;
-        last_ax_ = last_ay_ = 0.;
-        observed_yaw_ = observed_beta_ = 0.;
-
-        place_body(cfg_.spawn_x, cfg_.spawn_y, cfg_.spawn_z, cfg_.spawn_heading_deg, cfg_.spawn_pitch_deg);
-        observe();
-        if (cfg_.settle_on_create) {
-            settle_on_road();
-        }
-        tick_ = 0;
-        collisions_ = 0;
-        last_rail_collision_tick_ = -120;
-        last_car_collision_tick_ = -120;
-        impact_count_ = 0;
-        // 保留落车静置阶段若触发的异常兜底计数，避免掩盖出生位数值问题；仅清零行驶子步计数。
-        solver_substep_count_ = 0;
-        previous_velocity_ = body_.linear_vel;
+        reset_player_pose(cfg_);
         init_traffic();
         observe();
     }
 
+    int recover_player(const GameWorldConfig& pose, bool check_traffic) {
+        if (check_traffic && !traffic_.is_recovery_clear(
+                pose.spawn_x, pose.spawn_y, pose.spawn_heading_deg,
+                cfg_.body_half_width, cfg_.body_half_length)) {
+            return 1;
+        }
+        reset_player_pose(pose);
+        observe();
+        return 0;
+    }
+
     int step(const Command& cmd) {
         impact_count_ = 0;
-        const auto k = body_.read_kinematics();
-        double local_v[3];
-        matvec<3, 3, true>(&k.rotation[0][0], body_.linear_vel.data(), local_v);
-        const double speed = local_v[1];
-
-        steering_.advance(cmd.steering, tick_dt, v_.steering);
-        const auto angles = wheel_angles(steering_.angle, v_.steering);
-        Wheels requests = cmd.has_wheel_brakes ? cmd.wheel_brakes
-                                               : Wheels{cmd.brake, cmd.brake, cmd.brake, cmd.brake};
-
-        double driven = 0.;
-        for (int i = 0; i < 4; ++i) driven += v_.powertrain.drive_weights[i] * wheels_[i].omega;
-
-        if (cfg_.tcs_enabled && v_.traction.tcs_enabled) {
-            traction_.advance(v_, wheels_, cmd.throttle, drive_.gear, requests, true);
-        } else {
-            traction_.active = false;
-            traction_.scale = 1.;
-        }
-        stability_.advance(v_, cfg_.esc_enabled != 0, body_, k, wheels_, steering_.angle, requests);
-        brakes_.advance(v_.braking, cfg_.abs_enabled != 0, requests, wheels_, tick_dt);
-        drive_.prepare(speed, driven, cmd, traction_.scale * stability_.scale);
-
-        const int nsub = std::max(1, static_cast<int>(std::llround(v_.tire_substeps)));
-        const double sub_dt = tick_dt / nsub;
-        const int road_ids[1] = {0};
-
-        for (int s = 0; s < nsub; ++s) {
-            ++solver_substep_count_;
-            const RigidBody saved_body = body_;
-            const Powertrain saved_drive = drive_;
-            WheelState saved_wheels[4];
-            std::copy_n(wheels_, 4, saved_wheels);
-
-            int status = substep(road_ids, angles, sub_dt, s > 0);
-            if (status != 0) {
-                ++solver_fail_count_;
-                last_solver_status_ = status;
-                // High-impact transient fallback: split into 2 half-steps without Jacobian seed.
-                ++half_step_retry_count_;
-                body_ = saved_body;
-                drive_ = saved_drive;
-                std::copy_n(saved_wheels, 4, wheels_);
-                seed_valid_ = inv_valid_ = false;
-                int s1 = substep(road_ids, angles, 0.5 * sub_dt, s > 0);
-                int s2 = (s1 == 0) ? substep(road_ids, angles, 0.5 * sub_dt, true) : s1;
-                if (s2 != 0) {
-                    last_solver_status_ = s2;
-                    ++emergency_damped_count_;
-                    // Bounded emergency damping step to guarantee zero game crashes.
-                    body_ = saved_body;
-                    drive_ = saved_drive;
-                    std::copy_n(saved_wheels, 4, wheels_);
-                    emergency_damped_step(sub_dt);
-                }
-            }
-            resolve_guardrails_and_ground();
-        }
+        step_player(cmd, true);
 
         const auto k_after = body_.read_kinematics();
         const Vec3 ref_pos = body_.reference_position(k_after);
@@ -279,6 +210,12 @@ public:
         ++tick_;
         observe();
         return 0;
+    }
+
+    void snapshot_v1(GameSnapshot* out) const {
+        GameSnapshot current;
+        snapshot(current);
+        std::memcpy(out, &current, offsetof(GameSnapshot, wheel_contact_point));
     }
 
     void snapshot(GameSnapshot& out) const {
@@ -331,6 +268,11 @@ public:
         out.road_s = road_s.s;
         out.road_lateral = road_s.lateral;
         out.road_grade = road_s.grade;
+        out.grade_force = -v_.body.mass * gravity * std::sin(road_s.grade * radians);
+        out.engine_torque = engine_torque_;
+        out.clutch_torque = port_torques_[0];
+        out.drive_torque = drive_torque_;
+        out.shift_phase = drive_.phase;
 
         bool all_asphalt = true;
         bool any_abs = false;
@@ -349,6 +291,14 @@ public:
             out.wheel_kappa[i] = std::isfinite(w.kappa) ? w.kappa : 0.;
             out.wheel_alpha[i] = std::isfinite(w.alpha) ? w.alpha : 0.;
             out.wheel_in_contact[i] = w.contact.surface >= 0. ? 1. : 0.;
+            if (w.contact.surface >= 0.) {
+                std::copy_n(w.contact.point, 3, out.wheel_contact_point[i]);
+                std::copy_n(w.contact.normal, 3, out.wheel_contact_normal[i]);
+            } else {
+                std::fill_n(out.wheel_contact_point[i], 3, NAN);
+                std::fill_n(out.wheel_contact_normal[i], 3, NAN);
+            }
+            out.wheel_suspension_force[i] = w.suspension_force;
             out.wheel_asphalt[i] = wheel_asphalt_[i] ? 1. : 0.;
             if (!wheel_asphalt_[i]) all_asphalt = false;
             out.wheel_brake_pressure[i] = brakes_.pressure[i];
@@ -358,7 +308,7 @@ public:
         out.on_asphalt = all_asphalt ? 1 : 0;
         out.abs_active = any_abs ? 1 : 0;
         out.tcs_active = traction_.active ? 1 : 0;
-        out.esc_active = (stability_.scale < 0.999) ? 1 : 0;
+        out.esc_active = esc_active_ ? 1 : 0;
         out.traction_limited = (traction_.active || any_abs) ? 1 : 0;
 
         for (int i = 0; i < impact_count_; ++i) out.impacts[i] = impacts_[i];
@@ -392,7 +342,34 @@ private:
         dst.cubic = buf.cb.data();
     }
 
+    void reset_player_pose(const GameWorldConfig& pose) {
+        body_ = RigidBody(v_.body);
+        drive_ = Powertrain(v_.powertrain);
+        steering_ = SteeringRack{};
+        brakes_ = Brakes{};
+        traction_ = Traction{};
+        stability_ = Stability{};
+        for (auto& w : wheels_) {
+            w = WheelState{};
+            w.radius = v_.tire.geometry.radius;
+        }
+        pending_ = esc_active_ = false;
+        port_torques_.fill(0.);
+        engine_torque_ = drive_torque_ = 0.;
+        seed_valid_ = inv_valid_ = false;
+        impact_count_ = 0;
+        last_throttle_ = last_brake_ = last_aero_drag_ = last_rolling_drag_ = 0.;
+        last_ax_ = last_ay_ = 0.;
+        observed_yaw_ = observed_beta_ = 0.;
+
+        place_body(pose.spawn_x, pose.spawn_y, pose.spawn_z, pose.spawn_heading_deg, pose.spawn_pitch_deg);
+        observe();
+        if (pose.settle_on_create) settle_on_road();
+        previous_velocity_ = body_.linear_vel;
+    }
+
     void place_body(double ref_x, double ref_y, double ref_z, double heading_deg, double pitch_deg) {
+        road_.reset_hints();
         body_.quaternion = quat_from_heading_pitch(heading_deg, pitch_deg);
         double R[3][3];
         body_.rotation(R);
@@ -431,7 +408,13 @@ private:
                 quiet = 0;
             }
         }
-        // Zero residual creeping velocity after settling on hills.
+        hold.brake = 0.;
+        const int release = std::max(1, static_cast<int>(std::ceil(8. * v_.braking.response_time / tick_dt)));
+        for (int i = 0; i < release; ++i) step_player_only(hold);
+        brakes_.pressure.fill(0.);
+
+        // 松刹后清除残余爬行速度。
+        pending_ = false;
         body_.linear_vel = {0., 0., 0.};
         body_.angular_vel = {0., 0., 0.};
         for (int i = 0; i < 4; ++i) {
@@ -446,25 +429,91 @@ private:
     }
 
     void step_player_only(const Command& cmd) {
+        step_player(cmd, false);
+        observe();
+    }
+
+    void step_player(const Command& cmd, bool driving) {
         const auto k = body_.read_kinematics();
         steering_.advance(cmd.steering, tick_dt, v_.steering);
-        const auto angles = wheel_angles(steering_.angle, v_.steering);
-        Wheels requests{cmd.brake, cmd.brake, cmd.brake, cmd.brake};
-        brakes_.advance(v_.braking, false, requests, wheels_, tick_dt);
-        drive_.prepare(0., 0., cmd, 1.);
+        Wheels target = wheel_angles(steering_.angle, v_.steering);
+        Wheels requests = cmd.has_wheel_brakes ? cmd.wheel_brakes
+                                              : Wheels{cmd.brake, cmd.brake, cmd.brake, cmd.brake};
+        if (driving && cfg_.tcs_enabled) {
+            traction_.advance(v_, wheels_, cmd.throttle, drive_.gear, requests, pending_);
+        }
+        const Wheels before_esc = requests;
+        stability_.advance(v_, driving && cfg_.esc_enabled != 0, body_, k, wheels_, steering_.angle, requests);
+        esc_active_ = stability_.scale < 0.999 || requests != before_esc;
+
+        double compression[4], local_v[3];
+        for (int i = 0; i < 4; ++i) compression[i] = k.q[i] + v_.body.unsprung_reference[i];
+        Wheels inclination{};
+        wheel_kinematics(v_.steering, steering_.angle, compression, target, inclination);
+        double driven = 0.;
+        for (int i = 0; i < 4; ++i) {
+            const auto axis = mechanical_axis(k, target[i]);
+            driven += v_.powertrain.drive_weights[i] * (wheels_[i].omega + lab_dot(body_.angular_vel.data(), axis.data()));
+        }
+        drive_.observe(body_, k);
+        matvec<3, 3, true>(&k.rotation[0][0], body_.linear_vel.data(), local_v);
+        drive_.prepare(local_v[1], driven, cmd, std::fmin(traction_.scale, stability_.scale));
+        brakes_.advance(v_.braking, driving && cfg_.abs_enabled != 0, requests, wheels_, tick_dt);
+
         const int nsub = std::max(1, static_cast<int>(std::llround(v_.tire_substeps)));
         const double sub_dt = tick_dt / nsub;
-        const int road_ids[1] = {0};
+        const Wheels start{wheels_[0].steering, wheels_[1].steering, wheels_[2].steering, wheels_[3].steering};
         for (int s = 0; s < nsub; ++s) {
-            const int status = substep(road_ids, angles, sub_dt, s > 0);
-            if (status != 0) {
-                ++solver_fail_count_;
-                last_solver_status_ = status;
-                ++emergency_damped_count_;
-                emergency_damped_step(sub_dt);
+            Wheels angles = target;
+            if (nsub > 1) {
+                for (int j = 0; j < 2; ++j) angles[j] = start[j] + (target[j] - start[j]) * (s + 1) / nsub;
             }
+            if (driving) ++solver_substep_count_;
+            advance_substep(angles, sub_dt);
+            if (driving) resolve_guardrails_and_ground();
         }
-        observe();
+    }
+
+    void advance_substep(const Wheels& angles, double dt) {
+        const RigidBody saved_body = body_;
+        const Powertrain saved_drive = drive_;
+        WheelState saved_wheels[4];
+        std::copy_n(wheels_, 4, saved_wheels);
+        const auto saved_ports = port_torques_;
+        const double saved_engine_torque = engine_torque_, saved_drive_torque = drive_torque_;
+        const bool saved_pending = pending_;
+        const double saved_aero = last_aero_drag_, saved_rolling = last_rolling_drag_;
+        const auto restore = [&] {
+            body_ = saved_body;
+            drive_ = saved_drive;
+            std::copy_n(saved_wheels, 4, wheels_);
+            port_torques_ = saved_ports;
+            engine_torque_ = saved_engine_torque;
+            drive_torque_ = saved_drive_torque;
+            pending_ = saved_pending;
+            last_aero_drag_ = saved_aero;
+            last_rolling_drag_ = saved_rolling;
+            seed_valid_ = inv_valid_ = false;
+        };
+
+        const int status = substep(angles, dt);
+        if (status == 0) return;
+        ++solver_fail_count_;
+        last_solver_status_ = status;
+        ++half_step_retry_count_;
+        restore();
+        Wheels midpoint;
+        for (int i = 0; i < 4; ++i) midpoint[i] = std::midpoint(wheels_[i].steering, angles[i]);
+        int half_status = substep(midpoint, 0.5 * dt);
+        if (half_status == 0) {
+            seed_valid_ = inv_valid_ = false;
+            half_status = substep(angles, 0.5 * dt);
+        }
+        if (half_status == 0) return;
+        last_solver_status_ = half_status;
+        ++emergency_damped_count_;
+        restore();
+        emergency_damped_step(dt);
     }
 
     void read_state(const Kinematics& k, State& state) const {
@@ -475,7 +524,12 @@ private:
         for (int i = 0; i < 4; ++i) state[6 + i] = k.relative[i];
         state[10] = drive_.engine_omega;
         state[11] = drive_.shaft_omega;
-        for (int i = 0; i < 4; ++i) state[12 + i] = wheels_[i].omega;
+        std::copy(port_torques_.begin(), port_torques_.end(), state.begin() + 24);
+        for (int i = 0; i < 4; ++i) {
+            state[12 + i] = wheels_[i].omega;
+            state[16 + 2 * i] = wheels_[i].fx;
+            state[17 + 2 * i] = wheels_[i].fy;
+        }
     }
 
     WheelMaterial current_wheel_material() {
@@ -505,11 +559,14 @@ private:
             w.contact = solver_.road_contact(body_.centers[i], axis.data(), i);
             const auto frame = contact_frame(w.contact, body_.centers[i], axis.data(), k.up, v_.tire.geometry);
             const double rel = w.omega + lab_dot(body_.angular_vel.data(), axis.data());
-            const auto spin = cross3(axis.data(), frame.offset.data());
-            Vec3 offset = frame.offset;
-            for (int j = 0; j < 3; ++j) offset[j] += w.deformation[j];
+            Vec3 offset = frame.offset, angular = body_.angular_vel;
+            for (int j = 0; j < 3; ++j) {
+                offset[j] -= w.trail * frame.tangent[j];
+                if (pending_) angular[j] += w.steering_angular[j];
+            }
             auto surface_speed = [&](const Vec3& arm, const Vec3& direction) {
-                Vec3 velocity = cross3(body_.angular_vel.data(), arm.data());
+                Vec3 velocity = cross3(angular.data(), arm.data());
+                const auto spin = cross3(axis.data(), arm.data());
                 for (int j = 0; j < 3; ++j) velocity[j] = (body_.speeds[i][j] + velocity[j]) - rel * spin[j];
                 return lab_dot(velocity.data(), direction.data());
             };
@@ -530,7 +587,8 @@ private:
         }
     }
 
-    int substep(const int* ids, Wheels angles, double dt, bool accumulate) {
+    int substep(Wheels angles, double dt) {
+        const int ids[1] = {0};
         const auto k = body_.read_kinematics();
         const auto wm = current_wheel_material();
         State state{}, scale{}, rows{};
@@ -539,7 +597,14 @@ private:
         motion.dt = dt;
         for (int i = 0; i < 4; ++i) motion.compression[i] = k.q[i] + v_.body.unsprung_reference[i];
         Wheels inclination{};
-        wheel_kinematics(v_.steering, steering_.angle, motion.compression, angles, inclination);
+        Wheels turn = angles;
+        wheel_kinematics(v_.steering, steering_.angle, motion.compression, turn, inclination);
+        if (v_.steering.suspension_kc_enabled) {
+            for (int i = 0; i < 2; ++i) {
+                inclination[i] += v_.steering.camber_steer_gain * (angles[i] - turn[i]) * radians;
+                angles[2 + i] = turn[2 + i];
+            }
+        }
         Mechanics mechanics;
         if (!fast_assemble_mechanics(v_.body.sprung_mass, v_.body.wheel_masses, v_.body.wheel_arms,
                                      &v_.body.inertia[0][0], &k.rotation[0][0], k.q, state.data(), &mechanics)) {
@@ -669,8 +734,9 @@ private:
         bool use_inv = seed_match && inv_valid_;
         JointOutput output;
         SolveResult result{};
+        const double loss_transition = std::fabs(f.ratio) * v_.tire.static_contact_speed / v_.tire.geometry.radius;
         const int status = solver_.solve(f, motion, ids, v_.suspension, material_, scale.data(), rows.data(),
-                                         seed, state, jacobian_, result, {.polish = false}, &wm, &output,
+                                         seed, state, jacobian_, result, {.gear_loss_transition = loss_transition}, &wm, &output,
                                          &inverse_jacobian_, &use_inv);
         if (status != 0) return status;
 
@@ -680,6 +746,9 @@ private:
         seed_valid_ = result.has_jacobian;
         inv_valid_ = use_inv;
         drive_.accept_step(state, f, output.details);
+        std::copy_n(state.begin() + 24, port_torques_.size(), port_torques_.begin());
+        engine_torque_ = f.engine_torque;
+        drive_torque_ = f.ratio * (port_torques_[1] - port_torques_[2]);
         last_rolling_drag_ = 0.;
         for (int i = 0; i < 4; ++i) {
             auto& w = wheels_[i];
@@ -714,9 +783,9 @@ private:
                 w.deformation[j] = contact.elastic[0] * output.basis[i][0][j] + contact.elastic[1] * output.basis[i][1][j];
                 w.steering_angular[j] = material_.steering[i][j];
             }
-            (void)accumulate;
         }
         body_.integrate(state.data(), output.motion, dt);
+        pending_ = true;
         return 0;
     }
 
@@ -741,7 +810,7 @@ private:
                 body_.speeds[i][j] = body_.linear_vel[j];
             }
         }
-        seed_valid_ = inv_valid_ = false;
+        seed_valid_ = inv_valid_ = pending_ = false;
     }
 
     void push_impact(int material, int side, int source_id, double speed, double impulse, double tangent_speed) {
@@ -969,12 +1038,15 @@ private:
     Traction traction_;
     Stability stability_;
     WheelState wheels_[4]{};
+    std::array<double, 10> port_torques_{};
+    double engine_torque_ = 0., drive_torque_ = 0.;
     bool wheel_asphalt_[4]{true, true, true, true};
     Material material_{};
     JointSolver solver_;
     Matrix jacobian_{}, inverse_jacobian_{};
     double seed_dt_ = 0., seed_ratio_ = 0.;
     bool seed_sync_ = false, seed_valid_ = false, inv_valid_ = false;
+    bool pending_ = false, esc_active_ = false;
     int tick_ = 0;
     int collisions_ = 0;
     int last_rail_collision_tick_ = -120;
@@ -1006,7 +1078,7 @@ FAST_GAME_API int fast_game_create(
     if (!vehicle || !road || !world_cfg || !out_handle) return -1;
     try {
         auto world = std::make_unique<fast_solver::FastGameWorld>(*vehicle, *road, *world_cfg);
-        if (out_snapshot) world->snapshot(*out_snapshot);
+        if (out_snapshot) world->snapshot_v1(out_snapshot);
         *out_handle = world.release();
         return 0;
     } catch (...) {
@@ -1022,7 +1094,7 @@ FAST_GAME_API int fast_game_step(
     try {
         auto* world = static_cast<fast_solver::FastGameWorld*>(handle);
         const int rc = world->step(*command);
-        if (out_snapshot) world->snapshot(*out_snapshot);
+        if (out_snapshot) world->snapshot_v1(out_snapshot);
         return rc;
     } catch (...) {
         return -2;
@@ -1030,6 +1102,18 @@ FAST_GAME_API int fast_game_step(
 }
 
 FAST_GAME_API int fast_game_snapshot(
+    void* handle,
+    fast_solver::GameSnapshot* out_snapshot) {
+    if (!handle || !out_snapshot) return -1;
+    try {
+        static_cast<const fast_solver::FastGameWorld*>(handle)->snapshot_v1(out_snapshot);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_snapshot_v2(
     void* handle,
     fast_solver::GameSnapshot* out_snapshot) {
     if (!handle || !out_snapshot) return -1;
@@ -1049,8 +1133,24 @@ FAST_GAME_API int fast_game_reset(
     try {
         auto* world = static_cast<fast_solver::FastGameWorld*>(handle);
         world->reset(*world_cfg);
-        if (out_snapshot) world->snapshot(*out_snapshot);
+        if (out_snapshot) world->snapshot_v1(out_snapshot);
         return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_recover_player(
+    void* handle,
+    const fast_solver::GameWorldConfig* pose_cfg,
+    int check_traffic,
+    fast_solver::GameSnapshot* out_snapshot) {
+    if (!handle || !pose_cfg) return -1;
+    try {
+        auto* world = static_cast<fast_solver::FastGameWorld*>(handle);
+        const int rc = world->recover_player(*pose_cfg, check_traffic != 0);
+        if (rc == 0 && out_snapshot) world->snapshot(*out_snapshot);
+        return rc;
     } catch (...) {
         return -2;
     }

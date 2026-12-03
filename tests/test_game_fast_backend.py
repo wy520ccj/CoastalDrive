@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 from time import perf_counter
 
 import pytest
 
-from game_fast_backend import FastGameSimulation, fast_game_backend_available
+from career_garage import GARAGE_CARS
+from game_fast_backend import FastGameSimulation, GameSnapshotStruct, fast_game_backend_available
 from race import GameMode
 from session import Session
 from simulation import FIXED_DT, Control, Simulation
 from vehicle_designs import vehicle_design
+from vehicle_state import VehicleCommand
 
 pytestmark = pytest.mark.skipif(
     not fast_game_backend_available(),
@@ -126,6 +129,130 @@ def test_session_fast_cpp_endless_18_traffic_and_recover():
         assert session.current.player.speed > 10.0
         assert all(t.active for t in session.current.traffic)
         assert session.simulation.recover_player() is True
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("design_id", [car.design_id for car in GARAGE_CARS])
+def test_garage_car_accelerates_steers_and_brakes_without_emergency_damping(design_id):
+    sim = FastGameSimulation(
+        0, track="endless", traffic_count=0, config=vehicle_design(design_id).config
+    )
+    try:
+        assert sim.solver_diagnostics.emergency_damped_count == 0
+        for control, ticks in (
+            (Control(throttle=0.95), 480),
+            (Control(throttle=0.6, steering=0.35), 100),
+            (Control(brake=1.0), 120),
+        ):
+            before = sim.snapshot().player
+            for _ in range(ticks):
+                sim.step(control)
+                snap = sim.snapshot()
+                player = snap.player
+                assert all(math.isfinite(v) for v in (*player.position, *player.velocity, player.speed, player.heading))
+                assert snap.solver_diagnostics.emergency_damped_count == 0, (snap.tick, snap.solver_diagnostics)
+            if control.steering:
+                assert abs(player.heading - before.heading) > 1.0
+            elif control.brake:
+                assert player.speed < before.speed - 3.0
+            else:
+                assert player.speed > 8.0
+    finally:
+        sim.close()
+
+
+def test_recover_player_preserves_world_and_publishes_one_step_event():
+    sim = FastGameSimulation(0, track="endless", traffic_count=12)
+    try:
+        for _ in range(360):
+            sim.step(Control(throttle=1.0, steering=0.65))
+        before = sim.snapshot()
+        assert before.collisions > 0
+        assert abs(before.player.position[0]) > 1.0
+        assert abs(before.player.speed) > 0.5
+        assert sum(car.active for car in before.traffic) == 12
+        s_before = float(sim._raw.road_s)
+
+        assert sim.recover_player() is True
+        after = sim.snapshot()
+        assert (after.tick, after.time, after.collisions) == (before.tick, before.time, before.collisions)
+        assert after.traffic == before.traffic
+        assert after.solver_diagnostics == before.solver_diagnostics
+        assert after.player.position[:2] == pytest.approx((0.0, s_before), abs=0.02)
+        assert after.player.velocity == (0.0, 0.0, 0.0)
+        assert after.player.speed == 0.0
+        assert after.impacts == ()
+        assert after.contact_epoch > before.contact_epoch
+        assert after.events == ("player_reset",)
+        assert sim.snapshot().events == after.events
+
+        sim.step(Control())
+        assert sim.snapshot().events == ()
+        assert sim.snapshot().tick == before.tick + 1
+    finally:
+        sim.close()
+
+
+@pytest.mark.parametrize("longitudinal_offset", [0.0, 5.5])
+def test_recover_player_is_blocked_by_npc_in_target_clearance(longitudinal_offset):
+    sim = FastGameSimulation(0, track="endless", traffic_count=2)
+    try:
+        # 在中间车道的 NPC 旁布置玩家；5.5 m 工况仅触及纵向安全余量。
+        npc = sim.snapshot().traffic[1]
+        assert npc.active and npc.position[0] == pytest.approx(0.0)
+        pose = sim._make_world_config(
+            (4.5, npc.position[1] + longitudinal_offset, npc.position[2], 0.0, 0.0), settle=False
+        )
+        assert sim._lib.fast_game_recover_player(sim._handle, ctypes.byref(pose), 0, None) == 0
+        sim.step(Control())
+        before = sim.snapshot()
+        before_raw = bytes(sim._raw)
+
+        assert sim.recover_player() is False
+        after = sim.snapshot()
+        assert after.events == ("reset_blocked",)
+        assert after.contact_epoch == before.contact_epoch
+        sim._read_native_snapshot()
+        assert bytes(sim._raw) == before_raw
+
+        sim.step(Control())
+        assert sim.snapshot().events == ()
+    finally:
+        sim.close()
+
+
+def test_headwind_increases_drag_and_reduces_speed():
+    results = []
+    for wind in ((0.0, 0.0, 0.0), (0.0, -30.0, 0.0)):
+        sim = FastGameSimulation(0, track="endless", traffic_count=0, wind=wind)
+        try:
+            for _ in range(600):
+                sim.step(Control(throttle=0.95))
+            results.append(sim.snapshot().player)
+        finally:
+            sim.close()
+    calm, headwind = results
+    assert headwind.dynamics.aerodynamic_force > 2.0 * calm.dynamics.aerodynamic_force
+    assert headwind.speed < calm.speed - 0.5
+
+
+def test_session_start_endless_with_zero_traffic_initializes_once(monkeypatch):
+    session = Session(0, track="coastal", physics_backend="fast_cpp")
+    resets = []
+    original_reset = FastGameSimulation.reset
+
+    def record_reset(sim, seed=0):
+        resets.append(sim.traffic_count)
+        return original_reset(sim, seed)
+
+    monkeypatch.setattr(FastGameSimulation, "reset", record_reset)
+    try:
+        session.traffic_density = "busy"
+        session.start(0, countdown=False, mode=GameMode.FREE_DRIVE, track="endless", traffic_count=0)
+        assert session.simulation.traffic_count == 0
+        assert session.current.traffic == ()
+        assert resets == [0]
     finally:
         session.close()
 
@@ -309,20 +436,59 @@ def test_solver_diagnostics_matrix_per_map_and_condition():
                 assert diag == sim.solver_diagnostics
                 assert diag.substep_count >= 240
                 assert diag.fail_count >= 0
-                assert 0 <= diag.half_step_retry_count <= diag.fail_count
+                assert diag.half_step_retry_count == diag.fail_count
                 assert 0 <= diag.emergency_damped_count <= diag.fail_count
                 drive_fail = diag.fail_count - d0.fail_count
                 drive_emerg = diag.emergency_damped_count - d0.emergency_damped_count
                 rows.append(
                     f"  {map_id:20s} {cond_name:12s} sub={diag.substep_count:4d} "
-                    f"settle_f={d0.fail_count:2d} drive_f={drive_fail:2d} "
+                    f"settle_f={d0.fail_count:2d} settle_emerg={d0.emergency_damped_count:2d} drive_f={drive_fail:2d} "
                     f"half={diag.half_step_retry_count:2d} drive_emerg={drive_emerg:2d} "
                     f"moving_emerg={moving_emerg:2d} last={diag.last_status}"
                 )
-                # 行进中（|v| > 0.5 m/s）不得触发紧急阻尼兜底；零速落车/起步瞬态严格限定在实测基线内。
+                # 落车、起步与行进均须避免紧急阻尼，半步重试仍须记账。
                 assert moving_emerg == 0, f"{map_id}/{cond_name} emergency damping while moving: {diag}"
-                assert d0.emergency_damped_count <= 3, f"{map_id}/{cond_name} settle emergency regression: {d0}"
-                assert drive_emerg <= 2, f"{map_id}/{cond_name} launch emergency regression: {diag}"
+                assert d0.emergency_damped_count == 0, f"{map_id}/{cond_name} settle emergency regression: {d0}"
+                assert drive_emerg == 0, f"{map_id}/{cond_name} launch emergency regression: {diag}"
             finally:
                 sim.close()
     print("\n[Solver Fallback Matrix]\n" + "\n".join(rows))
+
+
+def test_snapshot_physics_telemetry_and_legacy_buffer():
+    cfg = vehicle_design("gr86-2022-premium-6mt").config
+    sim = FastGameSimulation(0, track="endless", road_shape="ridge-club", traffic_count=0, config=cfg)
+    try:
+        player = sim.snapshot().player
+        assert player.dynamics.grade_force == pytest.approx(
+            -cfg.mass * 9.81 * math.sin(math.radians(player.dynamics.road_grade))
+        )
+        assert abs(player.dynamics.grade_force) > 10.0
+        assert all(brake.pressure == 0.0 for brake in player.brake_states)
+        for wheel, contact in zip(player.wheels, player.wheel_contacts, strict=True):
+            assert contact.in_contact
+            assert contact.contact_point[2] < wheel.position[2]
+            assert math.hypot(*contact.contact_normal) == pytest.approx(1.0)
+            assert abs(contact.contact_normal[1]) > 0.001
+            assert contact.suspension_force > 0
+            assert contact.suspension_force != contact.normal_load
+
+        for _ in range(90):
+            sim.step(Control(throttle=0.95))
+        drive = sim.snapshot().player.powertrain_state
+        assert drive.engine_torque > 0.0
+        assert drive.clutch_torque > 0.0
+        assert drive.drive_torque > 0.0
+        sim.step(VehicleCommand(gear=2, clutch=1.0))
+        assert sim.snapshot().player.powertrain_state.shift_phase == "releasing"
+
+        old_size = GameSnapshotStruct.wheel_contact_point.offset
+        legacy_buffer = ctypes.create_string_buffer(old_size + 8)
+        marker = b"x" * 8
+        legacy_buffer[old_size:] = marker
+        legacy = ctypes.cast(legacy_buffer, ctypes.POINTER(GameSnapshotStruct))
+        assert sim._lib.fast_game_snapshot(sim._handle, legacy) == 0
+        assert legacy.contents.tick == sim.snapshot().tick
+        assert legacy_buffer[old_size:] == marker
+    finally:
+        sim.close()

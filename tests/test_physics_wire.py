@@ -9,10 +9,23 @@ import pytest
 from physics_packet_kernels import decode, encode, encode_into, layout
 from wheel_contact_kernels import wheel_state_update
 
+from driver_assist import SIMULATION_INPUT
 from physics_wire import _layout, from_bytes, input_bytes, result_bytes
-from simulation import Control, Simulation
-from vehicle_state import WheelDynamicsState
+from simulation import Control, Simulation, Snapshot, SolverDiagnostics
+from snapshot_wire import _pre_diag_layout, decode_snapshots, encode_snapshots
+from vehicle_state import CarState, WheelDynamicsState
 from vehicle_tire_step import TireAdvanceResult
+
+
+def test_snapshot_wire_round_trips_diagnostics_and_reads_pre_diagnostic_snapshots():
+    snapshot = Snapshot(120, 1.0, CarState((1.0, 2.0, 3.0)), (),
+                        solver_diagnostics=SolverDiagnostics(120, 2, 2, 1, -3))
+    assert decode_snapshots(encode_snapshots((snapshot,))) == (snapshot,)
+
+    old_payload = encode(_pre_diag_layout, (snapshot,))
+    expected = replace(snapshot, solver_diagnostics=SolverDiagnostics())
+    assert decode_snapshots(old_payload) == (expected,)
+    assert decode_snapshots(encode_snapshots(decode_snapshots(old_payload))) == (expected,)
 
 
 def test_native_wheel_record_matches_frozen_constructor_and_replace_without_mutating_old_state():
@@ -65,7 +78,7 @@ def test_numeric_packet_preserves_double_bits_and_nested_container_types():
 
 
 def test_complete_body_packet_uses_same_panda_pose_tensor_and_solver_result():
-    sim = Simulation(track='coastal',traffic_count=0)
+    sim = Simulation(track='coastal',traffic_count=0,input_config=SIMULATION_INPUT)
     try:
         sim.step(Control(throttle=.3,steering=.1))
         car = sim.player

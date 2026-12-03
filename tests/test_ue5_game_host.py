@@ -1,0 +1,619 @@
+"""通过本机 UDP 验证 UE5 宿主的协议、玩法和存档。"""
+
+import json
+import math
+import select
+import socket
+from contextlib import contextmanager
+from dataclasses import replace
+from threading import Thread
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from career_garage import DEFAULT_PAINT, GARAGE_CARS
+from game_fast_backend import FastGameSimulation
+from impact_events import ImpactEvent
+from race import GameMode
+from session import Phase
+from simulation import FIXED_DT
+from ue5 import ue5_game_host as bridge
+from vehicle_designs import vehicle_design
+
+
+class UdpClient:
+    def __init__(self, host, sock):
+        self.host = host
+        self.sock = sock
+        self.addr = ("127.0.0.1", host.sim_port)
+        self.seq = 0
+
+    def send(self, data):
+        self.sock.sendto(data, self.addr)
+
+    def receive(self, prefix, match=lambda _: True):
+        deadline = monotonic() + 3
+        while (remaining := deadline - monotonic()) > 0:
+            self.sock.settimeout(remaining)
+            packet, addr = self.sock.recvfrom(65536)
+            assert addr == self.addr
+            assert packet.endswith(b"\n")
+            if packet.startswith(prefix) and match(packet):
+                return packet
+        pytest.fail(f"未收到 {prefix!r} 数据包")
+
+    def pump(self):
+        assert select.select([self.host.sock], [], [], 3)[0]
+        self.host._poll_packets()
+
+    def command(self, op, *, seq=None, **params):
+        if seq is None:
+            self.seq += 1
+            seq = self.seq
+        body = json.dumps({"op": op, **params}, ensure_ascii=False)
+        self.send(f"CMD {seq} {body}\n".encode())
+        self.pump()
+        state = self.state()
+        assert state["last_cmd_seq"] == self.seq
+        return state
+
+    def control(self, keys=0, action=0, seq=0):
+        self.send(f"CTRL {keys} {action} {seq}\n".encode("ascii"))
+        self.pump()
+
+    def state(self):
+        packet = self.receive(b"STATE ")
+        assert len(packet) < 48_000
+        return json.loads(packet[6:].decode("utf-8"))
+
+
+@pytest.fixture
+def open_host(monkeypatch, tmp_path):
+    root = tmp_path / "CoastalDrive"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(bridge, "user_data", lambda: root)
+    monkeypatch.setattr(bridge, "workspace_vehicle_path", lambda: root / "vehicle.json")
+
+    @contextmanager
+    def open_isolated_host(**options):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            host = bridge.UE5GameHost(
+                sock.getsockname()[1], disable_audio=True, physics_backend="fast_cpp", **options
+            )
+            try:
+                yield host, UdpClient(host, sock)
+            finally:
+                if host.sock.fileno() != -1:
+                    host.close()
+
+    return open_isolated_host
+
+
+def snapshot_fields(packet):
+    fields = packet.decode("ascii").split()[1:]
+    assert len(fields) == 39
+    assert all(math.isfinite(float(value)) for value in fields)
+    return fields
+
+
+def traffic_fields(packet):
+    count, payload = packet[5:].decode("ascii").strip().split("|", 1)
+    cars = [car.split(",") for car in payload.split(";")] if payload else []
+    assert len(cars) == int(count)
+    for car in cars:
+        assert len(car) == 13
+        assert all(math.isfinite(float(value)) for value in car)
+        assert 0 <= int(car[7]) < 6 and 0 <= int(car[8]) < 6
+        assert set(car[9:12]) <= {"0", "1"}
+    assert len({int(car[12]) for car in cars}) == len(cars)
+    return cars
+
+
+def test_udp_handshake_and_quit_close_host(open_host):
+    with open_host() as (host, client):
+        thread = Thread(target=host.run, daemon=True)
+        thread.start()
+        try:
+            assert client.receive(b"HELLO ") == f"HELLO {host.sim_port}\n".encode("ascii")
+            client.send(b"CTRL 0 0 0\n")
+            client.send(b'CMD 1 {"op":"sync_state"}\n')
+            packet = client.receive(b"STATE ", lambda raw: json.loads(raw[6:])["last_cmd_seq"] == 1)
+            assert len(packet) < 48_000
+            assert "沿海冲刺" in packet.decode("utf-8")
+            assert json.loads(packet[6:])["phase"] == "menu"
+            assert int(snapshot_fields(client.receive(b"SNAP "))[12]) == 0
+
+            client.send(b'CMD 2 {"op":"start_endless","traffic_density":"busy"}\n')
+            state = json.loads(client.receive(b"STATE ", lambda raw: json.loads(raw[6:])["last_cmd_seq"] == 2)[6:])
+            assert state["run_mode"] == "endless"
+            assert len(traffic_fields(client.receive(b"TRAF "))) == 18
+
+            client.send(b"CTRL 1 0 0\n")
+            driving = client.receive(
+                b"SNAP ", lambda raw: float(snapshot_fields(raw)[33]) > 0
+            )
+            assert int(snapshot_fields(driving)[12]) == 2
+
+            client.send(b"CMD 3 {\n")
+            client.send(b"CTRL 1 2\n")
+            client.send(b'CMD 3 {"op":"quit"}\n')
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+            assert not host.running
+            assert host.sock.fileno() == -1
+            assert not host._winmm_period_active
+        finally:
+            host.running = False
+            thread.join(timeout=3)
+
+
+def test_snapshot_field_order_matches_ue5_reader(open_host):
+    with open_host() as (host, client):
+        client.command("start_endless", map_id="expressway-amber", traffic_density="light")
+        client.control(keys=5)
+        host._step_driving_ticks(3.1 * FIXED_DT)
+        host._send_snapshot(0.25)
+
+        snap = host.session.current
+        p = snap.player
+        conf = host.session.vehicle_config
+        hw = host.session.highway.snapshot
+        expected = (
+            p.position[0], p.position[1] + snap.origin_y,
+            sum(w.position[2] for w in p.wheels) / len(p.wheels) - conf.wheel_radius,
+            p.heading, p.pitch, p.roll, abs(p.speed) * 3.6, p.gear, p.rpm,
+            hw.distance, 0, hw.elapsed, 2, 0, 0, 0, 0,
+            1 | (2 if any(b.abs_active for b in p.brake_states) else 0)
+            | 4 | (8 if p.traction_state.active else 0)
+            | 16 | (32 if p.stability_state.active else 0),
+            *bridge.SKINS[host.paint_index].color,
+            p.steering, snap.collisions, *p.velocity, 3 * FIXED_DT, p.speed,
+            p.steering * min(32, conf.steering_degrees), 0.25,
+            min(1, max(math.hypot(w.kappa or 0, math.sin(w.alpha or 0))
+                       for w in p.wheel_dynamics if w.sample_support)),
+            p.lateral_acceleration / 9.80665, p.acceleration / 9.80665,
+            p.throttle, p.brake, 8, 0, -9999, 0,
+        )
+        fields = snapshot_fields(client.receive(b"SNAP "))
+        tolerances = (
+            0.00005, 0.00005, 0.00005, 0.0005, 0.0005, 0.0005, 0.005, 0, 0.05,
+            0.005, 0.05, 0.0005, 0, 0, 0.05, 0.05, 0, 0, 0.00005, 0.00005, 0.00005,
+            0.0005, 0, 0.0005, 0.0005, 0.0005, 0.00005, 0.0005, 0.005,
+            0.00005, 0.00005, 0.00005, 0.00005, 0.00005, 0.00005, 0.0005, 0, 0.005, 0.0005,
+        )
+        for i, (wire, value, tolerance) in enumerate(zip(fields, expected, tolerances, strict=True), 1):
+            assert float(wire) == pytest.approx(value, abs=tolerance + 1e-10), f"SNAP 字段 {i}"
+
+        cars = traffic_fields(client.receive(b"TRAF "))
+        active = [(i, car) for i, car in enumerate(snap.traffic) if car.active]
+        for wire, (i, car) in zip(cars, active, strict=True):
+            traffic_z = (
+                sum(w.position[2] for w in car.wheels) / len(car.wheels) - conf.wheel_radius
+                if car.wheels else car.position[2] - conf.center_of_mass_height
+            )
+            assert tuple(map(float, wire[:7])) == pytest.approx((
+                car.position[0], car.position[1] + snap.origin_y, traffic_z,
+                car.heading, car.pitch, car.roll, car.speed,
+            ), abs=0.005000001)
+            assert tuple(map(int, wire[7:])) == (
+                (i + car.generation * 3) % 6, (i * 2 + car.generation + 1) % 6,
+                int(car.hazards or car.signal < 0), int(car.hazards or car.signal > 0),
+                int(car.braking), car.generation * 32 + i,
+            )
+
+
+def test_idempotent_commands_and_malformed_datagrams(open_host):
+    with open_host() as (host, client):
+        first = client.command("toggle_unit")
+        second = client.command("sync_state")
+        assert first["settings"]["use_mph"]
+        assert client.command("toggle_unit", seq=2) == second
+        assert client.command("toggle_unit", seq=1) == second
+        for malformed in (
+            b'CMD 3 {"op":', b"CMD 3 [1]", b"CMD x {}", b"CTRL 1 2",
+            b"CTRL x 2 3", b'CMD 3 {"op":"qui\xfft"}',
+            b"CMD 3 " + b"[" * 1500 + b"]" * 1500,
+        ):
+            client.send(malformed)
+            client.pump()
+            assert host.last_cmd_seq == 2
+            assert host.running
+        assert client.command("sync_state")["phase"] == "menu"
+
+
+def test_invalid_settings_and_setup_leave_persisted_values_intact(open_host):
+    with open_host() as (host, client):
+        client.command("set_setup", key="power_pct", value=108)
+        client.command("select_paint", paint_index=3)
+        client.command("set_gameplay", fov=72, dynamic_fov=False)
+        client.command("set_audio", master=80, music=23, radio=2)
+        expected = client.command("cycle_radio", step=-1)
+        before = {p: p.read_bytes() for p in host.data_root.rglob("*") if p.is_file()}
+        for op, params in (
+            ("set_setup", {"key": "power_pct", "value": float("nan")}),
+            ("set_setup", {"key": "mass_pct", "value": float("inf")}),
+            ("set_setup", {"key": "drag_pct", "value": "-Infinity"}),
+            ("set_setup", {"key": "front_spring", "value": "invalid"}),
+            ("set_setup", {"key": "power_pct", "value": 10**400}),
+            ("set_setup", {"key": "power_pct"}),
+            ("select_paint", {"paint_index": float("inf")}),
+            ("select_paint", {"paint_index": []}),
+            ("set_gameplay", {"fov": float("nan"), "dynamic_fov": True}),
+            ("set_gameplay", {"fov": 80, "dynamic_fov": "false"}),
+            ("set_audio", {"master": 20, "music": float("inf")}),
+            ("set_audio", {"effects": {}}),
+            ("cycle_radio", {"step": float("inf")}),
+            ("cycle_radio", {"step": None}),
+        ):
+            state = client.command(op, **params)
+            assert state["notice"] == "参数数值无效，未保存"
+            assert state["vehicle"] == expected["vehicle"]
+            assert state["settings"] == expected["settings"]
+            assert state["setup_fields"] == expected["setup_fields"]
+        assert "未知调校参数" in client.command("set_setup", key="unknown", value=1)["notice"]
+        assert {p: p.read_bytes() for p in host.data_root.rglob("*") if p.is_file()} == before
+
+
+MODE_COMMANDS = {
+    "career": ("start_career", GameMode.CAREER),
+    "free_drive": ("start_free_drive", GameMode.FREE_DRIVE),
+    "time_trial": ("start_time_trial", GameMode.TIME_TRIAL),
+    "endless": ("start_endless", GameMode.FREE_DRIVE),
+    "distance_challenge": ("start_endless", GameMode.DISTANCE_CHALLENGE),
+}
+MAP_IDS = (
+    "coast-club", "ridge-club", "coast-final", "budget-valley", "budget-bend",
+    "coastal-loop", "expressway-morning", "expressway-amber",
+)
+
+
+def complete_countdown(host):
+    if host.session.phase == Phase.COUNTDOWN:
+        host.session.countdown_step(host.session.countdown_ticks)
+    assert host.session.phase == Phase.DRIVING
+
+
+@pytest.mark.parametrize("map_id", MAP_IDS)
+@pytest.mark.parametrize("mode", MODE_COMMANDS)
+def test_start_mode_on_each_map(open_host, monkeypatch, map_id, mode):
+    with open_host(map_id=map_id) as (host, client):
+        reset = FastGameSimulation.reset
+        resets = []
+
+        def count_reset(sim, seed):
+            resets.append(sim.traffic_count)
+            return reset(sim, seed)
+
+        monkeypatch.setattr(FastGameSimulation, "reset", count_reset)
+        op, game_mode = MODE_COMMANDS[mode]
+        state = client.command(op, map_id=map_id, challenge=mode == "distance_challenge")
+        # 前端的环岛计时赛、高速玩法和生涯赛事各自绑定到受支持的地图。
+        if mode == "career":
+            expected_map = map_id if map_id in (
+                "coast-club", "ridge-club", "coast-final", "expressway-morning",
+            ) else "coast-club"
+        elif mode == "time_trial":
+            expected_map = "coastal-loop"
+        elif mode in ("endless", "distance_challenge"):
+            expected_map = map_id if map_id.startswith("expressway-") else "expressway-morning"
+        else:
+            expected_map = map_id
+        assert state["run_mode"] == mode
+        assert state["active_map_id"] == expected_map
+        assert host.session.mode == game_mode
+        assert host.session.simulation.road_shape == bridge.MAP_BY_ID[expected_map].road_shape
+        assert state["phase"] == (
+            "countdown" if mode in {"career", "time_trial", "distance_challenge"} else "driving"
+        )
+        if mode == "free_drive":
+            assert resets == [0]
+            assert host.session.simulation.traffic_count == 0
+            assert not host.session.current.traffic
+        complete_countdown(host)
+        tick = host.session.current.tick
+        client.control(keys=1)
+        host._step_driving_ticks(3.1 * FIXED_DT)
+        assert host.session.current.tick == tick + 3
+        assert host.session.last_control.throttle > 0
+        host._send_snapshot()
+        assert int(snapshot_fields(client.receive(b"SNAP "))[12]) == 2
+
+
+@pytest.mark.parametrize("density,count", [("light", 6), ("normal", 12), ("busy", 18)])
+@pytest.mark.parametrize("challenge", [False, True])
+def test_endless_modes_apply_traffic_density(open_host, density, count, challenge):
+    with open_host() as (host, client):
+        state = client.command(
+            "start_endless", map_id="expressway-amber", traffic_density=density, challenge=challenge
+        )
+        assert state["traffic_density"] == density
+        assert host.session.simulation.traffic_count == count
+        complete_countdown(host)
+        host._step_driving_ticks(FIXED_DT)
+        host._send_snapshot()
+        assert len(traffic_fields(client.receive(b"TRAF "))) == count
+        client.command("menu")
+        host._send_snapshot()
+        assert traffic_fields(client.receive(b"TRAF ")) == []
+
+
+def test_garage_commands_and_persistence(open_host):
+    with open_host() as (host, client):
+        assert len(GARAGE_CARS) == 8
+        for car in GARAGE_CARS:
+            state = client.command("select_car", design_id=car.design_id)
+            assert state["vehicle"]["id"] == car.design_id
+            assert [c["id"] for c in state["cars"] if c["selected"]] == [car.design_id]
+        design_id = "gr86-2022-premium-6mt"
+        client.command("select_car", design_id=design_id)
+        assert client.command("select_paint", paint_index=3)["vehicle"]["paint_index"] == 3
+
+    with open_host() as (host, client):
+        assert client.command("sync_state")["vehicle"]["paint_index"] == 3
+        assert client.command("reset_paint")["vehicle"]["paint_index"] == DEFAULT_PAINT[design_id]
+
+        base = vehicle_design(design_id).config
+        for key, value in (("power_pct", 110), ("mass_pct", 96), ("drag_pct", 90), ("front_spring", 42)):
+            state = client.command("set_setup", key=key, value=value)
+            assert next(row["value"] for row in state["setup_fields"] if row["key"] == key) == value
+        tuned = host.vehicle.config
+        assert tuned.mass == pytest.approx(base.mass * 0.96)
+        assert tuned.drag_coefficient == pytest.approx(base.drag_coefficient * 0.90)
+        assert tuned.suspension_spring_rates[:2] == (42000, 42000)
+        assert [t for _, t in tuned.torque_curve] == pytest.approx([t * 1.1 for _, t in base.torque_curve])
+
+        part = "street-power"
+        state = client.command("install_part", part_id=part)
+        assert next(p["installed"] for p in state["parts"] if p["id"] == part)
+        assert host.vehicle.config != tuned
+        client.command("restore_stock")
+        assert host.vehicle.config == tuned
+        assert not client.command("reset_factory")["vehicle"]["is_modified"]
+        assert host.vehicle.config == base
+
+    with open_host() as (host, client):
+        assert client.command("sync_state")["vehicle"]["paint_index"] == DEFAULT_PAINT[design_id]
+        assert host.vehicle.config == base
+
+
+def test_paused_settings_wait_for_next_run_and_clear_input(open_host):
+    with open_host() as (host, client):
+        assert client.command("set_driving_mode", mode="simulation")["settings"]["driving_mode"] == "simulation"
+        for assist in ("abs", "tcs", "esc"):
+            state = client.command("toggle_assist", assist=assist)
+            assert state["settings"][assist] is False
+
+        client.command("start_free_drive")
+        locked = host.session.simulation.config
+        client.control(keys=5)
+        assert host.session.keyboard.pressed == {"w", "a"}
+        host._accum = FIXED_DT / 2
+        client.control(keys=5, action=1, seq=7)
+        assert host.session.phase == Phase.PAUSED
+        assert not host.session.keyboard.pressed
+        assert host._accum == 0
+
+        state = client.command("set_driving_mode", mode="game")
+        assert state["settings"]["driving_mode"] == "game"
+        assert "下一场驾驶生效" in state["notice"]
+        for assist in ("abs", "tcs", "esc"):
+            state = client.command("toggle_assist", assist=assist)
+            assert state["settings"][assist] is True
+            assert "下一场驾驶生效" in state["notice"]
+        assert host.session.simulation.config is locked
+        assert host.session.driving_mode == bridge.DrivingMode.SIMULATION
+        host._send_snapshot()
+        fields = snapshot_fields(client.receive(b"SNAP "))
+        assert int(fields[12]) == 3
+        assert int(fields[17]) == 0
+
+        client.control(action=1, seq=7)
+        assert host.session.phase == Phase.PAUSED
+        client.control(action=1, seq=8)
+        assert host.session.phase == Phase.DRIVING
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.current.tick == 1
+        client.control(action=2, seq=9)
+        assert host.session.current.tick == 0
+        assert host.session.driving_mode == bridge.DrivingMode.GAME
+        host._send_snapshot()
+        assert int(snapshot_fields(client.receive(b"SNAP "))[17]) & 21 == 21
+
+        client.control(keys=1)
+        host._accum = FIXED_DT / 2
+        client.command("menu")
+        assert not host.session.keyboard.pressed
+        assert host._accum == 0
+
+
+def test_nonlinear_damper_setup_is_locked(open_host):
+    with open_host() as (host, _):
+        curve = (
+            (-0.5, -1500.0), (-0.2, -900.0), (-0.05, -250.0), (0.0, 0.0),
+            (0.05, 400.0), (0.2, 1300.0), (0.5, 2400.0),
+        )
+        config = replace(
+            host.vehicle.config, unsprung_enabled=True, suspension_damper_curves=(curve,) * 4
+        )
+        replace(host.vehicle, config=config).save(host.workspace_path)
+
+    with open_host() as (host, client):
+        assert host.vehicle.config == config
+        saved = host.workspace_path.read_bytes()
+        for key in ("front_bump", "rear_rebound"):
+            state = client.command("set_setup", key=key, value=13)
+            assert next(row["locked"] for row in state["setup_fields"] if row["key"] == key)
+            assert "原厂固定调校" in state["notice"]
+        assert host.vehicle.config == config
+        assert host.workspace_path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("op", ["start_free_drive", "start_endless"])
+@pytest.mark.parametrize("via_ctrl", [False, True])
+def test_recover_preserves_tick_and_traffic(open_host, op, via_ctrl):
+    with open_host() as (host, client):
+        client.command(op, map_id="expressway-morning", traffic_density="busy")
+        client.control(keys=1)
+        host._step_driving_ticks(3.1 * FIXED_DT)
+        before = host.session.current
+        host._impact_intensity = 0.75
+        if via_ctrl:
+            client.control(action=3, seq=1)
+            assert host._state_dirty
+            host._send_state()  # 生产主循环发送 CTRL 触发的 dirty STATE。
+        else:
+            client.send(b'CMD 2 {"op":"recover"}\n')
+            client.pump()
+        fields = snapshot_fields(client.receive(b"SNAP "))
+        state = client.state()
+        after = host.session.current
+        assert after.tick == before.tick > 0
+        assert after.traffic == before.traffic
+        assert len(after.traffic) == (18 if op == "start_endless" else 0)
+        assert after.contact_epoch != before.contact_epoch
+        assert "player_reset" in after.events
+        assert state["notice"] == "已复位至当前路段中心"
+        assert state["phase"] == "driving"
+        assert float(fields[29]) == 0
+
+
+def test_recover_reports_blocked_and_finishes_career(open_host, monkeypatch):
+    with open_host() as (host, client):
+        client.command("start_career", event_id="first-drive")
+        complete_countdown(host)
+        sim = host.session.simulation
+        before = host.session.current
+        with monkeypatch.context() as patch:
+            patch.setattr(sim, "recover_player", lambda: False)
+            blocked = client.command("recover")
+        assert blocked["notice"] == host.session.notice == "附近暂时没有安全空位，请稍后再试"
+        assert blocked["phase"] == "driving"
+        assert host.session.current is before
+
+        client.control(keys=1)
+        host._accum = FIXED_DT / 2
+        finished = client.command("recover")
+        assert finished["phase"] == "results"
+        assert finished["notice"] == "已复位至当前路段中心"
+        assert not finished["result"]["succeeded"]
+        assert "复位" in finished["result"]["reason"]
+        assert not host.session.keyboard.pressed
+        assert host._accum == 0
+
+
+@pytest.mark.parametrize("reset_epoch", [False, True])
+def test_audio_receives_earlier_impacts_in_batch(open_host, monkeypatch, reset_epoch):
+    with open_host() as (host, client):
+        client.command("start_free_drive")
+        initial = host.session.current
+        impact = ImpactEvent(
+            initial.contact_epoch, initial.tick + 1, 0, (1,), "steel", 900, 850,
+            2, 0, (0, 0, 0), (1, 0, 0), "front", 1,
+        )
+        epoch = initial.contact_epoch + int(reset_epoch)
+        snapshots = iter((
+            replace(initial, tick=initial.tick + 1, impacts=(impact,)),
+            replace(initial, tick=initial.tick + 2, contact_epoch=epoch,
+                    events=("player_reset",) if reset_epoch else ()),
+            replace(initial, tick=initial.tick + 3, contact_epoch=epoch),
+        ))
+
+        def tick():
+            host.session.current = next(snapshots)
+
+        def finish_after_audio(*args, **kwargs):
+            host.running = False
+
+        step = host._step_driving_ticks
+        monkeypatch.setattr(host.session, "tick", tick)
+        monkeypatch.setattr(host, "_step_driving_ticks", lambda _: step(3.1 * FIXED_DT))
+        host.soundscape = SimpleNamespace(update=Mock(side_effect=finish_after_audio), close=Mock())
+        host.audio_base = SimpleNamespace(update=Mock(), close=Mock())
+        host._impact_intensity = 0.75
+        host.run()
+        host.soundscape.update.assert_called_once()
+        snapshot = host.soundscape.update.call_args.args[0]
+        assert snapshot.tick == initial.tick + 3
+        assert snapshot.impacts == (() if reset_epoch else (impact,))
+        if reset_epoch:
+            assert host._impact_intensity == 0
+
+
+def finish_from_progress(host, client, elapsed):
+    complete_countdown(host)
+    start = host.session.highway_progress()
+    run = host.session.highway
+    # 将规则输入推进到终点，随后用真实物理步触发宿主结算和 UDP 回包。
+    run.update(start + run.snapshot.target, 0, elapsed)
+    assert run.snapshot.finished and run.snapshot.succeeded
+    host._step_driving_ticks(FIXED_DT)
+    assert host.session.phase == Phase.RESULTS
+    assert host._accum == 0
+    return client.command("sync_state")["result"]
+
+
+def test_distance_challenge_best_persists_and_is_keyed(open_host):
+    def start(client, map_id="expressway-morning", density="normal"):
+        client.command("start_endless", map_id=map_id, challenge=True, traffic_density=density)
+
+    with open_host() as (host, client):
+        start(client)
+        complete_countdown(host)
+        client.command("set_traffic_density", density="busy")
+        first = finish_from_progress(host, client, 160)
+        path = host.data_root / "distance-challenge-best.json"
+        assert (first["best_stars"], first["best_seconds"]) == (2, 160)
+        assert json.loads(path.read_bytes()) == {"expressway-morning:normal": [2, 160]}
+
+    with open_host() as (host, client):
+        start(client)
+        complete_countdown(host)
+        failed = client.command("recover")["result"]
+        assert not failed["succeeded"]
+        assert (failed["best_stars"], failed["best_seconds"]) == (2, 160)
+
+        for elapsed, best in ((165, (2, 160)), (135, (3, 135)), (120, (3, 120))):
+            start(client)
+            result = finish_from_progress(host, client, elapsed)
+            assert (result["best_stars"], result["best_seconds"]) == best
+        assert json.loads(path.read_bytes()) == {"expressway-morning:normal": [3, 120]}
+
+        for map_id, density in (("expressway-amber", "normal"), ("expressway-morning", "busy")):
+            start(client, map_id, density)
+            complete_countdown(host)
+            result = client.command("recover")["result"]
+            assert (result["best_stars"], result["best_seconds"]) == (0, None)
+
+    path.write_text("{broken", encoding="utf-8")
+    with open_host() as (host, client):
+        start(client)
+        complete_countdown(host)
+        failed = client.command("recover")["result"]
+        assert (failed["best_stars"], failed["best_seconds"]) == (0, None)
+        start(client)
+        finish_from_progress(host, client, 130)
+        assert json.loads(path.read_bytes()) == {"expressway-morning:normal": [3, 130]}
+
+
+def test_first_career_win_is_saved_and_reloaded(open_host):
+    with open_host() as (host, client):
+        client.command("start_career", event_id="first-drive")
+        complete_countdown(host)
+        client.control(keys=1)
+        assert host.session.keyboard.pressed == {"w"}
+        result = finish_from_progress(host, client, 25)
+        assert result["succeeded"]
+        assert result["best_stars"] == 3
+        assert result["best_seconds"] == 25
+        assert result["credits_earned"] > 0
+        assert not host.session.keyboard.pressed
+        assert (host.data_root / "career.json").is_file()
+
+    with open_host() as (_, client):
+        state = client.command("select_event", event_id="first-drive")
+        assert state["event"]["best_stars"] == 3
+        assert state["event"]["best_seconds"] == 25
+        assert state["career"]["credits"] == result["credits_earned"]

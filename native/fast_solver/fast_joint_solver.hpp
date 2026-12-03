@@ -11,6 +11,7 @@ struct SolverOptions {
     bool stop_at_tolerance = true;
     bool polish = false;
     bool broyden = true;
+    double gear_loss_transition = 0.;
 };
 
 struct SolveResult {
@@ -75,6 +76,7 @@ private:
         Hit end[4];
         double basis[4][3][3];
         bool valid = false;
+        double gear_loss_transition = 0.;
         KernelAudit* audit = nullptr;
 
         bool wheel(const State& state, const MotionOutput& pose, int i, UnsprungConfiguration& out, Hit* end_hit = nullptr, double (*wheel_basis)[3] = nullptr) {
@@ -133,7 +135,7 @@ private:
                 std::copy_n(state.data(), 10, cached_state.data());
                 valid = true;
             }
-            unsprung_fixed_values(&fixed, &geometry, state.data(), value.data(), &details);
+            unsprung_fixed_values(&fixed, &geometry, state.data(), value.data(), &details, gear_loss_transition);
             return true;
         }
 
@@ -141,7 +143,7 @@ private:
                            const UnsprungDetails& details, const double* scale, const double* rows,
                            bool forward, Matrix& jacobian) {
             PhaseTimer timer(Phase::jacobian);
-            AlgebraicJacobian sparse(fixed, geometry, state, base, details);
+            AlgebraicJacobian sparse(fixed, geometry, state, base, details, gear_loss_transition);
             State perturbed = state;
             for (int col = 0; col < 34; ++col) {
                 const double epsilon = 1e-5 * scale[col];
@@ -161,18 +163,18 @@ private:
                         UnsprungDetails scratch;
                         {
                             PhaseTimer residual_timer(Phase::residual_eval);
-                            unsprung_fixed_values(&fixed, &probe, perturbed.data(), sample.data(), &scratch);
+                            unsprung_fixed_values(&fixed, &probe, perturbed.data(), sample.data(), &scratch, gear_loss_transition);
                         }
                         if (audit && col >= 6) {
                             UnsprungConfiguration full{};
                             if (!configure(perturbed, pose, full)) return false;
-                            unsprung_fixed_values(&fixed, &full, perturbed.data(), expected.data(), &scratch);
+                            unsprung_fixed_values(&fixed, &full, perturbed.data(), expected.data(), &scratch, gear_loss_transition);
                         }
                     } else {
                         sparse.evaluate(col, perturbed[col], sample);
                         if (audit) {
                             UnsprungDetails scratch;
-                            unsprung_fixed_values(&fixed, &geometry, perturbed.data(), expected.data(), &scratch);
+                            unsprung_fixed_values(&fixed, &geometry, perturbed.data(), expected.data(), &scratch, gear_loss_transition);
                         }
                     }
                 }
@@ -236,6 +238,7 @@ inline int JointSolver::solve(const UnsprungFixed& fixed, const MotionConfig& mo
     const Matrix* seed, State& state, Matrix& final_jacobian, SolveResult& result, SolverOptions options,
     const WheelMaterial* wheels, JointOutput* output, Matrix* inverse_cache, bool* has_inverse) {
     Step step{*this, {&motion, bodies, &suspension, &material, &tire_, wheels}};
+    step.gear_loss_transition = options.gear_loss_transition;
     State values = state;
     Matrix jacobian, inverse;
     bool use_updates = options.broyden;

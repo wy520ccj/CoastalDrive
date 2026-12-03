@@ -203,6 +203,14 @@ class GameSnapshotStruct(ctypes.Structure):
         ("half_step_retry_count", ctypes.c_int),
         ("emergency_damped_count", ctypes.c_int),
         ("last_solver_status", ctypes.c_int),
+        ("wheel_contact_point", (ctypes.c_double * 3) * 4),
+        ("wheel_contact_normal", (ctypes.c_double * 3) * 4),
+        ("wheel_suspension_force", ctypes.c_double * 4),
+        ("grade_force", ctypes.c_double),
+        ("engine_torque", ctypes.c_double),
+        ("clutch_torque", ctypes.c_double),
+        ("drive_torque", ctypes.c_double),
+        ("shift_phase", ctypes.c_int),
     ]
 
 
@@ -237,12 +245,28 @@ def _game_library() -> ctypes.CDLL:
     ]
     lib.fast_game_snapshot.restype = ctypes.c_int
 
+    try:
+        snapshot_v2 = lib.fast_game_snapshot_v2
+        recover_player = lib.fast_game_recover_player
+    except AttributeError as error:
+        raise OSError("游戏物理 DLL 的接口版本过旧，请重新编译") from error
+    snapshot_v2.argtypes = lib.fast_game_snapshot.argtypes
+    snapshot_v2.restype = ctypes.c_int
+
     lib.fast_game_reset.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(GameWorldConfig),
         ctypes.POINTER(GameSnapshotStruct),
     ]
     lib.fast_game_reset.restype = ctypes.c_int
+
+    recover_player.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(GameWorldConfig),
+        ctypes.c_int,
+        ctypes.POINTER(GameSnapshotStruct),
+    ]
+    recover_player.restype = ctypes.c_int
 
     lib.fast_game_destroy.argtypes = [ctypes.c_void_p]
     lib.fast_game_destroy.restype = None
@@ -415,6 +439,7 @@ class FastGameSimulation:
         self._vehicle_params = None
         self._assist = DriverAssist(self.config, self.input_config)
         self._cached_snapshot: Snapshot | None = None
+        self._pending_events: tuple[str, ...] = ()
         self.player = SimpleNamespace(
             powertrain=SimpleNamespace(
                 fuel=SimpleNamespace(samples=None, consumed_litres=0.0, distance_m=0.0)
@@ -469,6 +494,7 @@ class FastGameSimulation:
     def reset(self, seed: int = 0) -> None:
         if self.closed:
             raise RuntimeError("Simulation is closed")
+        self._pending_events = ()
         self._destroy_handle()
         self.seed = int(seed)
         self.origin_y = 0.0
@@ -479,6 +505,7 @@ class FastGameSimulation:
         self._assist = DriverAssist(self.config, self.input_config)
 
         self._vehicle_params = self._fs.extract_vehicle_params(self._solver_config)
+        self._vehicle_params.wind[:] = self.wind
         road_desc, pts_keepalive = _build_road_desc(self.track, self.road_shape, self.seed)
         self._road_pts_keepalive = pts_keepalive
         world_cfg = self._make_world_config(settle=True)
@@ -489,11 +516,16 @@ class FastGameSimulation:
             ctypes.byref(road_desc),
             ctypes.byref(world_cfg),
             ctypes.byref(handle),
-            ctypes.byref(self._raw),
+            None,
         )
         if rc != 0 or not handle.value:
             raise RuntimeError(f"C++20 游戏物理初始化失败 (rc={rc}, track={self.track}, shape={self.road_shape})")
         self._handle = handle
+        try:
+            self._read_native_snapshot()
+        except RuntimeError:
+            self._destroy_handle()
+            raise
         self._cached_snapshot = self._convert_snapshot(self._raw)
 
     def prepare_physics(self, *, background: bool = False) -> None:
@@ -512,7 +544,7 @@ class FastGameSimulation:
         return None
 
     def recover_player(self) -> bool:
-        """将玩家车平滑摆正回到当前里程路中并清零碰撞速度。"""
+        """车位安全时，将玩家车停放在当前里程的道路中心。"""
         if self.closed or not self._handle.value:
             return False
         s_now = float(self._raw.road_s)
@@ -522,16 +554,25 @@ class FastGameSimulation:
             (float(sp[0]), float(sp[1]), float(sp[2]), float(sample.heading), float(sample.grade)),
             settle=True,
         )
-        rc = self._lib.fast_game_reset(self._handle, ctypes.byref(world_cfg), ctypes.byref(self._raw))
-        if rc != 0:
+        rc = self._lib.fast_game_recover_player(
+            self._handle, ctypes.byref(world_cfg), int(self.traffic_count > 0), ctypes.byref(self._raw)
+        )
+        if rc == 1:
+            self._pending_events = ("reset_blocked",)
+            self._cached_snapshot = None
             return False
+        if rc != 0:
+            raise RuntimeError(f"C++20 玩家车辆复位失败 (rc={rc})")
+        self.contact_epoch = new_contact_epoch()
         self._assist = DriverAssist(self.config, self.input_config)
+        self._pending_events = ("player_reset",)
         self._cached_snapshot = self._convert_snapshot(self._raw)
         return True
 
     def step(self, control: Control | VehicleCommand, dt: float = FIXED_DT) -> None:
         if self.closed or not self._handle.value:
             raise RuntimeError("Simulation is closed")
+        self._pending_events = ()
         if isinstance(control, Control):
             speed = float(self._raw.speed)
             gear = int(self._raw.gear)
@@ -541,12 +582,18 @@ class FastGameSimulation:
 
         c_cmd = self._fs.SessionCommand.from_controls(cmd)
 
-        rc = self._lib.fast_game_step(self._handle, ctypes.byref(c_cmd), ctypes.byref(self._raw))
+        rc = self._lib.fast_game_step(self._handle, ctypes.byref(c_cmd), None)
         if rc != 0:
             raise RuntimeError(f"C++20 游戏物理步进失败 (rc={rc})")
+        self._read_native_snapshot()
         self.collision_count = int(self._raw.collisions)
         self.player_collisions = int(self._raw.collisions)
         self._cached_snapshot = None
+
+    def _read_native_snapshot(self) -> None:
+        rc = self._lib.fast_game_snapshot_v2(self._handle, ctypes.byref(self._raw))
+        if rc != 0:
+            raise RuntimeError(f"C++20 游戏物理快照读取失败 (rc={rc})")
 
     @property
     def solver_diagnostics(self) -> SolverDiagnostics:
@@ -579,9 +626,9 @@ class FastGameSimulation:
         wheel_contacts = tuple(
             WheelContactState(
                 in_contact=bool(raw.wheel_in_contact[i] > 0.5),
-                contact_point=None,
-                contact_normal=(0.0, 0.0, 1.0),
-                suspension_force=float(raw.wheel_normal_load[i]),
+                contact_point=tuple(raw.wheel_contact_point[i]) if raw.wheel_in_contact[i] > 0.5 else None,
+                contact_normal=tuple(raw.wheel_contact_normal[i]) if raw.wheel_in_contact[i] > 0.5 else None,
+                suspension_force=float(raw.wheel_suspension_force[i]),
                 normal_load=float(raw.wheel_normal_load[i]),
                 suspension_length=rest_len - float(raw.wheel_compression[i]),
                 compression=float(raw.wheel_compression[i]),
@@ -637,14 +684,14 @@ class FastGameSimulation:
             gear=gear,
             ratio=float(gear_ratio),
             throttle=float(raw.engine_throttle),
-            engine_torque=0.0,
+            engine_torque=float(raw.engine_torque),
             engine_drag_coefficient=0.0,
-            shift_phase="engaged",
+            shift_phase=("engaged", "releasing", "synchronizing", "engaging")[raw.shift_phase],
             clutch_position=float(raw.clutch),
             clutch_capacity=float(self.config.clutch_capacity * raw.clutch),
-            clutch_torque=0.0,
+            clutch_torque=float(raw.clutch_torque),
             clutch_slip=0.0,
-            drive_torque=0.0,
+            drive_torque=float(raw.drive_torque),
             gear_loss_torque=0.0,
             gear_input_speed=0.0,
             engine_body_impulse=(0.0, 0.0, 0.0),
@@ -673,7 +720,7 @@ class FastGameSimulation:
         dynamics = DynamicsState(
             aerodynamic_force=float(raw.aero_drag),
             rolling_force=float(raw.rolling_drag),
-            grade_force=0.0,
+            grade_force=float(raw.grade_force),
             front_load=float(raw.front_load),
             rear_load=float(raw.rear_load),
             yaw_rate=float(raw.yaw_rate),
@@ -783,7 +830,7 @@ class FastGameSimulation:
             time=float(raw.time),
             player=player,
             traffic=tuple(traffic_list),
-            events=(),
+            events=self._pending_events,
             origin_y=float(raw.origin_y),
             collisions=int(raw.collisions),
             contact_epoch=self.contact_epoch,

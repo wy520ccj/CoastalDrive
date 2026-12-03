@@ -168,32 +168,7 @@ public:
             return out;
         }
         if (kind_ == GameRoadKind::PolylineClosed && points_.size() >= 2) {
-            double sw = std::fmod(s, total_length_);
-            if (sw < 0.) sw += total_length_;
-            auto it = std::upper_bound(cum_s_.begin(), cum_s_.end(), sw);
-            int i = static_cast<int>(it - cum_s_.begin()) - 1;
-            const int n = static_cast<int>(points_.size());
-            if (i < 0) i = 0;
-            if (i >= n) i = n - 1;
-            const double seg_l = seg_len_[i];
-            const double t = seg_l > 0. ? std::clamp((sw - cum_s_[i]) / seg_l, 0., 1.) : 0.;
-            const auto& a = points_[i];
-            const auto& b = points_[(i + 1) % n];
-            const double cx = a.x + (b.x - a.x) * t;
-            const double cy = a.y + (b.y - a.y) * t;
-            const double cz = a.z + (b.z - a.z) * t;
-            const double h = blend_angle(a.heading, b.heading, t);
-            const double g = a.grade + (b.grade - a.grade) * t;
-            const double rad = h * kDegToRad;
-            out.s = sw;
-            out.x = cx + lateral * std::cos(rad);
-            out.y = cy + lateral * std::sin(rad);
-            out.z = cz;
-            out.heading = h;
-            out.grade = g;
-            fill_frame(out);
-            out.on_asphalt = std::fabs(lateral) <= asphalt_half_;
-            return out;
+            return sample_polyline_closed(s, lateral);
         }
         fill_frame(out);
         return out;
@@ -218,12 +193,7 @@ public:
             const double lat = (x - p.x) * p.right[0] + (y - p.y) * p.right[1];
             return sample_at(s, lat);
         }
-        if (kind_ == GameRoadKind::PolylineOpen && points_.size() >= 2) {
-            return project_polyline_open(x, y);
-        }
-        if (kind_ == GameRoadKind::PolylineClosed && points_.size() >= 2) {
-            return project_polyline_closed(x, y);
-        }
+        if (points_.size() >= 2) return project_polyline(x, y);
         return sample_at(y, x);
     }
 
@@ -253,7 +223,15 @@ public:
             p.on_asphalt = std::fabs(lat) <= asphalt_half_;
             return p;
         }
+        if (points_.size() >= 2) return project_polyline(x, y, &polyline_hint_, s_hint);
         return project(x, y);
+    }
+
+    void reset_hints() const {
+        wheel_planes_ready_ = false;
+        has_wheel_s_hint_ = false;
+        wheel_polyline_hints_ = {};
+        polyline_hint_ = {};
     }
 
     void update_wheel_planes(const double centers[4][3], bool out_asphalt[4]) const {
@@ -266,9 +244,10 @@ public:
             return;
         }
         for (int i = 0; i < 4; ++i) {
-            const GameRoadSample s = has_wheel_s_hint_
-                ? project_near(centers[i][0], centers[i][1], wheel_s_hint_[i])
-                : project(centers[i][0], centers[i][1]);
+            const double x = centers[i][0], y = centers[i][1];
+            const GameRoadSample s = points_.size() >= 2
+                ? project_polyline(x, y, &wheel_polyline_hints_[i], wheel_s_hint_[i])
+                : has_wheel_s_hint_ ? project_near(x, y, wheel_s_hint_[i]) : project(x, y);
             wheel_s_hint_[i] = s.s;
             out_asphalt[i] = s.on_asphalt;
             double z_ground = s.z;
@@ -434,8 +413,8 @@ private:
         return surface;
     }
 
-    static std::int64_t cell_key(int cx, int cy) {
-        return (static_cast<std::int64_t>(cx) << 32) ^ static_cast<std::uint32_t>(cy);
+    static std::uint64_t cell_key(int cx, int cy) {
+        return static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32 | static_cast<std::uint32_t>(cy);
     }
 
     void build_polyline_index() {
@@ -463,107 +442,91 @@ private:
         }
     }
 
-    GameRoadSample project_polyline_open(double x, double y) const {
-        const int len = static_cast<int>(points_.size()) - 1;
-        const int cx = static_cast<int>(std::floor(x / 32.));
-        const int cy = static_cast<int>(std::floor(y / 32.));
-        int nearest = -1;
-        double best_coarse = INFINITY;
-        for (int dx = -1; dx <= 1; ++dx) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                auto it = grid_.find(cell_key(cx + dx, cy + dy));
-                if (it == grid_.end()) continue;
-                for (int idx : it->second) {
-                    const double d2 = (points_[idx].x - x) * (points_[idx].x - x) +
-                                      (points_[idx].y - y) * (points_[idx].y - y);
-                    if (d2 < best_coarse) {
-                        best_coarse = d2;
-                        nearest = idx;
-                    }
-                }
-            }
+    GameRoadSample sample_polyline_closed(double s, double lateral, int i = -1) const {
+        GameRoadSample out{};
+        if (total_length_ == 0.) return out;
+        double sw = std::fmod(s, total_length_);
+        if (sw < 0.) sw += total_length_;
+        const int n = static_cast<int>(points_.size());
+        if (i >= 0 && sw == cum_s_[i + 1]) i = (i + 1) % n;
+        if (i < 0 || sw < cum_s_[i] || sw >= cum_s_[i + 1]) {
+            const auto it = std::upper_bound(cum_s_.begin(), cum_s_.end(), sw);
+            i = std::clamp(static_cast<int>(it - cum_s_.begin()) - 1, 0, n - 1);
         }
-        if (nearest < 0) {
-            for (int idx = 0; idx <= len; idx += 8) {
-                const double d2 = (points_[idx].x - x) * (points_[idx].x - x) +
-                                  (points_[idx].y - y) * (points_[idx].y - y);
-                if (d2 < best_coarse) {
-                    best_coarse = d2;
-                    nearest = idx;
-                }
-            }
-        }
-        double best = INFINITY, best_s = 0.;
-        const int lo = std::max(0, nearest - 12);
-        const int hi = std::min(len, nearest + 13);
-        for (int i = lo; i < hi; ++i) {
-            const auto& a = points_[i];
-            const auto& b = points_[i + 1];
-            const double dx = b.x - a.x, dy = b.y - a.y;
-            const double denom = dx * dx + dy * dy;
-            const double t = denom > 0. ? std::clamp(((x - a.x) * dx + (y - a.y) * dy) / denom, 0., 1.) : 0.;
-            const double ex = x - a.x - t * dx, ey = y - a.y - t * dy;
-            const double err = ex * ex + ey * ey;
-            if (err < best) {
-                best = err;
-                best_s = i + t;
-            }
-        }
-        // Tangent extensions beyond both ends (matching CareerCourse.project).
-        for (int end_idx = 0; end_idx < 2; ++end_idx) {
-            const auto& p = (end_idx == 0) ? points_.front() : points_.back();
-            const double origin = (end_idx == 0) ? 0. : static_cast<double>(len);
-            const double a = p.heading * kDegToRad;
-            const double extra = -(x - p.x) * std::sin(a) + (y - p.y) * std::cos(a);
-            if ((end_idx == 0 && extra < 0.) || (end_idx == 1 && extra > 0.)) {
-                const double lat = (x - p.x) * std::cos(a) + (y - p.y) * std::sin(a);
-                const double err = lat * lat;
-                if (err < best) {
-                    best = err;
-                    best_s = origin + extra;
-                }
-            }
-        }
-        const auto center = sample_at(best_s, 0.);
-        const double hr = center.heading * kDegToRad;
-        const double lat = (x - center.x) * std::cos(hr) + (y - center.y) * std::sin(hr);
-        return sample_at(best_s, lat);
+        const double seg_l = seg_len_[i];
+        const double t = seg_l > 0. ? std::clamp((sw - cum_s_[i]) / seg_l, 0., 1.) : 0.;
+        const auto& a = points_[i];
+        const auto& b = points_[(i + 1) % n];
+        const double cx = a.x + (b.x - a.x) * t;
+        const double cy = a.y + (b.y - a.y) * t;
+        const double cz = a.z + (b.z - a.z) * t;
+        const double h = blend_angle(a.heading, b.heading, t);
+        const double g = a.grade + (b.grade - a.grade) * t;
+        const double rad = h * kDegToRad;
+        out.s = sw;
+        out.lateral = lateral;
+        out.x = cx + lateral * std::cos(rad);
+        out.y = cy + lateral * std::sin(rad);
+        out.z = cz;
+        out.heading = h;
+        out.grade = g;
+        fill_frame(out);
+        out.on_asphalt = std::fabs(lateral) <= asphalt_half_;
+        return out;
     }
 
-    GameRoadSample project_polyline_closed(double x, double y) const {
+    struct PolylineHint {
+        int nearest = -1;
+        std::uint64_t cell = 0;
+        double x = 0., y = 0., s = 0., safe_motion = 0.;
+    };
+
+    GameRoadSample project_polyline(double x, double y, PolylineHint* hint = nullptr, double s_hint = 0.) const {
         const int n = static_cast<int>(points_.size());
+        const bool closed = kind_ == GameRoadKind::PolylineClosed;
+        const int count = closed ? n : n - 1;
+        const int stride = closed ? 2 : 8;
         const int cx = static_cast<int>(std::floor(x / 32.));
         const int cy = static_cast<int>(std::floor(y / 32.));
+        const auto cell = cell_key(cx, cy);
+
         int nearest = -1;
-        double best_coarse = INFINITY;
-        for (int dx = -1; dx <= 1; ++dx) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                auto it = grid_.find(cell_key(cx + dx, cy + dy));
-                if (it == grid_.end()) continue;
-                for (int idx : it->second) {
-                    const double d2 = (points_[idx].x - x) * (points_[idx].x - x) +
-                                      (points_[idx].y - y) * (points_[idx].y - y);
-                    if (d2 < best_coarse) {
-                        best_coarse = d2;
-                        nearest = idx;
-                    }
+        double best_coarse = INFINITY, second = INFINITY;
+        // 同一网格内，位移小于最近与次近距离差的一半时，粗搜索结果必然相同。
+        if (hint && hint->nearest >= 0 && cell == hint->cell && std::fabs(s_hint - hint->s) <= 8. &&
+            std::hypot(x - hint->x, y - hint->y) < hint->safe_motion) {
+            nearest = hint->nearest;
+        }
+        const bool reused = nearest >= 0;
+        const auto check_coarse = [&](int i) {
+            const double dx = points_[i].x - x, dy = points_[i].y - y;
+            const double d2 = dx * dx + dy * dy;
+            if (d2 < best_coarse) {
+                second = best_coarse;
+                best_coarse = d2;
+                nearest = i;
+            } else {
+                second = std::min(second, d2);
+            }
+        };
+        if (!reused) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const auto it = grid_.find(cell_key(cx + dx, cy + dy));
+                    if (it != grid_.end()) for (int i : it->second) check_coarse(i);
                 }
             }
-        }
-        if (nearest < 0) {
-            for (int idx = 0; idx < n; idx += 2) {
-                const double d2 = (points_[idx].x - x) * (points_[idx].x - x) +
-                                  (points_[idx].y - y) * (points_[idx].y - y);
-                if (d2 < best_coarse) {
-                    best_coarse = d2;
-                    nearest = idx;
-                }
+            if (nearest < 0) {
+                for (int i = 0; i < n; i += stride) check_coarse(i);
             }
         }
+
         double best = INFINITY, best_s = 0.;
-        for (int off = -8; off <= 8; ++off) {
-            int i = (nearest + off) % n;
-            if (i < 0) i += n;
+        int best_segment = 0;
+        const int lo = closed ? nearest - 8 : std::max(0, nearest - 12);
+        const int hi = closed ? nearest + 9 : std::min(count, nearest + 13);
+        for (int off = lo; off < hi; ++off) {
+            const int i = closed ? (off % n + n) % n : off;
             const auto& a = points_[i];
             const auto& b = points_[(i + 1) % n];
             const double dx = b.x - a.x, dy = b.y - a.y;
@@ -573,13 +536,42 @@ private:
             const double err = ex * ex + ey * ey;
             if (err < best) {
                 best = err;
-                best_s = cum_s_[i] + seg_len_[i] * t;
+                best_segment = i;
+                best_s = closed ? cum_s_[i] + seg_len_[i] * t : i + t;
             }
         }
-        const auto center = sample_at(best_s, 0.);
+        if (!closed) {
+            // 开放道路两端按原切线外推。
+            for (int end_idx = 0; end_idx < 2; ++end_idx) {
+                const auto& p = (end_idx == 0) ? points_.front() : points_.back();
+                const double origin = (end_idx == 0) ? 0. : static_cast<double>(n - 1);
+                const double a = p.heading * kDegToRad;
+                const double extra = -(x - p.x) * std::sin(a) + (y - p.y) * std::cos(a);
+                if ((end_idx == 0 && extra < 0.) || (end_idx == 1 && extra > 0.)) {
+                    const double lat = (x - p.x) * std::cos(a) + (y - p.y) * std::sin(a);
+                    const double err = lat * lat;
+                    if (err < best) {
+                        best = err;
+                        best_s = origin + extra;
+                    }
+                }
+            }
+        }
+        if (hint && best > shoulder_half_ * shoulder_half_) {
+            *hint = {};
+            if (reused) return project(x, y);
+        } else if (hint && !reused) {
+            const double nearest_distance = std::sqrt(best_coarse);
+            const double next_distance = std::sqrt(second);
+            const double safe_motion = std::min(16., 0.5 * (next_distance - nearest_distance));
+            *hint = {nearest, cell, x, y, best_s, safe_motion};
+        }
+
+        const auto center = closed ? sample_polyline_closed(best_s, 0., best_segment) : sample_at(best_s);
+        if (hint) hint->s = center.s;
         const double hr = center.heading * kDegToRad;
         const double lat = (x - center.x) * std::cos(hr) + (y - center.y) * std::sin(hr);
-        return sample_at(best_s, lat);
+        return closed ? sample_polyline_closed(best_s, lat, best_segment) : sample_at(best_s, lat);
     }
 
     GameRoadKind kind_;
@@ -591,11 +583,13 @@ private:
     std::vector<double> y_table_;
     std::vector<GameRoadPoint> points_;
     std::vector<double> seg_len_, cum_s_;
-    std::unordered_map<std::int64_t, std::vector<int>> grid_;
+    std::unordered_map<std::uint64_t, std::vector<int>> grid_;
     Surface flat_surface_{};
     mutable Surface wheel_planes_[4]{};
     mutable bool wheel_planes_ready_ = false;
     mutable double wheel_s_hint_[4]{};
+    mutable std::array<PolylineHint, 4> wheel_polyline_hints_{};
+    mutable PolylineHint polyline_hint_{};
     mutable bool has_wheel_s_hint_ = false;
 };
 

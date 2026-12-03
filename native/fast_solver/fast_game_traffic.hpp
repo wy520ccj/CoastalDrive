@@ -678,6 +678,24 @@ public:
         }
     }
 
+    bool is_recovery_clear(double x, double y, double heading_deg, double half_w, double half_l) const {
+        const double h = heading_deg * kDegToRad;
+        const double ch = std::cos(h), sh = std::sin(h);
+        const Obb2D target{x, y, {ch, sh}, {-sh, ch},
+                          (half_w > 0. ? half_w : spec_.half_width) + 0.6,
+                          (half_l > 0. ? half_l : spec_.half_length) + 2.5};
+        for (const auto& agent : agents_) {
+            if (!agent.active) continue;
+            const double npc_h = agent.heading * kDegToRad;
+            const double npc_ch = std::cos(npc_h), npc_sh = std::sin(npc_h);
+            const Obb2D npc{agent.x, agent.y, {npc_ch, npc_sh}, {-npc_sh, npc_ch},
+                            spec_.half_width, spec_.half_length};
+            double nx, ny, depth;
+            if (obb_overlap_2d(target, npc, nx, ny, depth)) return false;
+        }
+        return true;
+    }
+
     void reset(const GameRoad& road, int count, int seed, double span_in, double player_s) {
         setup_lanes(road);
         agents_.clear();

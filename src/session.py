@@ -209,7 +209,7 @@ class Session:
             self.abs_enabled, self.tcs_enabled, enabled, base_config=self.base_vehicle_config)
 
     def start(self, seed=None, *, countdown=True, mode=None, track=None, settle_initial=False, career_event_id=None,
-              challenge_spec=None, build=None, sector_chase=False, practice_sector=None):
+              challenge_spec=None, build=None, sector_chase=False, practice_sector=None, traffic_count=None):
         self.stop_clock()
         chosen_track = get_track(track) if track is not None else self.track
         chosen_mode = self.mode if mode is None else mode
@@ -281,13 +281,14 @@ class Session:
         track = chosen_track.id.value
         self.phase = Phase.LOADING
         self.notice = ""
-        traffic_count = 8 if chosen_mode == GameMode.FREE_DRIVE and track != "test" else 0
-        density = TRAFFIC_DENSITIES[self.traffic_density]
-        if chosen_mode in OVERTAKE_ROUTES:
-            density = TRAFFIC_DENSITIES["normal"]
-        if (track == "endless" and chosen_mode not in (GameMode.CAREER, *BRAKING_MODES, *SLALOM_MODES)
-                and chosen_mode not in SPRINT_ROUTES):
-            traffic_count = density.cars
+        density = TRAFFIC_DENSITIES["normal" if chosen_mode in OVERTAKE_ROUTES else self.traffic_density]
+        if traffic_count is None:
+            traffic_count = 8 if chosen_mode == GameMode.FREE_DRIVE and track != "test" else 0
+            if (track == "endless" and chosen_mode not in (GameMode.CAREER, *BRAKING_MODES, *SLALOM_MODES)
+                    and chosen_mode not in SPRINT_ROUTES):
+                traffic_count = density.cars
+        else:
+            traffic_count = max(0, int(traffic_count))
         if seed is not None:
             self.seed = seed
         if (track != self.simulation.track

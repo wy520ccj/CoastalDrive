@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           python -m ruff check --select E9,F63,F7,F82 src tests tools
-          python -m ruff check src/simulation.py src/game_fast_backend.py src/session.py tools/ue5 tests/test_game_fast_backend.py tests/test_core.py
+          python -m ruff check src/simulation.py src/game_fast_backend.py src/session.py src/snapshot_wire.py tools/ue5 tests/test_game_fast_backend.py tests/test_ue5_game_host.py tests/test_physics_wire.py tests/test_core.py
 
       - name: Build C++20 fast_solver DLLs (MSVC)
         shell: pwsh
@@ -50,6 +50,6 @@ jobs:
         shell: pwsh
         run: python -m pytest --collect-only -q
 
-      - name: Run C++20 fast solver & diagnostics regression
+      - name: Run C++20 fast solver, UE5 host & core regression
         shell: pwsh
-        run: python -m pytest tests/test_game_fast_backend.py tests/test_core.py -v -s
+        run: python -m pytest tests/test_game_fast_backend.py tests/test_ue5_game_host.py tests/test_physics_wire.py tests/test_core.py -v -s

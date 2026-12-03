@@ -234,7 +234,7 @@ static void unsprung_gyro_impulse(const UnsprungFixed *w,const double body_torqu
 }
 
 static void unsprung_ports(const UnsprungFixed *w,const double torque[10],const double speed[10],
-                           const double inertial_torques[3],double result[10]) {
+                           const double inertial_torques[3],double result[10],double gear_loss_transition=0.) {
     double drive=w->ratio*(torque[1]-torque[2]);
     double axle[2]={w->share*drive-w->final_drive*(w->share*inertial_torques[0]+inertial_torques[1]),
         (1-w->share)*drive-w->final_drive*((1-w->share)*inertial_torques[0]+inertial_torques[2])};
@@ -242,6 +242,8 @@ static void unsprung_ports(const UnsprungFixed *w,const double torque[10],const 
     if (w->ratio!=0.&&!w->synchronizing) {
         result[1]=speed[1]/(w->dt*w->response[1]);
         double slope=torque[1]*speed[2]>=0. ? 1-w->efficiency : 1-1/w->efficiency;
+        // 近零速按轴速连续衰减损耗矩，跨过零点时保持被动耗散。
+        if (gear_loss_transition>0.) slope*=fmin(1.,fabs(speed[2])/gear_loss_transition);
         result[2]=torque[2]-slope*torque[1];
     } else {
         result[1]=w->ratio!=0. ? torque[1]-lab_joint_clip(torque[1]+speed[1]/(w->dt*w->response[1]),
@@ -263,7 +265,7 @@ static void unsprung_ports(const UnsprungFixed *w,const double torque[10],const 
 }
 
 static void unsprung_fixed_values(const UnsprungFixed *w,const UnsprungConfiguration *g,
-                                  const double values[34],double residual[34],UnsprungDetails *details) {
+                                  const double values[34],double residual[34],UnsprungDetails *details,double gear_loss_transition=0.) {
     const double *end=values,*forces=values+16,*torques=values+24;
     double inertial_torques[3],spin[3],rotor_bias[3],body_torque[3],wheel_moment[3]={0.};
     for (int j=0;j<3;++j) {
@@ -327,5 +329,5 @@ static void unsprung_fixed_values(const UnsprungFixed *w,const UnsprungConfigura
         for (int i=0;i<3;++i) residual[3+i]-=details->gyro[i];
     } else memset(details->gyro,0,sizeof(details->gyro));
     for (int i=0;i<10;++i) details->speed[i]=unsprung_dot(w->ports[i],end,16);
-    unsprung_ports(w,torques,details->speed,inertial_torques,residual+24);
+    unsprung_ports(w,torques,details->speed,inertial_torques,residual+24,gear_loss_transition);
 }

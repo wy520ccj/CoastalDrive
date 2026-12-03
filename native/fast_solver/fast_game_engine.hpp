@@ -92,6 +92,13 @@ struct GameSnapshot {
     int half_step_retry_count;
     int emergency_damped_count;
     int last_solver_status;
+
+    double wheel_contact_point[4][3];
+    double wheel_contact_normal[4][3];
+    double wheel_suspension_force[4];
+    double grade_force;
+    double engine_torque, clutch_torque, drive_torque;
+    int shift_phase;
 };
 
 }  // namespace fast_solver
@@ -102,6 +109,7 @@ struct GameSnapshot {
 #define FAST_GAME_API extern "C" __declspec(dllimport)
 #endif
 
+// 既有入口只写入旧版快照大小。
 FAST_GAME_API int fast_game_create(
     const fast_solver::VehicleParams* vehicle,
     const fast_solver::GameRoadDesc* road,
@@ -121,6 +129,17 @@ FAST_GAME_API int fast_game_snapshot(
 FAST_GAME_API int fast_game_reset(
     void* handle,
     const fast_solver::GameWorldConfig* world_cfg,
+    fast_solver::GameSnapshot* out_snapshot);
+
+// 成功时写入完整 v2 快照；车位被占用时返回 1。
+FAST_GAME_API int fast_game_recover_player(
+    void* handle,
+    const fast_solver::GameWorldConfig* pose_cfg,
+    int check_traffic,
+    fast_solver::GameSnapshot* out_snapshot);
+
+FAST_GAME_API int fast_game_snapshot_v2(
+    void* handle,
     fast_solver::GameSnapshot* out_snapshot);
 
 FAST_GAME_API void fast_game_destroy(void* handle);

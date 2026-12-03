@@ -35,14 +35,16 @@ struct AlgebraicJacobian {
     const State& residual;
     const UnsprungDetails& details;
     State probe;
+    double gear_loss_transition;
     DotProbe<16> inertia[16], ports[10], down[3], engine, contact[4][2];
     DotProbe<10> torques[16];
     DotProbe<4> fx[16], fy[16];
     double normal[16]{}, inertial[3], rotor[3], wheel_moment[4][3]{};
 
     AlgebraicJacobian(const UnsprungFixed& fixed, const UnsprungConfiguration& geometry,
-                      const State& state, const State& values, const UnsprungDetails& info)
-        : w(fixed), g(geometry), base(state), residual(values), details(info), probe(state) {
+                      const State& state, const State& values, const UnsprungDetails& info, double loss_transition)
+        : w(fixed), g(geometry), base(state), residual(values), details(info), probe(state),
+          gear_loss_transition(loss_transition) {
         engine.prepare(w.engine, base.data());
         for (int i = 0; i < 3; ++i) {
             down[i].prepare(w.downstream[i], base.data());
@@ -150,7 +152,7 @@ struct AlgebraicJacobian {
             }
             for (int i = 0; i < 10; ++i)
                 port_speeds[i] = ports[i].replace(column, w.ports[i][column] * value);
-            unsprung_ports(&w, probe.data() + 24, port_speeds, downstream_torques, out.data() + 24);
+            unsprung_ports(&w, probe.data() + 24, port_speeds, downstream_torques, out.data() + 24, gear_loss_transition);
         } else if (force_probe) {
             const int i = force_wheel;
             const double sx = details.surface[i][0], sy = details.surface[i][1];
@@ -159,7 +161,7 @@ struct AlgebraicJacobian {
             out[column] = value - lab_joint_clip(value + details.speed[0] / (w.dt * w.response[0]), -w.clutch, w.clutch);
         } else if (torque < 3 || torque >= 7) {
             // Gear and axle-bias limits couple driveline torque ports.
-            unsprung_ports(&w, probe.data() + 24, details.speed, inertial, out.data() + 24);
+            unsprung_ports(&w, probe.data() + 24, details.speed, inertial, out.data() + 24, gear_loss_transition);
         } else {
             const double cap = w.brakes[torque - 3];
             out[column] = value - lab_joint_array_clip(value + details.speed[torque] / (w.dt * w.response[torque]), -cap, cap);

@@ -15,6 +15,7 @@ import math
 import os
 import socket
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass, replace
@@ -82,6 +83,7 @@ from garage_setup import (
 )
 from highway_curve import HighwayCurve
 from highway_run import TRAFFIC_DENSITIES
+from impact_events import ImpactEvent
 from paths import user_data
 from race import GameMode
 from session import Phase, Session
@@ -394,6 +396,60 @@ def _is_parent_alive(parent_pid: int) -> bool:
         ctypes.windll.kernel32.CloseHandle(handle)
 
 
+class DistanceChallengeStore:
+    """按地图与车流密度保存五公里挑战的最佳成绩。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.records: dict[str, tuple[int, float]] = {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(data, dict):
+            return
+        for key, record in data.items():
+            if not isinstance(record, list) or len(record) != 2:
+                continue
+            stars, seconds = record
+            if type(stars) is int and 1 <= stars <= 3 and (
+                type(seconds) in (int, float) and 0 < seconds < math.inf
+            ):
+                self.records[key] = (stars, float(seconds))
+
+    def record(self, key: str, stars: int, seconds: float) -> None:
+        best = self.records.get(key)
+        if best is not None and (stars, -seconds) <= (best[0], -best[1]):
+            return
+        records = self.records | {key: (stars, seconds)}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent, delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(records, stream, allow_nan=False)
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.records = records
+
+
+class InvalidCommandValue(ValueError):
+    """UDP 命令参数无法转换为界面所需的数值。"""
+
+
+def _command_int(value: object) -> int:
+    if isinstance(value, bool):
+        raise InvalidCommandValue
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise InvalidCommandValue from exc
+
+
 class UE5GameHost:
     """维护唯一权威物理世界、多地图切换、生涯存档、车库改装与完整音频。"""
 
@@ -428,13 +484,15 @@ class UE5GameHost:
         self._last_solver_emergency_count = 0
         self.traffic_density = traffic_density if traffic_density in TRAFFIC_DENSITIES else "normal"
 
+        self._run_traffic_density = self.traffic_density
         self.data_root = user_data()
         self.garage_dir = self.data_root / "career-garage"
         self.workspace_path = workspace_vehicle_path()
         self.career = CareerProgress(self.data_root / "career.json")
-        self.mode_store = DrivingModeStore()
-        self.audio_store = AudioSettingsStore()
-        self.settings_store = GameSettingsStore()
+        self.distance_challenge = DistanceChallengeStore(self.data_root / "distance-challenge-best.json")
+        self.mode_store = DrivingModeStore(self.data_root / "driving-mode.json")
+        self.audio_store = AudioSettingsStore(self.data_root / "audio.json")
+        self.settings_store = GameSettingsStore(self.data_root / "game-settings.json")
 
         self.active_map, self.event, self.run_mode = self._resolve_initial_selection(
             map_id, event_id, run_mode
@@ -847,9 +905,9 @@ class UE5GameHost:
             "setup_fields": setup_fields,
             "settings": {
                 "driving_mode": self.mode_store.mode.value,
-                "abs": bool(self.session.abs_enabled),
-                "tcs": bool(self.session.tcs_enabled),
-                "esc": bool(self.session.esc_enabled),
+                "abs": self.mode_store.abs_enabled,
+                "tcs": self.mode_store.tcs_enabled,
+                "esc": self.mode_store.esc_enabled,
                 "use_mph": self.settings_store.speed_unit == "mph",
                 "body_half_width_m": self.session.vehicle_config.collision_half_width,
                 "body_half_length_m": self.session.vehicle_config.collision_half_length,
@@ -1078,6 +1136,7 @@ class UE5GameHost:
         self.session.set_tcs_enabled(self.mode_store.tcs_enabled)
         self.session.set_esc_enabled(self.mode_store.esc_enabled)
         self.session.traffic_density = self.traffic_density
+        self._run_traffic_density = self.traffic_density
 
         if self.run_mode == "career":
             self.active_map = MAP_BY_ID[EVENT_MAP_ID[self.event.id]]
@@ -1124,11 +1183,8 @@ class UE5GameHost:
                 countdown=False,
                 mode=GameMode.FREE_DRIVE,
                 track=self.active_map.track,
+                traffic_count=0,
             )
-            if self.session.simulation.traffic_count > 0:
-                self.session.simulation.traffic_count = 0
-                self.session.simulation.reset(self.active_map.seed)
-                self.session.sync_snapshots()
 
         self._accum = 0.0
         self._sim_tick_count = 0
@@ -1137,8 +1193,32 @@ class UE5GameHost:
         self._play_cue("confirm")
         self._state_dirty = True
 
+    def _pause(self) -> None:
+        self.session.pause()
+        self._accum = 0.0
+        self._play_cue("select")
+        self._state_dirty = True
+
+    def _resume(self) -> None:
+        self.music_preview = False
+        self.session.resume()
+        self._last_tick_t = time.perf_counter()
+        self._accum = 0.0
+        self._play_cue("confirm")
+        self._state_dirty = True
+
+    def _recover(self) -> None:
+        self.session.reset_player()
+        self._impact_intensity = 0.0
+        self.status_notice = self.session.notice or "已复位至当前路段中心"
+        if self.session.phase == Phase.RESULTS:
+            self._handle_run_finished()
+        self._send_snapshot()
+        self._state_dirty = True
+
     def _return_to_menu(self) -> None:
         self.session.keyboard.clear()
+        self._accum = 0.0
         self.session.phase = Phase.MENU
         self.music_preview = False
         self.result_summary = None
@@ -1176,6 +1256,8 @@ class UE5GameHost:
         if self._result_recorded:
             return
         self._result_recorded = True
+        self.session.keyboard.clear()
+        self._accum = 0.0
 
         if self.active_map.track == "coastal" and self.run_mode == "time_trial":
             race = self.session.race.snapshot
@@ -1202,6 +1284,13 @@ class UE5GameHost:
             succeeded = bool(hw.succeeded)
             self._play_cue("success" if succeeded else "failure")
             stars = 3 if succeeded and hw.elapsed <= 140.0 else (2 if succeeded and hw.elapsed <= 180.0 else (1 if succeeded else 0))
+            record_key = f"{self.active_map.id}:{self._run_traffic_density}"
+            if succeeded:
+                try:
+                    self.distance_challenge.record(record_key, stars, hw.elapsed)
+                except OSError:
+                    self.status_notice = "挑战成绩未能保存，请检查存储目录"
+            best_stars, best_seconds = self.distance_challenge.records.get(record_key, (0, None))
             self.result_summary = {
                 "succeeded": succeeded,
                 "stars": stars,
@@ -1210,8 +1299,8 @@ class UE5GameHost:
                 "reason": str(hw.reason or ("完成 5 公里无碰撞挑战" if succeeded else "5 公里无碰撞挑战结束")),
                 "credits_earned": 0,
                 "unlocked": [],
-                "best_seconds": None,
-                "best_stars": 0,
+                "best_seconds": None if best_seconds is None else round(best_seconds, 2),
+                "best_stars": best_stars,
             }
             self._state_dirty = True
             return
@@ -1246,7 +1335,7 @@ class UE5GameHost:
             self._send_state()
             return
         self.last_cmd_seq = seq
-        op = str(cmd.get("op", ""))
+        op = cmd.get("op", "")
         self.status_notice = ""
         try:
             if op == "select_map":
@@ -1314,17 +1403,13 @@ class UE5GameHost:
                 self._start_run(self.run_mode)
             elif op == "pause":
                 if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
-                    self.session.pause()
-                    self._play_cue("select")
-                    self._state_dirty = True
+                    self._pause()
             elif op == "resume":
                 if self.session.phase == Phase.PAUSED:
-                    self.music_preview = False
-                    self.session.resume()
-                    self._last_tick_t = time.perf_counter()
-                    self._accum = 0.0
-                    self._play_cue("confirm")
-                    self._state_dirty = True
+                    self._resume()
+            elif op == "recover":
+                if self.session.phase == Phase.DRIVING:
+                    self._recover()
             elif op == "menu":
                 self._return_to_menu()
             elif op == "ui_cue":
@@ -1348,25 +1433,36 @@ class UE5GameHost:
                     self._state_dirty = True
                     self._send_snapshot()
             elif op == "select_paint":
-                idx = int(cmd.get("paint_index", 0))
-                if 0 <= idx < len(SKINS):
-                    self.paint_index = idx
-                    save_paint(self.garage_dir, self.vehicle.design_id, idx)
-                    self.status_notice = f"已更换车漆：{SKINS[idx].name}"
-                    self._play_cue("select")
-                    self._state_dirty = True
-                    self._send_snapshot()
+                idx = _command_int(cmd.get("paint_index", 0))
+                if not 0 <= idx < len(SKINS):
+                    raise InvalidCommandValue
+                save_paint(self.garage_dir, self.vehicle.design_id, idx)
+                self.paint_index = idx
+                self.status_notice = f"已更换车漆：{SKINS[idx].name}"
+                self._play_cue("select")
+                self._state_dirty = True
+                self._send_snapshot()
             elif op == "reset_paint":
                 idx = DEFAULT_PAINT.get(self.vehicle.design_id, 0)
-                self.paint_index = idx
                 save_paint(self.garage_dir, self.vehicle.design_id, idx)
+                self.paint_index = idx
                 self.status_notice = f"已恢复原厂车漆：{SKINS[idx].name}"
                 self._play_cue("select")
                 self._state_dirty = True
                 self._send_snapshot()
             elif op == "set_setup":
                 key = str(cmd.get("key", ""))
-                val = float(cmd.get("value", 0.0))
+                value = cmd.get("value")
+                try:
+                    val = float(value) if not isinstance(value, bool) else math.nan
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise InvalidCommandValue from exc
+                if not math.isfinite(val):
+                    raise InvalidCommandValue
+                if key not in SETUP_BY_KEY and key not in ("power_pct", "mass_pct", "drag_pct"):
+                    self.status_notice = "未知调校参数，未保存"
+                    self._send_state()
+                    return
                 base_cfg = vehicle_design(self.vehicle.design_id).config
                 if key == "power_pct":
                     pct = max(100.0, min(120.0, val)) / 100.0
@@ -1440,15 +1536,19 @@ class UE5GameHost:
             elif op == "set_driving_mode":
                 mode_str = str(cmd.get("mode", "game"))
                 new_mode = DrivingMode.SIMULATION if mode_str == "simulation" else DrivingMode.GAME
-                self.mode_store.save(
+                saved = self.mode_store.save(
                     new_mode,
                     abs_enabled=self.mode_store.abs_enabled,
                     tcs_enabled=self.mode_store.tcs_enabled,
                     esc_enabled=self.mode_store.esc_enabled,
                 )
-                if self.session.phase == Phase.MENU:
+                if not saved:
+                    self.status_notice = self.mode_store.notice
+                elif self.session.phase == Phase.MENU:
                     self.session.set_driving_mode(new_mode)
-                self.status_notice = "已切换至困难模拟" if new_mode == DrivingMode.SIMULATION else "已切换至游戏驾驶"
+                    self.status_notice = "已切换至困难模拟" if new_mode == DrivingMode.SIMULATION else "已切换至游戏驾驶"
+                else:
+                    self.status_notice = "已保存，下一场驾驶生效"
                 self._play_cue("select")
                 self._state_dirty = True
             elif op == "toggle_assist":
@@ -1462,16 +1562,20 @@ class UE5GameHost:
                     tcs_en = not tcs_en
                 elif which == "esc":
                     esc_en = not esc_en
-                self.mode_store.save(
+                saved = self.mode_store.save(
                     self.mode_store.mode,
                     abs_enabled=abs_en,
                     tcs_enabled=tcs_en,
                     esc_enabled=esc_en,
                 )
-                if self.session.phase == Phase.MENU:
+                if not saved:
+                    self.status_notice = self.mode_store.notice
+                elif self.session.phase == Phase.MENU:
                     self.session.set_abs_enabled(abs_en)
                     self.session.set_tcs_enabled(tcs_en)
                     self.session.set_esc_enabled(esc_en)
+                else:
+                    self.status_notice = "已保存，下一场驾驶生效"
                 self._play_cue("select")
                 self._state_dirty = True
             elif op == "toggle_unit":
@@ -1480,19 +1584,22 @@ class UE5GameHost:
                 self._play_cue("select")
                 self._state_dirty = True
             elif op == "set_gameplay":
-                fov = int(cmd.get("fov", self.settings_store.fov))
+                fov = _command_int(cmd.get("fov", self.settings_store.fov))
+                dynamic_fov = cmd.get("dynamic_fov", self.settings_store.dynamic_fov)
+                if not isinstance(dynamic_fov, bool):
+                    raise InvalidCommandValue
                 self.settings_store.fov = max(60, min(82, fov))
-                self.settings_store.dynamic_fov = bool(cmd.get("dynamic_fov", self.settings_store.dynamic_fov))
+                self.settings_store.dynamic_fov = dynamic_fov
                 self.settings_store.save()
                 self._play_cue("select")
                 self._state_dirty = True
             elif op == "set_audio":
-                master = max(0, min(100, int(cmd.get("master", self.audio_store.master_volume))))
-                effects = max(0, min(100, int(cmd.get("effects", self.audio_store.effects_volume))))
-                engine = max(0, min(100, int(cmd.get("engine", self.audio_store.engine_volume))))
-                music = max(0, min(100, int(cmd.get("music", self.audio_store.music_volume))))
-                ui_vol = max(0, min(100, int(cmd.get("ui", self.audio_store.ui_volume))))
-                radio = int(cmd.get("radio", self.audio_store.radio_station)) % len(STATIONS)
+                master = max(0, min(100, _command_int(cmd.get("master", self.audio_store.master_volume))))
+                effects = max(0, min(100, _command_int(cmd.get("effects", self.audio_store.effects_volume))))
+                engine = max(0, min(100, _command_int(cmd.get("engine", self.audio_store.engine_volume))))
+                music = max(0, min(100, _command_int(cmd.get("music", self.audio_store.music_volume))))
+                ui_vol = max(0, min(100, _command_int(cmd.get("ui", self.audio_store.ui_volume))))
+                radio = _command_int(cmd.get("radio", self.audio_store.radio_station)) % len(STATIONS)
                 self.audio_store.save(
                     master_volume=master,
                     effects_volume=effects,
@@ -1513,7 +1620,7 @@ class UE5GameHost:
                 self._play_cue("select")
                 self._state_dirty = True
             elif op == "cycle_radio":
-                step = int(cmd.get("step", 1))
+                step = _command_int(cmd.get("step", 1))
                 self._cycle_radio(step)
             elif op == "toggle_mute":
                 self._toggle_mute()
@@ -1522,7 +1629,9 @@ class UE5GameHost:
             elif op == "quit":
                 self.running = False
                 return
-        except Exception as exc:  # noqa: BLE001 - 外部文件/设备边界记录至 stderr，不把原始异常文案裸露到界面
+        except InvalidCommandValue:
+            self.status_notice = "参数数值无效，未保存"
+        except (OSError, ValueError) as exc:
             print(f"[UE5GameHost] command '{op}' failed: {exc}", file=sys.stderr, flush=True)
             self.status_notice = "当前操作未能保存，请稍后重试"
             self._state_dirty = True
@@ -1564,20 +1673,16 @@ class UE5GameHost:
             self.last_action_seq = action_seq
             if action_flag == 1:
                 if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
-                    self.session.pause()
-                    self._play_cue("select")
-                    self._state_dirty = True
+                    self._pause()
                 elif self.session.phase == Phase.PAUSED:
-                    self.music_preview = False
-                    self.session.resume()
-                    self._last_tick_t = time.perf_counter()
-                    self._accum = 0.0
-                    self._play_cue("confirm")
-                    self._state_dirty = True
+                    self._resume()
             elif action_flag == 2 and self.session.phase in (
                 Phase.DRIVING, Phase.COUNTDOWN, Phase.PAUSED, Phase.RESULTS
             ):
                 self._start_run(self.run_mode)
+            elif action_flag == 3 and self.session.phase == Phase.DRIVING:
+                self._recover()
+                return
 
         if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
             kb = self.session.keyboard
@@ -1599,29 +1704,105 @@ class UE5GameHost:
                 break
             except OSError:
                 break
-            self.ue_connected = True
-            if addr[0] == "127.0.0.1" and addr[1] > 0:
-                self.ue_addr = addr
-            text = data.decode("utf-8", errors="ignore").strip()
-            if not text:
+            if addr[0] != "127.0.0.1":
                 continue
+            try:
+                text = data.decode("utf-8").strip()
+                if text.startswith("CTRL "):
+                    parts = text.split()
+                    if len(parts) < 4:
+                        continue
+                    keys_mask, action_flag, action_seq = map(int, parts[1:4])
+                elif text.startswith("CMD "):
+                    _, seq_text, body = text.split(" ", 2)
+                    seq = int(seq_text)
+                    cmd = json.loads(body)
+                    if not isinstance(cmd, dict):
+                        continue
+                else:
+                    continue
+            except (ValueError, RecursionError):
+                continue
+
+            self.ue_connected = True
+            self.ue_addr = addr
             if text.startswith("CTRL "):
-                parts = text.split()
-                if len(parts) >= 4:
-                    try:
-                        self._apply_control(int(parts[1]), int(parts[2]), int(parts[3]))
-                    except ValueError:
-                        pass
-            elif text.startswith("CMD "):
-                parts = text.split(" ", 2)
-                if len(parts) == 3:
-                    try:
-                        seq = int(parts[1])
-                        cmd = json.loads(parts[2])
-                        if isinstance(cmd, dict):
-                            self._apply_command(seq, cmd)
-                    except (ValueError, json.JSONDecodeError):
-                        pass
+                self._apply_control(keys_mask, action_flag, action_seq)
+            else:
+                self._apply_command(seq, cmd)
+                if not self.running:
+                    return
+
+    def _step_driving_ticks(self, dt: float) -> tuple[int, float, tuple[ImpactEvent, ...]]:
+        self._accum += dt
+        if self._accum > FIXED_DT * 6.0:
+            self._accum = FIXED_DT * 4.0
+        steps = 0
+        impacts = []
+        impact_peak = 0.0
+        epoch = self.session.current.contact_epoch
+        while self._accum >= FIXED_DT and steps < 4:
+            before_tick = self.session.current.tick
+            self.session.tick()
+            snap = self.session.current
+            if snap.contact_epoch != epoch:
+                epoch = snap.contact_epoch
+                impacts.clear()
+                impact_peak = 0.0
+            if snap.tick > before_tick:
+                impacts.extend(snap.impacts)
+            if "player_reset" in snap.events:
+                self._impact_intensity = impact_peak = 0.0
+            elif snap.tick > before_tick and snap.impacts:
+                # 冲量换算为等效速度，8 m/s 对应满量程。
+                impulse = max(impact.excess_impulse for impact in snap.impacts)
+                impact_peak = max(impact_peak, min(1.0, impulse / (8.0 * self.session.vehicle_config.mass)))
+            self._sim_tick_count += 1
+            self._accum -= FIXED_DT
+            steps += 1
+            if self.session.phase == Phase.RESULTS:
+                self._handle_run_finished()
+                break
+
+        if not steps:
+            return 0, 0.0, ()
+        if self.session.current.collisions != self._last_collisions:
+            self._last_collisions = int(self.session.current.collisions)
+            self._state_dirty = True
+        diag = self.session.current.solver_diagnostics
+        if diag.fail_count < self._last_solver_fail_count:
+            self._last_solver_fail_count = 0
+            self._last_solver_emergency_count = 0
+        if (
+            diag.emergency_damped_count > self._last_solver_emergency_count
+            or diag.fail_count > self._last_solver_fail_count
+        ):
+            print(
+                f"[UE5GameHost][SolverDiag] map={self.active_map.id} mode={self.run_mode} "
+                f"tick={self.session.current.tick} substeps={diag.substep_count} "
+                f"fails={diag.fail_count} half_retries={diag.half_step_retry_count} "
+                f"emergency_damped={diag.emergency_damped_count} last_status={diag.last_status}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._last_solver_fail_count = diag.fail_count
+            self._last_solver_emergency_count = diag.emergency_damped_count
+        # 自由驾驶驶出非闭合道路延展段或倒车越界时平滑回到起点（闭合环岛与无限高速永不回绕）
+        if (
+            self.run_mode == "free_drive"
+            and self.session.phase == Phase.DRIVING
+            and self.active_map.wrap_max > 0.0
+        ):
+            p = self.session.current.player
+            wx = float(p.position[0])
+            wy = float(p.position[1]) + float(self.session.current.origin_y)
+            s_now = self._project_progress(wx, wy)
+            if s_now >= self.active_map.wrap_max or s_now <= self.active_map.wrap_min:
+                self._start_run("free_drive")
+                self.status_notice = f"已驶完{self.active_map.name}全段，已回到起点继续巡游"
+                self._state_dirty = True
+                return steps, 0.0, ()
+        return steps, impact_peak, tuple(impacts)
 
     def run(self) -> None:
         print(
@@ -1633,8 +1814,10 @@ class UE5GameHost:
         )
         try:
             while self.running:
-                now = time.perf_counter()
                 self._poll_packets()
+                if not self.running:
+                    break
+                now = time.perf_counter()
 
                 if now - self._last_parent_check_t >= 1.0:
                     self._last_parent_check_t = now
@@ -1647,72 +1830,14 @@ class UE5GameHost:
 
                 dt = min(max(0.0, now - self._last_tick_t), 0.05)
                 self._last_tick_t = now
-                stepped = False
-                impact_peak = 0.0
+                stepped, impact_peak, impacts = 0, 0.0, ()
                 in_active_drive = self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING)
                 if in_active_drive:
-                    self._accum += dt
-                    if self._accum > FIXED_DT * 6.0:
-                        self._accum = FIXED_DT * 4.0
-                    steps = 0
-                    while self._accum >= FIXED_DT and steps < 4:
-                        self.session.tick()
-                        snap = self.session.current
-                        if "player_reset" in snap.events:
-                            self._impact_intensity = impact_peak = 0.0
-                        elif snap.impacts:
-                            # 本轮可能合并四个物理步，取其中最大冲量等效速度，8 m/s 满量程。
-                            impulse = max(impact.excess_impulse for impact in snap.impacts)
-                            impact_peak = max(impact_peak, min(1.0, impulse / (8.0 * self.session.vehicle_config.mass)))
-                        self._sim_tick_count += 1
-                        self._accum -= FIXED_DT
-                        steps += 1
-                        stepped = True
-                        if self.session.phase == Phase.RESULTS:
-                            self._handle_run_finished()
-                            break
-                    if stepped and self.session.current.collisions != self._last_collisions:
-                        self._last_collisions = int(self.session.current.collisions)
-                        self._state_dirty = True
-                    if stepped:
-                        diag = self.session.current.solver_diagnostics
-                        if diag.fail_count < self._last_solver_fail_count:
-                            self._last_solver_fail_count = 0
-                            self._last_solver_emergency_count = 0
-                        if (
-                            diag.emergency_damped_count > self._last_solver_emergency_count
-                            or diag.fail_count > self._last_solver_fail_count
-                        ):
-                            print(
-                                f"[UE5GameHost][SolverDiag] map={self.active_map.id} mode={self.run_mode} "
-                                f"tick={self.session.current.tick} substeps={diag.substep_count} "
-                                f"fails={diag.fail_count} half_retries={diag.half_step_retry_count} "
-                                f"emergency_damped={diag.emergency_damped_count} last_status={diag.last_status}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            self._last_solver_fail_count = diag.fail_count
-                            self._last_solver_emergency_count = diag.emergency_damped_count
-                    # 自由驾驶驶出非闭合道路延展段或倒车越界时平滑回到起点（闭合环岛与无限高速永不回绕）
-                    if (
-                        stepped
-                        and self.run_mode == "free_drive"
-                        and self.session.phase == Phase.DRIVING
-                        and self.active_map.wrap_max > 0.0
-                    ):
-                        p = self.session.current.player
-                        wx = float(p.position[0])
-                        wy = float(p.position[1]) + float(self.session.current.origin_y)
-                        s_now = self._project_progress(wx, wy)
-                        if s_now >= self.active_map.wrap_max or s_now <= self.active_map.wrap_min:
-                            self._start_run("free_drive")
-                            impact_peak = 0.0
-                            self.status_notice = f"已驶完{self.active_map.name}全段，已回到起点继续巡游"
-                            self._state_dirty = True
+                    stepped, impact_peak, impacts = self._step_driving_ticks(dt)
 
                 if self.soundscape is not None and self.audio_base is not None:
                     self.soundscape.update(
-                        self.session.current,
+                        replace(self.session.current, impacts=impacts),
                         self.session.phase,
                         self.session.last_control,
                         audio_dt=dt,
