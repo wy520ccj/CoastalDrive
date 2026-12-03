@@ -13,7 +13,7 @@
    2. 物理与玩法内核：[native/fast_solver/](native/fast_solver/) 纯 C++20 120 Hz 权威求解器（独立簧下四轮隐式积分、Pacejka 5.2 / 刷子胎、ABS/TCS/ESC、动力总成与纯 C++20 多车道交通车流）+ [tools/ue5/ue5_game_host.py](tools/ue5/ue5_game_host.py) 玩法与音频宿主。
 2. **车辆动力学实验台（工程验证线）**：
    1. 入口：[launchers/vehicle-lab.cmd](launchers/vehicle-lab.cmd)（源码入口 `src/main.py`）。
-   2. 能力：覆盖 10 种标准试验工况、A/B 曲线叠加对比、C++20 快速求解器与参考求解器对照、ISO 路面激励、历史快照、CSV 信号与 HTML 报告导出。
+   2. 能力：覆盖 16 种工程与国际标准试验工况（含直线加速、自由滑行、FMVSS 126 正弦停滞、ISO 3888-2 麋鹿测试、ISO 7401 扫频与 NHTSA 鱼钩）、A/B 曲线与 V&V 客观评分对比、声明式批处理 CLI 与诊断图谱、C++20 快速求解器与参考求解器对照、ISO 路面激励及 HTML/CSV 报告导出。
 
 ## 下载与运行方式
 
@@ -44,9 +44,9 @@ UE5 新版源码与场景资产已完整纳入本仓库 `ue5/` 目录，目前�
 
 | 能力 | 说明 |
 |---|---|
-| 标准工况 | 直线制动、阶跃转向、固定转角、正弦转向、执行器输入、定圆、参考双移线、对开附着制动、单侧凸起/轮跳、单侧凸起/制动 |
-| 工程分析 | 速度/加速度、横摆/侧偏、轮胎力与载荷转移、悬架行程曲线，以及制动/操稳/乘坐与接地指标 |
-| 对比与证据 | A/B 叠加、完整车辆配置、CSV 信号与 HTML 报告，支持 C++20 快速求解器与参考求解器对照复算 |
+| 标准工况 | 覆盖 16 种工况：直线制动、阶跃转向、固定转角、正弦转向、执行器输入、定圆、参考双移线、对开附着制动、单侧凸起/轮跳、单侧凸起/制动，以及直线全油门加速、空挡自由滑行、FMVSS 126 正弦停滞、ISO 3888-2 麋鹿测试、ISO 7401 正弦扫频与 NHTSA 鱼钩抗侧翻 |
+| 工程分析 | 速度/加速度、横摆/侧偏、轮胎力与载荷转移、悬架行程、动力传动与四轮制动压力曲线，以及 5 组制动/操稳/乘坐/接地/标准工况自动裁决指标 |
+| 对比与证据 | A/B 叠加与 ISO/TS 18571 风格 V&V 客观评分、完整车辆配置、CSV 信号与 HTML 报告、`tools/physics/lab_batch.py` 声明式批处理 DOE 与 g-g/相平面/Bode 图谱，支持 C++20 快速求解器与参考求解器对照复算 |
 
 [实验台说明](docs/vehicle-lab.md) · [车辆设计与试驾](docs/vehicle-design-loop.md) · [当前进度](docs/current-progress.md) · [问题反馈](https://github.com/wy520ccj/CoastalDrive/issues)
 
@@ -112,6 +112,6 @@ py -3.14 -m venv .venv
 
 ## 架构约束与素材许可
 
-项目遵循 **Controller → Control → Simulation → Snapshot → 玩法 / 表现 / UI** 单向数据流，Simulation 为 120 Hz 固定步唯一物理权威。协作规则见 [AGENTS.md](AGENTS.md)，阶段路线见 [开发计划](docs/development-plan.md)。
+项目遵循 **Controller → Control → Simulation → Snapshot → 玩法 / 表现 / UI / AI** 单向数据流，Simulation 为 120 Hz 固定步唯一物理权威。协作规则见 [AGENTS.md](AGENTS.md)，阶段路线见 [开发计划 (V3)](docs/development-plan.md)（涵盖基线收口、UE5 模拟量手柄/复位/幽灵补完、Lab <-> UE5 双向闭环与基于 C++20 求解器的强化学习自动驾驶路线）。
 
 素材真实来源、许可与加工记录见 [素材表](docs/asset-register.csv)。驾驶电台包含 Kevin MacLeod 的《Bossa Antigua》《Future Gladiator》（CC BY 4.0），完整署名见 [音频许可](assets/game/audio/License.txt)。
