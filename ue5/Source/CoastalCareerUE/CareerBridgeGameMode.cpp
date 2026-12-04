@@ -2691,6 +2691,8 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         }
         LastToastSeq = IncomingToastSeq;
     }
+    Root->TryGetBoolField(TEXT("telemetry_recording"), bTelemetryRecording);
+    Root->TryGetNumberField(TEXT("telemetry_frames"), TelemetryFrames);
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
     Root->TryGetStringField(TEXT("active_ue_level"), ActiveUeLevel);
     Root->TryGetStringField(TEXT("active_spline_name"), ActiveSplineName);
@@ -2848,6 +2850,7 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         (*Vh)->TryGetStringField(TEXT("name"), ActiveCarName);
         (*Vh)->TryGetStringField(TEXT("category"), ActiveCarCategory);
         (*Vh)->TryGetStringField(TEXT("drive"), ActiveCarDrive);
+        (*Vh)->TryGetStringField(TEXT("controller_mode"), VehicleControllerMode);
         (*Vh)->TryGetStringField(TEXT("pi_letter"), ActiveCarPiLetter);
         (*Vh)->TryGetNumberField(TEXT("pi_score"), ActiveCarPiScore);
         (*Vh)->TryGetNumberField(TEXT("mass_kg"), ActiveCarMassKg);
@@ -7181,6 +7184,10 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         }
         if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right)) KeysMask |= 64;
         if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) KeysMask |= 128;
+        if (PC->WasInputKeyJustPressed(EKeys::F9) && (RacePhaseCode == 1 || RacePhaseCode == 2 || RacePhaseCode == 3))
+        {
+            SendSimpleCommand(TEXT("toggle_telemetry"));
+        }
     }
 
     if (bPerfBench && bBridgeConnected)

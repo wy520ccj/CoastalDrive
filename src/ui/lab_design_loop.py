@@ -1,5 +1,6 @@
 """已完成的参考试验：对照游戏积分配置，保存车辆并进入实际驾驶。"""
 
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -14,6 +15,7 @@ from lab_game_comparison import (
     reference_vehicle,
 )
 from lab_records import LabRecord, export_record
+from paths import resource_root
 from ui.lab_feedback import error_text, log_error
 from ui.lab_widgets import (
     BORDER,
@@ -213,17 +215,56 @@ class DesignLoopPanel:
         self.app.last_report = self.report_path
         self.app.open_report()
 
+    @staticmethod
+    def controller_profile_from_record(record):
+        opts = record.metadata.get("summary", {}).get("options", {})
+        mode = opts.get("controller_mode", "native")
+        if mode == "coord_abs_dyc":
+            return {
+                "mode": "coord_abs_dyc",
+                "version": str(opts.get("controller_version", "v4.0")),
+                "feedback": str(opts.get("feedback_source", "truth")),
+            }
+        return {"mode": "stock_esc"}
+
+    @staticmethod
+    def launch_ue5_standalone():
+        root = resource_root()
+        exe = root / "ue5" / "Packaged" / "Windows" / "CoastalCareerUE.exe"
+        if exe.is_file():
+            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            return exe
+        launcher = root / "launchers" / "game-ue5-standalone.cmd"
+        if launcher.is_file():
+            subprocess.Popen(["cmd", "/c", str(launcher)], cwd=str(root))
+            return launcher
+        return None
+
     def drive(self):
         try:
             vehicle = reference_vehicle(self.record)
             report = export_record(self.record, self.folder("-applied-vehicle"), baseline=self.app.baseline)
-            vehicle = replace(vehicle, report_path=str(report))
+            profile = self.controller_profile_from_record(self.record)
+            vehicle = replace(vehicle, report_path=str(report), controller_profile=profile)
             vehicle.save(self.app.workspace_path)
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.app.show_error("车辆未应用，当前试验保留", error)
             return
         self.app.workspace_vehicle = vehicle
         self.app.next_drive = True
+        if not self.app.offscreen and self.app.on_back is None:
+            try:
+                launched = self.launch_ue5_standalone()
+            except OSError as error:
+                self.app.show_error("已保存工程车，但 UE5 独立版启动失败", error)
+                return
+            if launched is not None:
+                self.progress['fg'] = LAB_ACCENT_A
+                self.progress.setText("已保存工程车与底盘控制器配置，并启动 UE5 独立版试驾。")
+                self.app.notice.setText("已保存工程车并启动 UE5 独立版；若游戏已在运行，可在车库热重载。")
+                return
+            self.app.notice.setText("工程车已保存，但尚未检测到 UE5 独立版；请先运行打包脚本。")
+            return
         self.app.back_to_game()
 
     def close(self):

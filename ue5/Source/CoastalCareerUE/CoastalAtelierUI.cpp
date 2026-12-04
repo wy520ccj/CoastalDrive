@@ -3639,7 +3639,7 @@ namespace
                                         SNew(SBorder).BorderImage(WhiteBox()).BorderBackgroundColor(CarbonCard).Padding(FMargin(14.0f, 10.0f))
                                         [
                                             SNew(STextBlock)
-                                            .Text(FText::FromString(TEXT("驾驶快捷键\nW/S 油门与刹车   A/D 转向   Q/E 倒/进挡   支持标准手柄\nC 切换视角   按住 V 后视   R 原地复位   Shift+R 重开\nH 提示   N 切电台   M 静音   Esc 暂停")))
+                                            .Text(FText::FromString(TEXT("驾驶快捷键\nW/S 油门与刹车   A/D 转向   Q/E 倒/进挡   支持标准手柄\nC 切换视角   按住 V 后视   R 原地复位   Shift+R 重开\nH 提示   F9 实驾遥测   N 切电台   M 静音   Esc 暂停")))
                                             .Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub).AutoWrapText(true)
                                         ]
                                     ]
@@ -3728,6 +3728,24 @@ namespace
                                     if (GM.IsValid()) GM->SendSimpleCommand(TEXT("resume"));
                                     return FReply::Handled();
                                 }, TEXT("atelier/icon-steering.png"), 60.0f)
+                            ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 0.0f, 0.0f, 12.0f))
+                            [
+                                MakeAtelierButton(
+                                    TAttribute<FText>::CreateLambda([this]()
+                                    {
+                                        if (!GM.IsValid()) return FText::FromString(TEXT("实驾遥测（F9）"));
+                                        const FString RecText = GM->bTelemetryRecording
+                                            ? FString::Printf(TEXT("停止并导出遥测 · 已录 %d 拍（F9）"), GM->TelemetryFrames)
+                                            : FString::Printf(TEXT("开始录制 120 Hz 实驾遥测（F9）· %s"), *GM->VehicleControllerMode);
+                                        return FText::FromString(RecText);
+                                    }),
+                                    false,
+                                    [this]()
+                                    {
+                                        if (GM.IsValid()) GM->SendSimpleCommand(TEXT("toggle_telemetry"));
+                                        return FReply::Handled();
+                                    }, TEXT("atelier/icon-settings.png"), 50.0f)
                             ]
                             + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 0.0f, 0.0f, 14.0f))
                             [

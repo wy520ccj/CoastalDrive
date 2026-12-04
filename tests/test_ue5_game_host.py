@@ -792,3 +792,67 @@ def test_recovered_run_invalidates_ghost_recording(open_host):
         assert host._ghost_recorder.invalidated
         assert host.session.phase == Phase.RESULTS
         assert host._active_ghost is None
+
+
+def test_workspace_controller_profile_handoff_and_hot_reload(open_host):
+    from vehicle_designs import vehicle_design
+    from vehicle_workspace import WorkspaceVehicle
+
+    with open_host() as (host, client):
+        design = vehicle_design("gr86-2022-premium-6mt")
+        ws = WorkspaceVehicle(
+            design.id,
+            design.config,
+            controller_profile={"mode": "coord_abs_dyc", "version": "v4.0", "feedback": "truth"},
+        )
+        ws.save(host.workspace_path)
+        reloaded = WorkspaceVehicle.load(host.workspace_path)
+        assert reloaded is not None
+        assert reloaded.controller_profile == {
+            "mode": "coord_abs_dyc",
+            "version": "v4.0",
+            "feedback": "truth",
+        }
+
+        state = client.command("reload_workspace_vehicle")
+        assert state["vehicle"]["controller_mode"] == "ABS-DYC v4.0"
+        client.command("start_free_drive", map_id="coast-club")
+        assert host.session.simulation._chassis_controller is not None
+        client.send(b"CTRLA 0.8 0.0 0.0 0 0 0\n")
+        client.pump()
+        for _ in range(90):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        client.send(b"CTRLA 0.0 0.9 0.35 0 0 0\n")
+        client.pump()
+        for _ in range(30):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        assert host.session.current.solver_diagnostics.emergency_damped_count == 0
+
+
+def test_live_telemetry_toggle_exports_valid_lab_record(open_host):
+    from pathlib import Path
+
+    from lab_records import load_record, recalculate
+
+    with open_host() as (host, client):
+        client.command("start_free_drive", map_id="coast-club")
+        started = client.command("toggle_telemetry")
+        assert started["telemetry_recording"] is True
+        client.send(b"CTRLA 0.7 0.0 0.1 0 0 0\n")
+        client.pump()
+        for _ in range(30):
+            host._step_driving_ticks(bridge.FIXED_DT)
+
+        stopped = client.command("toggle_telemetry")
+        assert stopped["telemetry_recording"] is False
+        exported_dir = Path(stopped["last_telemetry_dir"])
+        assert exported_dir.is_dir()
+        assert (exported_dir / "experiment.json").is_file()
+        assert (exported_dir / "snapshots.bin").is_file()
+
+        record = load_record(exported_dir)
+        assert record.metadata["mode"] == "ue5_live_drive"
+        assert record.metadata["drive_context"]["map_id"] == "coast-club"
+        assert len(record.samples) >= 30
+        with pytest.raises(ValueError, match="不支持试验台平地离线复算"):
+            recalculate(record)

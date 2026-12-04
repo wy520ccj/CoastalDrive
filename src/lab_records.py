@@ -426,6 +426,8 @@ def recalculate(record):
     """同版本逐拍重算保存的精确命令；回放动画本身不计算物理。"""
     from lab_experiment import LabExperiment, LabOptions
 
+    if record.metadata.get("mode") == "ue5_live_drive":
+        raise ValueError("UE5 实驾遥测记录仅用于复盘与 A/B 对比，不支持试验台平地离线复算")
     if record.metadata["summary"]["reason"] in ("failed", "collision", "reset",
                                                 "infeasible_precheck", "steady_state_not_reached"):
         raise ValueError("终止试验可分析已完成记录；自动复算仅接受暂停、停止或时长完成的试验")

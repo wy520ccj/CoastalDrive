@@ -204,20 +204,21 @@ def build_workbench(app):
     app.record_menu.setTransparency(TransparencyAttrib.MAlpha)
     app.record_menu.bind(DGG.B1PRESS, lambda _event: app.record_menu.hide())
     DirectFrame(parent=app.record_menu, frameColor=(0, 0, 0, 0),
-                frameSize=(.90, 1.68, .06, .82), state=DGG.NORMAL)
-    _card(app.record_menu, "record-card", (.92, 1.66, .08, .80), .022)
+                frameSize=(.90, 1.68, -.04, .82), state=DGG.NORMAL)
+    _card(app.record_menu, "record-card", (.92, 1.66, -.02, .80), .022)
     DirectFrame(parent=app.record_menu, frameColor=LAB_ACCENT_B, frameSize=(.97, .98, .718, .764))
     app.text("记录与工程文件", 1.00, .730, .034, LAB_TEXT, parent=app.record_menu, font=app.heading_font)
     app.button("收起", 1.51, .741, .18, app.record_menu.hide, parent=app.record_menu)
     for z, label, action in ((.642, "载入实验记录", app.open_record),
-                             (.540, "复算当前记录", app.recalculate_record),
-                             (.438, "打开导出报告", app.open_report),
-                             (.336, "导入工程模型", app.open_engineering)):
+                             (.540, "载入 UE5 实驾遥测", app.open_live_telemetry),
+                             (.438, "复算当前记录", app.recalculate_record),
+                             (.336, "打开导出报告", app.open_report),
+                             (.234, "导入工程模型", app.open_engineering)):
         app.button(label, 1.29, z, .60, action, parent=app.record_menu)
-    app.driving_car_button = app.button("载入驾驶车硬件", 1.29, .234, .60,
+    app.driving_car_button = app.button("载入驾驶车硬件", 1.29, .132, .60,
                                         app.stage_driving_vehicle, parent=app.record_menu)
     app.driving_car_button["state"] = DGG.NORMAL if app.workspace_vehicle is not None else DGG.DISABLED
-    app.road_retest_button = app.button("道路 A/B 复测", 1.29, .132, .60,
+    app.road_retest_button = app.button("道路 A/B 复测", 1.29, .030, .60,
                                         app.road_retest.show, parent=app.record_menu)
     app.road_retest_button["state"] = DGG.DISABLED
     app.record_menu.hide()

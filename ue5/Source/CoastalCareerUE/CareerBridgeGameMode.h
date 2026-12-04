@@ -311,6 +311,9 @@ public:
     double GamepadDeadzone = 0.10;
     double GamepadSteerExponent = 1.50;
     bool bGamepadActive = false;
+    bool bTelemetryRecording = false;
+    int32 TelemetryFrames = 0;
+    FString VehicleControllerMode = TEXT("原厂 ESC");
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;

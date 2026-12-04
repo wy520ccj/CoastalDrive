@@ -74,13 +74,14 @@ class Session:
     def __init__(self, seed=0, *, track="coastal", scores=None, road_shape="straight",
                  driving_mode=DrivingMode.GAME, abs_enabled=None, tcs_enabled=None, esc_enabled=None,
                  vehicle_config=None, physics_workers=0, independent_clock=False,
-                 physics_backend="reference"):
+                 physics_backend="reference", controller_profile=None):
         if physics_backend not in ("auto", "fast_cpp", "reference"):
             raise ValueError(f"未知游戏物理后端：{physics_backend!r}")
         self.independent_clock = independent_clock
         self._clock = None
         self.physics_workers = physics_workers
         self.physics_backend = self._resolve_backend(physics_backend)
+        self.controller_profile = controller_profile
         self.road_shape = road_shape
         self.traffic_density = "normal"
         self.driving_mode = driving_mode
@@ -129,6 +130,11 @@ class Session:
             raise RuntimeError("C++20 游戏物理引擎 fast_game_engine.dll 不可用，请先编译 native/fast_solver/build.py")
         return "reference"
 
+    def set_controller_profile(self, profile):
+        from vehicle_workspace import validate_controller_profile
+
+        self.controller_profile = validate_controller_profile(profile)
+
     def _create_simulation(self, seed, *, track, road_shape, traffic_count=None, traffic_span=540):
         if self.physics_backend == "fast_cpp":
             from game_fast_backend import FastGameSimulation
@@ -138,6 +144,7 @@ class Session:
                 road_shape=road_shape, traffic_span=traffic_span,
                 config=self.vehicle_config, input_config=self.driving_mode.input_config,
                 physics_workers=0,
+                controller_profile=self.controller_profile,
             )
         return Simulation(
             seed, track=track, traffic_count=traffic_count,

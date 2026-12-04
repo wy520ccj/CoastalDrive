@@ -98,6 +98,7 @@ from tire_tuning import install_brakes as install_brake_balance
 from tire_tuning import previous_path as tuning_previous_path
 from tire_tuning import restore as restore_tuning
 from ue5_ghost import UE5GhostLap, UE5GhostRecorder, UE5GhostStore, compute_physics_version
+from ue5_telemetry import UE5TelemetryRecorder, live_telemetry_root
 from vehicle_designs import vehicle_design
 from vehicle_workspace import WorkspaceVehicle, workspace_vehicle_path
 
@@ -509,6 +510,9 @@ class UE5GameHost:
         self._active_ghost: UE5GhostLap | None = None
         self._ghost_recorder: UE5GhostRecorder | None = None
         self._ghost_was_visible = False
+        self._telemetry_recorder: UE5TelemetryRecorder | None = None
+        self._telemetry_recording = False
+        self._last_telemetry_dir = ""
 
         self.session = self._create_menu_session()
 
@@ -583,6 +587,7 @@ class UE5GameHost:
             physics_workers=0,
             independent_clock=False,
             physics_backend=self.physics_backend,
+            controller_profile=self.vehicle.controller_profile,
         )
         session.traffic_density = self.traffic_density
         session.phase = Phase.MENU
@@ -906,6 +911,7 @@ class UE5GameHost:
                 "paint_name": skin.name,
                 "can_restore": can_restore,
                 "is_modified": is_modified,
+                "controller_mode": self._controller_mode_label(),
             },
             "cars": cars_list,
             "paints": self._paints_list(self.paint_index),
@@ -935,6 +941,11 @@ class UE5GameHost:
             "notice": self.status_notice,
             "toast_seq": self._toast_seq,
             "toast_text": self._toast_text,
+            "telemetry_recording": bool(self._telemetry_recording),
+            "telemetry_frames": (
+                self._telemetry_recorder.frames if self._telemetry_recorder is not None else 0
+            ),
+            "last_telemetry_dir": self._last_telemetry_dir,
         }
 
     def _send_state(self) -> None:
@@ -1094,6 +1105,47 @@ class UE5GameHost:
         self.status_notice = text
         self._state_dirty = True
 
+    def _controller_mode_label(self) -> str:
+        profile = self.vehicle.controller_profile
+        if profile and profile.get("mode") == "coord_abs_dyc":
+            return f"ABS-DYC {profile.get('version', 'v4.0')}"
+        return "原厂 ESC"
+
+    def _start_telemetry_recording(self, *, control_source: str = "human") -> None:
+        design = vehicle_design(self.vehicle.design_id)
+        self._telemetry_recorder = UE5TelemetryRecorder(
+            vehicle_design_id=self.vehicle.design_id,
+            vehicle_name=design.name,
+            vehicle_config=self.session.vehicle_config,
+            map_id=self.active_map.id,
+            run_mode=self.run_mode,
+            control_source=control_source,
+            controller_profile=self.vehicle.controller_profile,
+        )
+        self._telemetry_recording = True
+        self._emit_toast("已开始录制 120 Hz 实驾遥测（按 F9 停止并导出）")
+
+    def _stop_and_export_telemetry(self, *, emit_toast: bool = True) -> Path | None:
+        recorder = self._telemetry_recorder
+        self._telemetry_recording = False
+        self._telemetry_recorder = None
+        if recorder is None or recorder.frames < 2:
+            if emit_toast:
+                self._emit_toast("已停止遥测录制（有效帧数不足，未导出）")
+            return None
+        try:
+            folder = recorder.export(live_telemetry_root(self.data_root))
+        except (OSError, ValueError) as exc:
+            if emit_toast:
+                self._emit_toast(f"实驾遥测导出失败：{exc}")
+            return None
+        self._last_telemetry_dir = str(folder)
+        if emit_toast:
+            self._emit_toast("实驾遥测已导出，可在试验台载入复盘")
+        else:
+            self._state_dirty = True
+        return folder
+
     def _ghost_physics_version(self) -> str:
         dll_path = SRC_DIR.parent / "native" / "fast_solver" / "fast_game_engine.dll"
         if not dll_path.is_file():
@@ -1214,6 +1266,7 @@ class UE5GameHost:
         self.session.phase = Phase.MENU
         self.session.set_driving_mode(self.mode_store.mode)
         self.session.set_vehicle_config(self.vehicle.config)
+        self.session.set_controller_profile(self.vehicle.controller_profile)
         self.session.set_abs_enabled(self.mode_store.abs_enabled)
         self.session.set_tcs_enabled(self.mode_store.tcs_enabled)
         self.session.set_esc_enabled(self.mode_store.esc_enabled)
@@ -1326,6 +1379,8 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _return_to_menu(self) -> None:
+        if self._telemetry_recording:
+            self._stop_and_export_telemetry(emit_toast=False)
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
@@ -1391,6 +1446,8 @@ class UE5GameHost:
         if self._result_recorded:
             return
         self._result_recorded = True
+        if self._telemetry_recording:
+            self._stop_and_export_telemetry(emit_toast=False)
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
@@ -1556,6 +1613,28 @@ class UE5GameHost:
             elif op == "recover":
                 if self.session.phase == Phase.DRIVING:
                     self._recover()
+            elif op == "toggle_telemetry":
+                if self._telemetry_recording:
+                    self._stop_and_export_telemetry(emit_toast=True)
+                elif self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED):
+                    self._start_telemetry_recording()
+                else:
+                    self._emit_toast("请先发车进入驾驶后再录制实驾遥测")
+            elif op == "set_telemetry":
+                want = bool(cmd.get("enabled", False))
+                if want and not self._telemetry_recording:
+                    if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED):
+                        self._start_telemetry_recording(control_source=str(cmd.get("control_source", "human")))
+                elif not want and self._telemetry_recording:
+                    self._stop_and_export_telemetry(emit_toast=True)
+            elif op == "reload_workspace_vehicle":
+                reloaded = self._load_initial_vehicle()
+                self.vehicle = reloaded
+                self.paint_index = saved_paint(self.garage_dir, self.vehicle.design_id)
+                self.session.set_vehicle_config(self.vehicle.config)
+                self.session.set_controller_profile(self.vehicle.controller_profile)
+                self._emit_toast(f"已重载工程车：{self._controller_mode_label()}")
+                self._send_snapshot()
             elif op == "menu":
                 self._return_to_menu()
             elif op == "ui_cue":
@@ -1951,6 +2030,10 @@ class UE5GameHost:
             if snap.tick > before_tick:
                 impacts.extend(snap.impacts)
                 self._record_ghost_step()
+                if self._telemetry_recording and self._telemetry_recorder is not None:
+                    self._telemetry_recorder.append(
+                        snap, getattr(self.session.simulation, "last_vehicle_command", None)
+                    )
             if "player_reset" in snap.events:
                 self._impact_intensity = impact_peak = 0.0
             elif snap.tick > before_tick and snap.impacts:

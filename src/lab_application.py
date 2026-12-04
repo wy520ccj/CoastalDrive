@@ -1071,6 +1071,28 @@ class VehicleLab(DirectObject):
         if path:
             self.import_record(Path(path).parent)
 
+    def latest_live_telemetry_folder(self):
+        from ue5_telemetry import live_telemetry_root
+
+        root = live_telemetry_root()
+        if not root.is_dir():
+            return None
+        candidates = [
+            child for child in root.iterdir()
+            if child.is_dir() and (child / "experiment.json").is_file()
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+
+    def open_live_telemetry(self):
+        self.record_menu.hide()
+        latest = self.latest_live_telemetry_folder()
+        if latest is None:
+            self.show_error("尚无 UE5 实驾遥测记录；请在 UE5 驾驶中按 F9 录制并导出。")
+            return
+        self.import_record(latest)
+
     def import_record(self, folder):
         try:
             record = load_record(folder)
@@ -1104,12 +1126,22 @@ class VehicleLab(DirectObject):
         self.refresh_configuration_note()
         self.scene.set_vehicle(design, config)
         self.scene.set_trial(options, record.snapshots[0].player)
-        self.model_note.setText(f"{record.metadata['vehicle_name']} · 已保存试验模型")
-        self.status.setText("记录分析")
+        is_live = record.metadata.get("mode") == "ue5_live_drive"
+        if is_live:
+            ctx = record.metadata.get("drive_context") or {}
+            map_tag = ctx.get("map_id", "UE5")
+            src_tag = ctx.get("control_source", "human")
+            self.model_note.setText(f"{record.metadata['vehicle_name']} · [UE5实驾] {map_tag} ({src_tag})")
+            self.status.setText("实驾复盘")
+        else:
+            self.model_note.setText(f"{record.metadata['vehicle_name']} · 已保存试验模型")
+            self.status.setText("记录分析")
         if baseline_path.is_dir() and baseline_error is None and self.baseline is not None:
             a_tag = control_mode_label(self.baseline.metadata["summary"]["options"]) or "基线"
             b_tag = control_mode_label(record.metadata["summary"]["options"]) or "当前"
             self.notice.setText(f"已载入保存的试验与同包 A 基线（A {a_tag} / B {b_tag}）；点击“开始试验”可重跑。")
+        elif is_live:
+            self.notice.setText("已载入 UE5 120 Hz 实驾遥测；可直接在曲线、3D 视窗与 A/B 对比中复盘分析。")
         else:
             self.notice.setText("已载入保存的试验记录；点击“开始试验”可按现行配置重新运行。")
         self.present_summary(record.metadata["summary"])

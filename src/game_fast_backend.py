@@ -411,13 +411,19 @@ class FastGameSimulation:
         input_config=GAME_INPUT,
         traffic_input_config=GAME_INPUT,
         physics_workers: int = 0,
+        controller_profile: dict | None = None,
     ) -> None:
+        from vehicle_workspace import validate_controller_profile
+
         self._fs = _load_fast_solver()
         self._lib = _game_library()
         self.config = config
         self._solver_config = _prepare_solver_config(config)
         self.input_config = input_config
         self.traffic_input_config = traffic_input_config
+        self.controller_profile = validate_controller_profile(controller_profile)
+        self._chassis_controller = None
+        self.last_vehicle_command: VehicleCommand = VehicleCommand()
         self.wind = wind
         self.track = track
         self.road_shape = road_shape
@@ -527,6 +533,29 @@ class FastGameSimulation:
             self._destroy_handle()
             raise
         self._cached_snapshot = self._convert_snapshot(self._raw)
+        self._reset_chassis_controller()
+
+    def _reset_chassis_controller(self) -> None:
+        profile = self.controller_profile
+        if profile is None or profile.get("mode") != "coord_abs_dyc":
+            self._chassis_controller = None
+            return
+        from chassis_controllers import make_course_controller
+
+        controller = make_course_controller(
+            "D",
+            version=profile.get("version", "v4.0"),
+            feedback_source="truth",
+        )
+        options_stub = SimpleNamespace(
+            friction=float(self.config.road_friction),
+            right_friction=float(self.config.road_friction),
+            abs_enabled=bool(self.config.braking.abs_enabled),
+            esc_enabled=bool(self.config.stability.esc_enabled),
+            maneuver="manual",
+        )
+        controller.reset(self.config, options_stub, self._cached_snapshot)
+        self._chassis_controller = controller
 
     def prepare_physics(self, *, background: bool = False) -> None:
         return None
@@ -567,6 +596,7 @@ class FastGameSimulation:
         self._assist = DriverAssist(self.config, self.input_config)
         self._pending_events = ("player_reset",)
         self._cached_snapshot = self._convert_snapshot(self._raw)
+        self._reset_chassis_controller()
         return True
 
     def step(self, control: Control | VehicleCommand, dt: float = FIXED_DT) -> None:
@@ -579,6 +609,10 @@ class FastGameSimulation:
             cmd = self._assist.command(control, speed, gear, True, dt)
         else:
             cmd = control
+
+        if self._chassis_controller is not None and float(self._raw.speed) > 1.5 and cmd.brake > 0.05:
+            cmd = self._chassis_controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
+        self.last_vehicle_command = cmd
 
         c_cmd = self._fs.SessionCommand.from_controls(cmd)
 

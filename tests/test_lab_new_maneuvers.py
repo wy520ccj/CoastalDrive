@@ -291,3 +291,37 @@ def test_gr86_fast_cpp_braking_and_moose_50_no_solver_abort(
         assert summary["distance_m"] > 30.0
     finally:
         run.close()
+
+
+def test_ue5_live_telemetry_recorder_round_trip_and_vv_compare(tmp_path):
+    from game_fast_backend import FastGameSimulation
+    from simulation import Control
+    from ue5_telemetry import UE5TelemetryRecorder
+    from vehicle_designs import vehicle_design
+    from vv_metrics import compare_record_waveforms
+
+    design = vehicle_design("gr86-2022-premium-6mt")
+    sim = FastGameSimulation(0, track="endless", road_shape="coast-club", traffic_count=0, config=design.config)
+    try:
+        rec = UE5TelemetryRecorder(
+            vehicle_design_id=design.id,
+            vehicle_name=design.name,
+            vehicle_config=design.config,
+            map_id="coast-club",
+            run_mode="free_drive",
+            control_source="human",
+            controller_profile={"mode": "stock_esc"},
+        )
+        for _ in range(40):
+            sim.step(Control(0.1, 0.7, 0.0, 1))
+            rec.append(sim.snapshot(), sim.last_vehicle_command)
+        folder = rec.export(tmp_path / "live-telemetry")
+    finally:
+        sim.close()
+
+    loaded = load_record(folder)
+    assert loaded.metadata["mode"] == "ue5_live_drive"
+    assert len(loaded.samples) == 40
+    vv = compare_record_waveforms(loaded.samples, loaded.samples)
+    assert vv["available"] is True
+    assert vv["mean_iso_18571"] == pytest.approx(1.0, abs=1e-6)
