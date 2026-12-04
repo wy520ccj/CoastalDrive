@@ -1,0 +1,23 @@
+{
+  "id": "stalled_double_block",
+  "name": "双车道连续故障障碍蛇形绕行",
+  "domain": "workzone",
+  "description": "130 m、220 m、310 m 交替在左/中/右车道出现故障占位车与隔离墩，考验连续 S 型避障规划与横向 Jerk 抑制。",
+  "map_id": "expressway-amber",
+  "track": "endless",
+  "road_shape": "hills",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 208,
+  "max_duration_s": 35.0,
+  "asphalt_mu": 0.9,
+  "traffic_count": 4,
+  "speed_limit_mps": 27.0,
+  "obstacles": [
+    {"s": 130.0, "d": 0.0, "half_width": 0.95, "half_length": 2.2, "height": 1.45, "kind": "parked_car"},
+    {"s": 220.0, "d": -4.5, "half_width": 0.95, "half_length": 2.2, "height": 1.45, "kind": "parked_car"},
+    {"s": 220.0, "d": 0.0, "half_width": 0.9, "half_length": 2.0, "height": 1.1, "kind": "barrier"},
+    {"s": 310.0, "d": 4.5, "half_width": 0.95, "half_length": 2.2, "height": 1.45, "kind": "parked_car"},
+    {"s": 310.0, "d": 0.0, "half_width": 0.9, "half_length": 2.0, "height": 1.1, "kind": "barrier"}
+  ],
+  "goal": {"kind": "distance", "target_s": 500.0}
+}

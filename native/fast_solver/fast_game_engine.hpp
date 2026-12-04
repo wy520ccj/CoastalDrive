@@ -7,6 +7,36 @@ namespace fast_solver {
 
 static constexpr int kMaxGameTraffic = 24;
 static constexpr int kMaxGameImpacts = 4;
+static constexpr int kMaxStaticObstacles = 64;
+static constexpr int kMaxSurfaceZones = 16;
+static constexpr int kMaxActorTriggers = 16;
+
+struct GameStaticObstacle {
+    double x, y;
+    double heading_deg;
+    double half_width;
+    double half_length;
+    double height;
+    int kind;       // 0=cone, 1=barrier, 2=parked_car, 3=workzone_block
+    int collidable; // 1=参与真实 2D SAT 刚体碰撞
+};
+
+struct GameSurfaceZone {
+    double s_start, s_end;
+    double lat_min, lat_max;
+    double mu;
+    int kind;     // 0=grip_patch, 1=closed_lane, 2=speed_limit
+    double value; // 附加参数（如限速 m/s）
+};
+
+struct GameActorTrigger {
+    int actor_slot;    // -1 自动匹配前方最合适 NPC
+    int trigger_kind;  // 0=ego_s_reach, 1=ttc_below, 2=time_reach
+    double trigger_value;
+    int action_kind;   // 0=hard_brake, 1=cut_in_ego_lane, 2=stall_hazard, 3=merge_center
+    double action_param;
+    double duration_s;
+};
 
 struct GameWorldConfig {
     double spawn_x, spawn_y, spawn_z;
@@ -141,5 +171,27 @@ FAST_GAME_API int fast_game_recover_player(
 FAST_GAME_API int fast_game_snapshot_v2(
     void* handle,
     fast_solver::GameSnapshot* out_snapshot);
+
+// 设置对抗交通场景（0=常规礼让车流，1=急刹/加塞/故障占道混合险情），不影响既有 ABI。
+FAST_GAME_API int fast_game_set_traffic_scenario(
+    void* handle,
+    int mode,
+    double intensity);
+
+// 智驾仿真世界原语扩展（零既有 ABI 破坏）：静态 OBB 障碍物、分轮空间摩擦/封道区、确定性脚本触发器。
+FAST_GAME_API int fast_game_set_obstacles(
+    void* handle,
+    const fast_solver::GameStaticObstacle* items,
+    int count);
+
+FAST_GAME_API int fast_game_set_surface_zones(
+    void* handle,
+    const fast_solver::GameSurfaceZone* items,
+    int count);
+
+FAST_GAME_API int fast_game_set_actor_triggers(
+    void* handle,
+    const fast_solver::GameActorTrigger* items,
+    int count);
 
 FAST_GAME_API void fast_game_destroy(void* handle);

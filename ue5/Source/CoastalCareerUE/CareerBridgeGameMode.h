@@ -19,11 +19,13 @@ class UMaterialInterface;
 class UMaterialParameterCollection;
 class UMaterialParameterCollectionInstance;
 class UPointLightComponent;
+class USceneCaptureComponent2D;
 class USceneComponent;
 class USkyLightComponent;
 class USpotLightComponent;
 class UStaticMesh;
 class UStaticMeshComponent;
+class UTextureRenderTarget2D;
 
 enum EVehicleLamp : uint8
 {
@@ -96,6 +98,7 @@ enum class EAtelierScreen : uint8
     Settings = 4,
     MapSelect = 5,
     EndlessHighway = 6,
+    AiTraining = 7,
 };
 
 struct FSimMapItem
@@ -265,6 +268,51 @@ struct FCareerWorldCallout
     bool bPrimary = false;
 };
 
+struct FAiDriverItem
+{
+    FString DriverId;
+    FString Name;
+    int32 Generation = 1;
+    FString Algo = TEXT("ppo");
+    int32 HiddenDim = 64;
+    FString ScenarioId = TEXT("expressway-amber");
+    FString SurfaceId = TEXT("dry");
+    int32 TotalSteps = 0;
+    double BestDistanceM = 0.0;
+    double BestSpeedKmh = 0.0;
+    int32 BestCollisions = 0;
+    FString LicenseTier = TEXT("未考");
+    double LicenseScore = 0.0;
+};
+
+struct FAiLicenseItem
+{
+    FString Label;
+    double Score = 0.0;
+    double DistanceM = 0.0;
+    double SpeedKmh = 0.0;
+    int32 Collisions = 0;
+    bool bPassed = false;
+};
+
+struct FAiXrayState
+{
+    bool bActive = false;
+    int32 ModeFlag = 0; // 1=AI驾驶, 2=人工示教/DAgger采集
+    float Steer = 0.0f;
+    float Accel = 0.0f;
+    float SpeedKph = 0.0f;
+    float AsphaltMu = 1.0f;
+    float MinTtc = 99.0f;
+    float FrontGaps[3] = { 180.0f, 180.0f, 180.0f };
+    float RearGaps[3] = { 100.0f, 100.0f, 100.0f };
+    float RewardTerms[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float Curvatures[3] = { 0.0f, 0.0f, 0.0f };
+    int32 DaggerFrames = 0;
+    FString Label;
+    FString ScenarioName;
+};
+
 UCLASS()
 class ACareerHud : public AHUD
 {
@@ -315,7 +363,62 @@ public:
     int32 TelemetryFrames = 0;
     FString VehicleControllerMode = TEXT("原厂 ESC");
     bool bAiDrivingEnabled = false;
+    bool bAiXrayEnabled = true;
+    bool bAiDemoRecording = false;
+    bool bAiDaggerCapturing = false;
     FString AiStatusLabel = TEXT("");
+    FString AiTrainingStatus;
+    FString AiTrainingResult;
+    FString AiTrainingScenarioId = TEXT("expressway-amber");
+    FString AiTrainingScenarioName = TEXT("暮金红岩弯坡高速");
+    FString AiTrainingSurfaceId = TEXT("dry");
+    FString AiTrainingSurfaceName = TEXT("干爽沥青");
+    FString AiTrainingAlgo = TEXT("ppo");
+    int32 AiTrainingHiddenDim = 64;
+    FString AiTrainingInitMode = TEXT("continue");
+    bool bAiTrainingCurriculum = false;
+    int32 AiTrainingCurriculumStage = 0;
+    FString AiTrainingCurriculumLabel;
+    FString AiTrainingAdvice;
+    FString AiTrainingDriverId;
+    FString AiTrainingDriverName = TEXT("海岸一号");
+    int32 AiTrainingGeneration = 1;
+    FString AiTrainingLicenseTier = TEXT("未考");
+    double AiTrainingLicenseScore = 0.0;
+    int32 AiTrainingElapsed = 0;
+    int32 AiTrainingDuration = 0;
+    int32 AiTrainingUpdates = 0;
+    int32 AiTrainingTotalSteps = 0;
+    int32 AiTrainingStepsPerSec = 0;
+    int32 AiTrainingCollisions = 0;
+    int32 AiTrainingOvertakes = 0;
+    int32 AiTrainingTrafficCount = 0;
+    int32 AiTrainingDemoCount = 0;
+    int32 AiTrainingDaggerCount = 0;
+    bool bAiTrainingTrial = false;
+    double AiTrainingBaselineM = -1.0;
+    double AiTrainingBestM = -1.0;
+    double AiTrainingBaselineSpeedKmh = -1.0;
+    double AiTrainingBestSpeedKmh = -1.0;
+    double AiTrainingBestSafetyPct = -1.0;
+    TArray<float> AiTrainingPoints;
+    TArray<float> AiTrainingSpeedPoints;
+    TArray<float> AiTrainingSafetyPoints;
+    TArray<float> AiTrainingRewardPoints;
+    int32 AiFailCollision = 0;
+    int32 AiFailOffroad = 0;
+    int32 AiFailStalled = 0;
+    int32 AiFailFinished = 0;
+    int32 AiFailTimeLimit = 0;
+    int32 AiRadar[5] = { 0, 0, 0, 0, 0 };
+    TArray<FAiDriverItem> AiRoster;
+    TArray<FAiLicenseItem> AiLicenseItems;
+    FAiXrayState AiXray;
+    bool IsAiTrainingBusy() const { return AiTrainingStatus == TEXT("running") || AiTrainingStatus == TEXT("stopping"); }
+    void OpenAiTraining();
+    void LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId);
+    void LaunchAiDemoRecord(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount);
+    FString MapIdForAiScenario(const FString& ScenarioId) const;
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;
@@ -835,6 +938,48 @@ private:
     UPROPERTY()
     TObjectPtr<UMaterialInstanceDynamic> GhostTranslucentMid;
 
+    // 智驾 3D 规划轨迹带、静态障碍物与感知框可视化池（仅在收到 ADTRAJ/ADOBS 时激活）
+    struct FAdsObstacleVisual
+    {
+        FVector WorldPosCm = FVector::ZeroVector;
+        double YawDeg = 0.0;
+        FVector SizeCm = FVector(100.0, 100.0, 100.0);
+        int32 Kind = 0; // 0=cone, 1=barrier, 2=parked_car, 3=perception_box
+    };
+    TArray<FVector> AdsTrajWorldPtsCm;
+    int32 AdsTrajMode = 0; // 0=emerald, 1=amber, 2=coral
+    double AdsTrajRecvSec = -10.0;
+    TArray<FAdsObstacleVisual> AdsObstacles;
+    double AdsObsRecvSec = -10.0;
+    TArray<FAdsObstacleVisual> AdsPercBoxes;
+    double AdsPercRecvSec = -10.0;
+
+    UPROPERTY(Transient)
+    TObjectPtr<AActor> AdsDebugRoot;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UStaticMeshComponent>> AdsDebugComps;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UMaterialInstanceDynamic>> AdsDebugMIDs;
+
+    // 可选离线前视相机采集钩子（-CaptureCameraDir=<dir> -CaptureFps=10，默认关闭零开销）
+    FString CaptureCameraDir;
+    double CaptureFps = 10.0;
+    double CaptureNextSec = 0.0;
+    int32 CaptureFrameIdx = 0;
+
+    UPROPERTY(Transient)
+    TObjectPtr<USceneCaptureComponent2D> FrontCaptureComp;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UTextureRenderTarget2D> FrontCaptureRT;
+
+    void ParseAdTrajPacket(const FString& Payload);
+    void ParseAdObsPacket(const FString& Payload, bool bPerception);
+    void UpdateAdsDebugVisuals();
+    void TickOfflineCameraCapture(float DeltaSeconds);
+
     void UpdateHudHints(float DeltaSeconds);
 
     void InitializeDefaultMapCatalog();
@@ -862,6 +1007,11 @@ private:
     void SendAnalogControlPacket(double Throttle, double Brake, double Steer, int32 ActionFlag, int32 KeysMask);
     bool PollHostPackets();
     void ParseStateJson(const FString& JsonText);
+    void ParseAiXrayPacket(const FString& Payload);
+    int32 PendingAiAutoAction = 0; // 0=无, 2=自动试跑AI, 3=自动录制示范
+    FString PendingAiScenarioId;
+    FString PendingAiSurfaceId;
+    int32 PendingAiTraffic = 6;
     void UpdateCamera(float DeltaSeconds);
     void ApplyPendingCameraCut();
     void UpdateInputMode();

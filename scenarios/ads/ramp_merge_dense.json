@@ -1,0 +1,28 @@
+{
+  "id": "ramp_merge_dense",
+  "name": "匝道汇入密集主路博弈",
+  "domain": "highway",
+  "description": "12 车密集主路叠加右道渐变收窄与实线约束，考验规控在有限加速段内的安全择机汇入与速度匹配。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 204,
+  "max_duration_s": 35.0,
+  "asphalt_mu": 0.95,
+  "traffic_count": 12,
+  "speed_limit_mps": 30.5,
+  "surface_zones": [
+    {"s_start": 230.0, "s_end": 420.0, "lat_min": 2.3, "lat_max": 6.8, "mu": 0.95, "kind": "closed_lane"}
+  ],
+  "solid_line_s_ranges": [[60.0, 120.0]],
+  "obstacles": [
+    {"s": 235.0, "d": 4.5, "half_width": 0.5, "half_length": 0.5, "height": 0.9, "kind": "cone"},
+    {"s": 255.0, "d": 4.5, "half_width": 0.9, "half_length": 2.2, "height": 1.1, "kind": "barrier"},
+    {"s": 295.0, "d": 4.5, "half_width": 0.9, "half_length": 2.2, "height": 1.1, "kind": "barrier"}
+  ],
+  "triggers": [
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 140.0, "action_kind": "merge_center", "action_param": 1.0, "duration_s": 3.0}
+  ],
+  "goal": {"kind": "distance", "target_s": 580.0}
+}

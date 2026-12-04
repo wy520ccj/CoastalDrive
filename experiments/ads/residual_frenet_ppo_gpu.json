@@ -1,0 +1,19 @@
+{
+  "name": "Residual-Frenet PPO on RTX 4060 CUDA (Multi-Scenario Highway + Workzone)",
+  "backend": "sb3",
+  "algo": "ppo",
+  "device": "cuda",
+  "scenarios": "procedural_highway_mix,highway_cutin_dry,workzone_lane_drop,ramp_merge_dense",
+  "obs_mode": "vector",
+  "action_mode": "residual_frenet",
+  "sensor_mode": "realistic",
+  "latency_steps": 1,
+  "timesteps": 8192,
+  "n_envs": 4,
+  "n_steps": 256,
+  "batch_size": 128,
+  "n_epochs": 6,
+  "learning_rate": 0.0003,
+  "gamma": 0.99,
+  "seed": 42
+}

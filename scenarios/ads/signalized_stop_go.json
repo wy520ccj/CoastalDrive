@@ -1,0 +1,23 @@
+{
+  "id": "signalized_stop_go",
+  "name": "信号灯停止线平稳刹停与绿灯起步",
+  "domain": "urban_signal",
+  "description": "190 m 处设周期性红绿灯停止线（初始红灯 9 秒），要求规控提前识别信号灯平稳刹停于停止线前，待绿灯亮起后平滑起步驶向终点。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 206,
+  "max_duration_s": 34.0,
+  "asphalt_mu": 0.95,
+  "traffic_count": 0,
+  "speed_limit_mps": 22.0,
+  "traffic_light": {
+    "s_stop_line": 190.0,
+    "cycle_s": 18.0,
+    "red_duration_s": 10.5,
+    "yellow_duration_s": 1.5,
+    "initial_offset_s": 0.0
+  },
+  "goal": {"kind": "distance", "target_s": 420.0}
+}

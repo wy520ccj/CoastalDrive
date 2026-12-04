@@ -1,0 +1,22 @@
+{
+  "id": "highway_cutin_dry",
+  "name": "干地高速近距加塞与急刹",
+  "domain": "highway",
+  "description": "Euro NCAP 风格高速主路 10 车混行，自车驶至 120 m 与 260 m 时触发相邻车道激进加塞与同车道前车重刹。",
+  "map_id": "expressway-amber",
+  "track": "endless",
+  "road_shape": "hills",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 201,
+  "max_duration_s": 32.0,
+  "asphalt_mu": 1.0,
+  "wind": [0.0, 0.0, 0.0],
+  "traffic_count": 10,
+  "traffic_scenario": 0,
+  "speed_limit_mps": 33.33,
+  "triggers": [
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 120.0, "action_kind": "cut_in_ego_lane", "action_param": 1.0, "duration_s": 3.0},
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 260.0, "action_kind": "hard_brake", "action_param": 0.85, "duration_s": 2.4}
+  ],
+  "goal": {"kind": "distance", "target_s": 620.0}
+}

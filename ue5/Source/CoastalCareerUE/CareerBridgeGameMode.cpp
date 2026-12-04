@@ -9,6 +9,7 @@
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkyAtmosphereComponent.h"
 #include "Components/SkyLightComponent.h"
@@ -28,7 +29,9 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/StreamableManager.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "EngineUtils.h"
+#include "ImageUtils.h"
 #include "GameFramework/GameUserSettings.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/FileManager.h"
@@ -437,6 +440,7 @@ namespace
         if (Low == TEXT("settings")) { OutScreen = EAtelierScreen::Settings; return true; }
         if (Low == TEXT("maps") || Low == TEXT("mapselect")) { OutScreen = EAtelierScreen::MapSelect; return true; }
         if (Low == TEXT("endless") || Low == TEXT("endlesshighway") || Low == TEXT("highway")) { OutScreen = EAtelierScreen::EndlessHighway; return true; }
+        if (Low == TEXT("aitraining")) { OutScreen = EAtelierScreen::AiTraining; return true; }
         return false;
     }
 
@@ -1037,6 +1041,98 @@ void ACareerBridgeGameMode::OpenGarageFrom(EAtelierScreen ReturnTarget)
 {
     GarageReturnScreen = ReturnTarget;
     NavigateTo(EAtelierScreen::Garage);
+}
+
+FString ACareerBridgeGameMode::MapIdForAiScenario(const FString& ScenarioId) const
+{
+    if (ScenarioId == TEXT("expressway-morning")) return TEXT("expressway-morning");
+    if (ScenarioId == TEXT("coast-club")) return TEXT("coast-club");
+    if (ScenarioId == TEXT("ridge-club")) return TEXT("ridge-club");
+    if (ScenarioId == TEXT("coastal-loop")) return TEXT("coastal-loop");
+    return TEXT("expressway-amber");
+}
+
+void ACareerBridgeGameMode::LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId)
+{
+    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
+    const FSimMapItem* Map = FindMapById(TargetMapId);
+    if (!Map)
+    {
+        SendJsonCommand(FString::Printf(
+            TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+            *ScenarioId, *SurfaceId));
+        return;
+    }
+    if (IsOnUeLevel(Map->UeLevel))
+    {
+        SendJsonCommand(FString::Printf(
+            TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+            *ScenarioId, *SurfaceId));
+        return;
+    }
+    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
+    bLevelTransitioning = true;
+    bLaunchingRun = true;
+    StatusNotice = TEXT("载入试跑场景…");
+    ++StateRevision;
+    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
+    ShutdownEmbeddedSimBackend();
+    ShutdownUdpBridge();
+    const FString ModeStr = (Map->Id == TEXT("expressway-amber") || Map->Id == TEXT("expressway-morning"))
+        ? TEXT("endless") : TEXT("free_drive");
+    const FString Options = FString::Printf(
+        TEXT("?MapId=%s?RunMode=%s?AutoStart=2?Screen=AiTraining?AiScenario=%s?AiSurface=%s?Redirected=1"),
+        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId);
+    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
+}
+
+void ACareerBridgeGameMode::LaunchAiDemoRecord(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount)
+{
+    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
+    const FSimMapItem* Map = FindMapById(TargetMapId);
+    if (!Map)
+    {
+        SendJsonCommand(FString::Printf(
+            TEXT("{\"op\":\"start_demo_record\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+            *ScenarioId, *SurfaceId, TrafficCount));
+        return;
+    }
+    if (IsOnUeLevel(Map->UeLevel))
+    {
+        SendJsonCommand(FString::Printf(
+            TEXT("{\"op\":\"start_demo_record\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+            *ScenarioId, *SurfaceId, TrafficCount));
+        return;
+    }
+    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
+    bLevelTransitioning = true;
+    bLaunchingRun = true;
+    StatusNotice = TEXT("载入示范场景…");
+    ++StateRevision;
+    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
+    ShutdownEmbeddedSimBackend();
+    ShutdownUdpBridge();
+    const FString ModeStr = (Map->Id == TEXT("expressway-amber") || Map->Id == TEXT("expressway-morning"))
+        ? TEXT("endless") : TEXT("free_drive");
+    const FString Options = FString::Printf(
+        TEXT("?MapId=%s?RunMode=%s?AutoStart=3?Screen=AiTraining?AiScenario=%s?AiSurface=%s?AiTraffic=%d?Redirected=1"),
+        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId, TrafficCount);
+    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
+}
+
+void ACareerBridgeGameMode::OpenAiTraining()
+{
+    const FSimMapItem* Map = FindMapById(TEXT("expressway-amber"));
+    if (!Map)
+    {
+        return;
+    }
+    if (IsOnUeLevel(Map->UeLevel))
+    {
+        NavigateTo(EAtelierScreen::AiTraining);
+        return;
+    }
+    SwitchToLevel(Map->UeLevel, Map->Id, Map->DefaultEventId, TEXT("endless"), false, TEXT("AiTraining"));
 }
 
 void ACareerBridgeGameMode::NavigateBack()
@@ -2694,7 +2790,145 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     Root->TryGetBoolField(TEXT("telemetry_recording"), bTelemetryRecording);
     Root->TryGetNumberField(TEXT("telemetry_frames"), TelemetryFrames);
     Root->TryGetBoolField(TEXT("ai_enabled"), bAiDrivingEnabled);
+    Root->TryGetBoolField(TEXT("ai_xray_enabled"), bAiXrayEnabled);
+    Root->TryGetBoolField(TEXT("ai_demo_recording"), bAiDemoRecording);
+    Root->TryGetBoolField(TEXT("ai_dagger_capturing"), bAiDaggerCapturing);
+    Root->TryGetBoolField(TEXT("ai_training_trial"), bAiTrainingTrial);
     Root->TryGetStringField(TEXT("ai_label"), AiStatusLabel);
+    if (const TSharedPtr<FJsonObject>* Training = nullptr;
+        Root->TryGetObjectField(TEXT("ai_training"), Training) && Training && Training->IsValid())
+    {
+        const FJsonObject& Data = **Training;
+        Data.TryGetStringField(TEXT("status"), AiTrainingStatus);
+        Data.TryGetStringField(TEXT("scenario_id"), AiTrainingScenarioId);
+        Data.TryGetStringField(TEXT("scenario_name"), AiTrainingScenarioName);
+        Data.TryGetStringField(TEXT("surface_id"), AiTrainingSurfaceId);
+        Data.TryGetStringField(TEXT("surface_name"), AiTrainingSurfaceName);
+        Data.TryGetStringField(TEXT("algo"), AiTrainingAlgo);
+        Data.TryGetNumberField(TEXT("hidden_dim"), AiTrainingHiddenDim);
+        Data.TryGetStringField(TEXT("init_mode"), AiTrainingInitMode);
+        Data.TryGetBoolField(TEXT("curriculum"), bAiTrainingCurriculum);
+        Data.TryGetNumberField(TEXT("curriculum_stage"), AiTrainingCurriculumStage);
+        Data.TryGetStringField(TEXT("curriculum_label"), AiTrainingCurriculumLabel);
+        Data.TryGetStringField(TEXT("advice"), AiTrainingAdvice);
+        Data.TryGetStringField(TEXT("driver_id"), AiTrainingDriverId);
+        Data.TryGetStringField(TEXT("driver_name"), AiTrainingDriverName);
+        Data.TryGetNumberField(TEXT("generation"), AiTrainingGeneration);
+        Data.TryGetStringField(TEXT("license_tier"), AiTrainingLicenseTier);
+        Data.TryGetNumberField(TEXT("license_score"), AiTrainingLicenseScore);
+        Data.TryGetNumberField(TEXT("elapsed"), AiTrainingElapsed);
+        Data.TryGetNumberField(TEXT("duration"), AiTrainingDuration);
+        Data.TryGetNumberField(TEXT("updates"), AiTrainingUpdates);
+        Data.TryGetNumberField(TEXT("total_env_steps"), AiTrainingTotalSteps);
+        Data.TryGetNumberField(TEXT("steps_per_sec"), AiTrainingStepsPerSec);
+        Data.TryGetNumberField(TEXT("best_collisions"), AiTrainingCollisions);
+        Data.TryGetNumberField(TEXT("best_overtakes"), AiTrainingOvertakes);
+        Data.TryGetNumberField(TEXT("traffic"), AiTrainingTrafficCount);
+        Data.TryGetNumberField(TEXT("demo_count"), AiTrainingDemoCount);
+        Data.TryGetNumberField(TEXT("dagger_count"), AiTrainingDaggerCount);
+        AiTrainingBaselineM = -1.0;
+        AiTrainingBestM = -1.0;
+        AiTrainingBaselineSpeedKmh = -1.0;
+        AiTrainingBestSpeedKmh = -1.0;
+        AiTrainingBestSafetyPct = -1.0;
+        Data.TryGetNumberField(TEXT("baseline_m"), AiTrainingBaselineM);
+        Data.TryGetNumberField(TEXT("best_m"), AiTrainingBestM);
+        Data.TryGetNumberField(TEXT("baseline_speed_kmh"), AiTrainingBaselineSpeedKmh);
+        Data.TryGetNumberField(TEXT("best_speed_kmh"), AiTrainingBestSpeedKmh);
+        Data.TryGetNumberField(TEXT("best_safety_pct"), AiTrainingBestSafetyPct);
+
+        const auto ReadFloatArr = [&Data](const TCHAR* Key, TArray<float>& Dest)
+        {
+            Dest.Reset();
+            if (const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr; Data.TryGetArrayField(Key, Arr) && Arr)
+            {
+                for (const TSharedPtr<FJsonValue>& Item : *Arr)
+                {
+                    Dest.Add(static_cast<float>(Item->AsNumber()));
+                }
+            }
+        };
+        ReadFloatArr(TEXT("points"), AiTrainingPoints);
+        ReadFloatArr(TEXT("speed_points"), AiTrainingSpeedPoints);
+        ReadFloatArr(TEXT("safety_points"), AiTrainingSafetyPoints);
+        ReadFloatArr(TEXT("reward_points"), AiTrainingRewardPoints);
+
+        AiFailCollision = AiFailOffroad = AiFailStalled = AiFailFinished = AiFailTimeLimit = 0;
+        if (const TSharedPtr<FJsonObject>* Fails = nullptr;
+            Data.TryGetObjectField(TEXT("failure_counts"), Fails) && Fails && Fails->IsValid())
+        {
+            (*Fails)->TryGetNumberField(TEXT("collision"), AiFailCollision);
+            (*Fails)->TryGetNumberField(TEXT("offroad"), AiFailOffroad);
+            (*Fails)->TryGetNumberField(TEXT("stalled"), AiFailStalled);
+            (*Fails)->TryGetNumberField(TEXT("finished"), AiFailFinished);
+            (*Fails)->TryGetNumberField(TEXT("time_limit"), AiFailTimeLimit);
+        }
+
+        if (const TSharedPtr<FJsonObject>* Radar = nullptr;
+            Data.TryGetObjectField(TEXT("radar"), Radar) && Radar && Radar->IsValid())
+        {
+            (*Radar)->TryGetNumberField(TEXT("speed"), AiRadar[0]);
+            (*Radar)->TryGetNumberField(TEXT("safety"), AiRadar[1]);
+            (*Radar)->TryGetNumberField(TEXT("smooth"), AiRadar[2]);
+            (*Radar)->TryGetNumberField(TEXT("overtake"), AiRadar[3]);
+            (*Radar)->TryGetNumberField(TEXT("wet_adapt"), AiRadar[4]);
+        }
+
+        AiRoster.Reset();
+        if (const TArray<TSharedPtr<FJsonValue>>* RosterArr = nullptr;
+            Data.TryGetArrayField(TEXT("roster"), RosterArr) && RosterArr)
+        {
+            for (const TSharedPtr<FJsonValue>& Val : *RosterArr)
+            {
+                const TSharedPtr<FJsonObject>* Obj = nullptr;
+                if (!Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
+                FAiDriverItem Item;
+                (*Obj)->TryGetStringField(TEXT("driver_id"), Item.DriverId);
+                (*Obj)->TryGetStringField(TEXT("name"), Item.Name);
+                (*Obj)->TryGetNumberField(TEXT("generation"), Item.Generation);
+                (*Obj)->TryGetStringField(TEXT("algo"), Item.Algo);
+                (*Obj)->TryGetNumberField(TEXT("hidden_dim"), Item.HiddenDim);
+                (*Obj)->TryGetStringField(TEXT("scenario_id"), Item.ScenarioId);
+                (*Obj)->TryGetStringField(TEXT("surface_id"), Item.SurfaceId);
+                (*Obj)->TryGetNumberField(TEXT("total_steps"), Item.TotalSteps);
+                (*Obj)->TryGetNumberField(TEXT("best_distance_m"), Item.BestDistanceM);
+                (*Obj)->TryGetNumberField(TEXT("best_speed_kmh"), Item.BestSpeedKmh);
+                (*Obj)->TryGetNumberField(TEXT("best_collisions"), Item.BestCollisions);
+                (*Obj)->TryGetStringField(TEXT("license_tier"), Item.LicenseTier);
+                (*Obj)->TryGetNumberField(TEXT("license_score"), Item.LicenseScore);
+                AiRoster.Add(MoveTemp(Item));
+            }
+        }
+
+        AiLicenseItems.Reset();
+        if (const TSharedPtr<FJsonObject>* Lic = nullptr;
+            Data.TryGetObjectField(TEXT("license_report"), Lic) && Lic && Lic->IsValid())
+        {
+            if (const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
+                (*Lic)->TryGetArrayField(TEXT("items"), Items) && Items)
+            {
+                for (const TSharedPtr<FJsonValue>& Val : *Items)
+                {
+                    const TSharedPtr<FJsonObject>* Obj = nullptr;
+                    if (!Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
+                    FAiLicenseItem Row;
+                    (*Obj)->TryGetStringField(TEXT("label"), Row.Label);
+                    (*Obj)->TryGetNumberField(TEXT("score"), Row.Score);
+                    (*Obj)->TryGetNumberField(TEXT("distance_m"), Row.DistanceM);
+                    (*Obj)->TryGetNumberField(TEXT("speed_kmh"), Row.SpeedKmh);
+                    (*Obj)->TryGetNumberField(TEXT("collisions"), Row.Collisions);
+                    (*Obj)->TryGetBoolField(TEXT("passed"), Row.bPassed);
+                    AiLicenseItems.Add(MoveTemp(Row));
+                }
+            }
+        }
+    }
+    AiTrainingResult.Reset();
+    if (const TSharedPtr<FJsonObject>* Trial = nullptr;
+        Root->TryGetObjectField(TEXT("ai_training_result"), Trial) && Trial && Trial->IsValid())
+    {
+        (*Trial)->TryGetStringField(TEXT("notice"), AiTrainingResult);
+    }
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
     Root->TryGetStringField(TEXT("active_ue_level"), ActiveUeLevel);
     Root->TryGetStringField(TEXT("active_spline_name"), ActiveSplineName);
@@ -3031,7 +3265,25 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         if (RacePhaseCode == 0)
         {
             bLaunchingRun = false;
-            if (LaunchRunMode == TEXT("endless") || LaunchRunMode == TEXT("distance_challenge"))
+            if (PendingAiAutoAction == 2)
+            {
+                PendingAiAutoAction = 0;
+                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("expressway-amber") : PendingAiScenarioId;
+                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
+                StartRunJsonSafe(FString::Printf(
+                    TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+                    *Sc, *Sf));
+            }
+            else if (PendingAiAutoAction == 3)
+            {
+                PendingAiAutoAction = 0;
+                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("expressway-amber") : PendingAiScenarioId;
+                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
+                StartRunJsonSafe(FString::Printf(
+                    TEXT("{\"op\":\"start_demo_record\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+                    *Sc, *Sf, PendingAiTraffic));
+            }
+            else if (LaunchRunMode == TEXT("endless") || LaunchRunMode == TEXT("distance_challenge"))
             {
                 const bool bChallenge = (LaunchRunMode == TEXT("distance_challenge"));
                 const FString UseDensity = !LaunchTrafficDensity.IsEmpty() ? LaunchTrafficDensity : TrafficDensity;
@@ -3109,6 +3361,22 @@ bool ACareerBridgeGameMode::PollHostPackets()
                 bBridgeConnected = true;
                 LastSnapshotTime = FPlatformTime::Seconds();
                 ParseStateJson(Line.Mid(6));
+            }
+            else if (Line.StartsWith(TEXT("AIXRAY ")))
+            {
+                ParseAiXrayPacket(Line.Mid(7));
+            }
+            else if (Line.StartsWith(TEXT("ADTRAJ ")))
+            {
+                ParseAdTrajPacket(Line.Mid(7));
+            }
+            else if (Line.StartsWith(TEXT("ADOBS ")))
+            {
+                ParseAdObsPacket(Line.Mid(6), false);
+            }
+            else if (Line.StartsWith(TEXT("ADPERC ")))
+            {
+                ParseAdObsPacket(Line.Mid(7), true);
             }
             else if (Line == TEXT("HIDE") || Line == TEXT("SHOW") || Line == TEXT("QUIT"))
             {
@@ -3681,6 +3949,419 @@ void ACareerBridgeGameMode::PrewarmTrafficPool()
     {
         EnsureTrafficSlotModel(TrafficPool[i], i % 6);
     }
+}
+
+void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
+{
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
+    {
+        AiXray.bActive = false;
+        AiXray.ModeFlag = 0;
+        return;
+    }
+    TArray<FString> Tokens;
+    Trimmed.ParseIntoArrayWS(Tokens);
+    if (Tokens.Num() < 21)
+    {
+        AiXray.bActive = false;
+        return;
+    }
+    const int32 ModeFlag = FCString::Atoi(*Tokens[0]);
+    if (ModeFlag <= 0)
+    {
+        AiXray.bActive = false;
+        AiXray.ModeFlag = 0;
+        return;
+    }
+    AiXray.bActive = true;
+    AiXray.ModeFlag = ModeFlag;
+    AiXray.Steer = FCString::Atof(*Tokens[1]);
+    AiXray.Accel = FCString::Atof(*Tokens[2]);
+    AiXray.SpeedKph = FCString::Atof(*Tokens[3]);
+    AiXray.AsphaltMu = FCString::Atof(*Tokens[4]);
+    AiXray.MinTtc = FCString::Atof(*Tokens[5]);
+    AiXray.FrontGaps[0] = FCString::Atof(*Tokens[6]);
+    AiXray.FrontGaps[1] = FCString::Atof(*Tokens[7]);
+    AiXray.FrontGaps[2] = FCString::Atof(*Tokens[8]);
+    AiXray.RearGaps[0] = FCString::Atof(*Tokens[9]);
+    AiXray.RearGaps[1] = FCString::Atof(*Tokens[10]);
+    AiXray.RearGaps[2] = FCString::Atof(*Tokens[11]);
+    AiXray.RewardTerms[0] = FCString::Atof(*Tokens[12]);
+    AiXray.RewardTerms[1] = FCString::Atof(*Tokens[13]);
+    AiXray.RewardTerms[2] = FCString::Atof(*Tokens[14]);
+    AiXray.RewardTerms[3] = FCString::Atof(*Tokens[15]);
+    AiXray.RewardTerms[4] = FCString::Atof(*Tokens[16]);
+    AiXray.Curvatures[0] = FCString::Atof(*Tokens[17]);
+    AiXray.Curvatures[1] = FCString::Atof(*Tokens[18]);
+    AiXray.Curvatures[2] = FCString::Atof(*Tokens[19]);
+    AiXray.DaggerFrames = FCString::Atoi(*Tokens[20]);
+    FString Tail;
+    for (int32 I = 21; I < Tokens.Num(); ++I)
+    {
+        if (!Tail.IsEmpty()) Tail += TEXT(" ");
+        Tail += Tokens[I];
+    }
+    FString LeftLbl, RightSc;
+    if (Tail.Split(TEXT("|"), &LeftLbl, &RightSc))
+    {
+        AiXray.Label = LeftLbl;
+        AiXray.ScenarioName = RightSc;
+    }
+    else
+    {
+        AiXray.Label = Tail;
+        AiXray.ScenarioName = ActiveMapName;
+    }
+}
+
+void ACareerBridgeGameMode::ParseAdTrajPacket(const FString& Payload)
+{
+    AdsTrajWorldPtsCm.Reset();
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    FString Head, Body;
+    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
+    {
+        AdsTrajRecvSec = -10.0;
+        return;
+    }
+    TArray<FString> HeadToks;
+    Head.ParseIntoArrayWS(HeadToks);
+    if (HeadToks.Num() < 2)
+    {
+        AdsTrajRecvSec = -10.0;
+        return;
+    }
+    AdsTrajMode = FMath::Clamp(FCString::Atoi(*HeadToks[0]), 0, 2);
+    const int32 Count = FCString::Atoi(*HeadToks[1]);
+    if (Count <= 0 || Body.IsEmpty())
+    {
+        AdsTrajRecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Entries;
+    Body.ParseIntoArray(Entries, TEXT(";"), true);
+    for (const FString& Entry : Entries)
+    {
+        if (AdsTrajWorldPtsCm.Num() >= 28)
+        {
+            break;
+        }
+        TArray<FString> Coords;
+        Entry.ParseIntoArray(Coords, TEXT(","), true);
+        if (Coords.Num() >= 3)
+        {
+            AdsTrajWorldPtsCm.Add(CdToUeLocation(
+                FCString::Atod(*Coords[0]),
+                FCString::Atod(*Coords[1]),
+                FCString::Atod(*Coords[2])));
+        }
+    }
+    AdsTrajRecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAdObsPacket(const FString& Payload, bool bPerception)
+{
+    TArray<FAdsObstacleVisual>& TargetArr = bPerception ? AdsPercBoxes : AdsObstacles;
+    double& TargetSec = bPerception ? AdsPercRecvSec : AdsObsRecvSec;
+    TargetArr.Reset();
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    FString Head, Body;
+    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
+    {
+        TargetSec = -10.0;
+        return;
+    }
+    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
+    if (Count <= 0 || Body.IsEmpty())
+    {
+        TargetSec = -10.0;
+        return;
+    }
+    TArray<FString> Entries;
+    Body.ParseIntoArray(Entries, TEXT(";"), true);
+    for (const FString& Entry : Entries)
+    {
+        if (TargetArr.Num() >= 32)
+        {
+            break;
+        }
+        TArray<FString> Fields;
+        Entry.ParseIntoArray(Fields, TEXT(","), true);
+        if (Fields.Num() >= 8)
+        {
+            FAdsObstacleVisual Vis;
+            Vis.WorldPosCm = CdToUeLocation(
+                FCString::Atod(*Fields[0]),
+                FCString::Atod(*Fields[1]),
+                FCString::Atod(*Fields[2]));
+            Vis.YawDeg = CdHeadingToUeYaw(FCString::Atod(*Fields[3]));
+            // Fields[4]=half_w(m), Fields[5]=half_l(m), Fields[6]=height(m)
+            Vis.SizeCm = FVector(
+                FMath::Max(30.0, FCString::Atod(*Fields[5]) * 200.0),
+                FMath::Max(30.0, FCString::Atod(*Fields[4]) * 200.0),
+                FMath::Max(30.0, FCString::Atod(*Fields[6]) * 100.0));
+            Vis.Kind = bPerception ? 3 : FCString::Atoi(*Fields[7]);
+            TargetArr.Add(Vis);
+        }
+    }
+    TargetSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
+{
+    const double Now = FPlatformTime::Seconds();
+    const bool bHasTraj = (Now - AdsTrajRecvSec) <= 2.0 && AdsTrajWorldPtsCm.Num() >= 2;
+    const bool bHasObs = (Now - AdsObsRecvSec) <= 2.5 && AdsObstacles.Num() > 0;
+    const bool bHasPerc = (Now - AdsPercRecvSec) <= 2.0 && AdsPercBoxes.Num() > 0;
+    if ((!bHasTraj && !bHasObs && !bHasPerc) || !MarkerCubeMesh || !MarkerCylinderMesh || !MarkerBaseMat)
+    {
+        for (UStaticMeshComponent* Comp : AdsDebugComps)
+        {
+            if (Comp && Comp->IsVisible())
+            {
+                Comp->SetVisibility(false, false);
+            }
+        }
+        return;
+    }
+
+    if (!AdsDebugRoot)
+    {
+        FActorSpawnParameters Params;
+        Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+        AdsDebugRoot = GetWorld()->SpawnActor<AActor>(AActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+        if (AdsDebugRoot)
+        {
+            USceneComponent* RootScene = NewObject<USceneComponent>(AdsDebugRoot, TEXT("AdsDebugRootComp"));
+            RootScene->SetMobility(EComponentMobility::Movable);
+            AdsDebugRoot->SetRootComponent(RootScene);
+            RootScene->RegisterComponent();
+        }
+    }
+    if (!AdsDebugRoot)
+    {
+        return;
+    }
+
+    int32 Used = 0;
+    auto AcquireAdsPiece = [&](bool bCyl, const FVector& LocCm, const FRotator& Rot, const FVector& SizeCm,
+                               const FLinearColor& Col, float Gain, const FLinearColor& Tint)
+    {
+        UStaticMesh* Mesh = bCyl ? MarkerCylinderMesh.Get() : MarkerCubeMesh.Get();
+        UStaticMeshComponent* Comp = nullptr;
+        UMaterialInstanceDynamic* Mid = nullptr;
+        if (Used < AdsDebugComps.Num())
+        {
+            Comp = AdsDebugComps[Used];
+            Mid = AdsDebugMIDs[Used];
+        }
+        else
+        {
+            Comp = NewObject<UStaticMeshComponent>(AdsDebugRoot);
+            Comp->SetMobility(EComponentMobility::Movable);
+            Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Comp->SetCastShadow(false);
+            Comp->SetCanEverAffectNavigation(false);
+            Comp->bReceivesDecals = false;
+            Comp->SetupAttachment(AdsDebugRoot->GetRootComponent());
+            Comp->RegisterComponent();
+            Mid = UMaterialInstanceDynamic::Create(MarkerBaseMat, AdsDebugRoot);
+            Comp->SetMaterial(0, Mid);
+            AdsDebugComps.Add(Comp);
+            AdsDebugMIDs.Add(Mid);
+        }
+        ++Used;
+        if (!Comp || !Mid)
+        {
+            return;
+        }
+        if (Comp->GetStaticMesh() != Mesh)
+        {
+            Comp->SetStaticMesh(Mesh);
+            Comp->SetMaterial(0, Mid);
+        }
+        Comp->SetWorldLocationAndRotation(LocCm, Rot, false, nullptr, ETeleportType::TeleportPhysics);
+        Comp->SetWorldScale3D(SizeCm / 100.0);
+        Mid->SetVectorParameterValue(TEXT("LampColor"), Col);
+        Mid->SetScalarParameterValue(TEXT("LampGain"), Gain);
+        Mid->SetVectorParameterValue(TEXT("LensTint"), Tint);
+        if (!Comp->IsVisible())
+        {
+            Comp->SetVisibility(true, false);
+        }
+    };
+
+    const FVector ShiftCm(CellShiftCm, 0.0, 0.0);
+    if (bHasTraj)
+    {
+        const FLinearColor TrajCol = (AdsTrajMode == 2)
+            ? FLinearColor(0.98f, 0.24f, 0.18f, 1.0f)
+            : (AdsTrajMode == 1 ? FLinearColor(1.0f, 0.68f, 0.12f, 1.0f) : FLinearColor(0.14f, 0.92f, 0.56f, 1.0f));
+        for (int32 i = 0; i + 1 < AdsTrajWorldPtsCm.Num(); ++i)
+        {
+            const FVector P0 = AdsTrajWorldPtsCm[i] - ShiftCm + FVector(0.0, 0.0, 18.0);
+            const FVector P1 = AdsTrajWorldPtsCm[i + 1] - ShiftCm + FVector(0.0, 0.0, 18.0);
+            const FVector Delta = P1 - P0;
+            const double Len = Delta.Size();
+            if (Len < 12.0)
+            {
+                continue;
+            }
+            const FVector MidPt = 0.5 * (P0 + P1);
+            const FRotator SegRot = Delta.Rotation();
+            const float AlphaGain = FMath::Lerp(2.8f, 1.1f, float(i) / float(FMath::Max(1, AdsTrajWorldPtsCm.Num() - 1)));
+            AcquireAdsPiece(false, MidPt, SegRot, FVector(Len + 14.0, 92.0, 6.0), TrajCol, AlphaGain, TrajCol * 0.25f);
+        }
+    }
+
+    if (bHasObs)
+    {
+        for (const FAdsObstacleVisual& Ob : AdsObstacles)
+        {
+            const FVector Loc = Ob.WorldPosCm - ShiftCm + FVector(0.0, 0.0, Ob.SizeCm.Z * 0.5);
+            const FRotator Rot(0.0, Ob.YawDeg, 0.0);
+            if (Ob.Kind == 0)
+            {
+                // 锥桶：安全橙圆柱标
+                AcquireAdsPiece(true, Loc, Rot, FVector(Ob.SizeCm.Y, Ob.SizeCm.Y, Ob.SizeCm.Z),
+                    FLinearColor(1.0f, 0.38f, 0.06f, 1.0f), 2.4f, FLinearColor(0.35f, 0.10f, 0.02f, 1.0f));
+            }
+            else if (Ob.Kind == 1)
+            {
+                // 水马/施工护栏：警示红琥珀
+                AcquireAdsPiece(false, Loc, Rot, Ob.SizeCm,
+                    FLinearColor(0.98f, 0.20f, 0.12f, 1.0f), 1.9f, FLinearColor(0.24f, 0.06f, 0.04f, 1.0f));
+            }
+            else
+            {
+                // 静止故障/停放车体包络框
+                AcquireAdsPiece(false, Loc, Rot, Ob.SizeCm,
+                    FLinearColor(0.28f, 0.62f, 0.98f, 1.0f), 1.5f, FLinearColor(0.08f, 0.14f, 0.24f, 1.0f));
+            }
+        }
+    }
+
+    if (bHasPerc)
+    {
+        for (const FAdsObstacleVisual& Pb : AdsPercBoxes)
+        {
+            // 在被感知目标上方放置青色追踪指示标，避免与实体网格重叠遮挡
+            const FVector Loc = Pb.WorldPosCm - ShiftCm + FVector(0.0, 0.0, Pb.SizeCm.Z + 38.0);
+            const FRotator Rot(0.0, Pb.YawDeg, 0.0);
+            AcquireAdsPiece(false, Loc, Rot, FVector(FMath::Max(80.0, Pb.SizeCm.X * 0.85), FMath::Max(80.0, Pb.SizeCm.Y * 0.85), 10.0),
+                FLinearColor(0.12f, 0.88f, 0.98f, 1.0f), 2.6f, FLinearColor(0.04f, 0.20f, 0.26f, 1.0f));
+        }
+    }
+
+    for (int32 i = Used; i < AdsDebugComps.Num(); ++i)
+    {
+        if (AdsDebugComps[i] && AdsDebugComps[i]->IsVisible())
+        {
+            AdsDebugComps[i]->SetVisibility(false, false);
+        }
+    }
+}
+
+void ACareerBridgeGameMode::TickOfflineCameraCapture(float DeltaSeconds)
+{
+    (void)DeltaSeconds;
+    if (CaptureCameraDir.IsEmpty() || !PlayerCar || !bBridgeConnected)
+    {
+        return;
+    }
+    const double Now = FPlatformTime::Seconds();
+    if (Now < CaptureNextSec)
+    {
+        return;
+    }
+    CaptureNextSec = Now + (1.0 / FMath::Max(1.0, CaptureFps));
+
+    if (!FrontCaptureRT)
+    {
+        IFileManager::Get().MakeDirectory(*CaptureCameraDir, true);
+        FrontCaptureRT = NewObject<UTextureRenderTarget2D>(this);
+        FrontCaptureRT->RenderTargetFormat = RTF_RGBA8;
+        FrontCaptureRT->InitAutoFormat(640, 360);
+        FrontCaptureRT->bAutoGenerateMips = false;
+        FrontCaptureRT->UpdateResourceImmediate(true);
+    }
+    if (!FrontCaptureComp)
+    {
+        FrontCaptureComp = NewObject<USceneCaptureComponent2D>(PlayerCar, TEXT("AdsFrontCameraCapture"));
+        FrontCaptureComp->SetupAttachment(PlayerCar->GetRootComponent());
+        FrontCaptureComp->SetRelativeLocation(FVector(155.0, 0.0, 128.0));
+        FrontCaptureComp->SetRelativeRotation(FRotator(-2.0, 0.0, 0.0));
+        FrontCaptureComp->FOVAngle = 78.0f;
+        FrontCaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+        FrontCaptureComp->bCaptureEveryFrame = false;
+        FrontCaptureComp->bCaptureOnMovement = false;
+        FrontCaptureComp->bAlwaysPersistRenderingState = true;
+        FrontCaptureComp->ShowFlags.SetEyeAdaptation(true);
+        FrontCaptureComp->PostProcessBlendWeight = 1.0f;
+        bool bCopiedPP = false;
+        for (TActorIterator<APostProcessVolume> It(GetWorld()); It; ++It)
+        {
+            if (APostProcessVolume* PPV = *It; PPV && PPV->bEnabled && PPV->bUnbound)
+            {
+                FrontCaptureComp->PostProcessSettings = PPV->Settings;
+                bCopiedPP = true;
+                break;
+            }
+        }
+        if (!bCopiedPP)
+        {
+            FPostProcessSettings& PP = FrontCaptureComp->PostProcessSettings;
+            PP.bOverride_AutoExposureMethod = true;
+            PP.AutoExposureMethod = AEM_Manual;
+            PP.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+            PP.AutoExposureApplyPhysicalCameraExposure = true;
+            PP.bOverride_CameraISO = true;
+            PP.CameraISO = 100.0f;
+            PP.bOverride_CameraShutterSpeed = true;
+            PP.CameraShutterSpeed = 125.0f;
+            PP.bOverride_DepthOfFieldFstop = true;
+            PP.DepthOfFieldFstop = 2.75f;
+            PP.bOverride_AutoExposureBias = true;
+            PP.AutoExposureBias = 1.35f;
+        }
+        FrontCaptureComp->TextureTarget = FrontCaptureRT;
+        FrontCaptureComp->RegisterComponent();
+    }
+    if (!FrontCaptureComp || !FrontCaptureRT)
+    {
+        return;
+    }
+    FrontCaptureComp->CaptureScene();
+    FTextureRenderTargetResource* RtRes = FrontCaptureRT->GameThread_GetRenderTargetResource();
+    if (!RtRes)
+    {
+        return;
+    }
+    TArray<FColor> Pixels;
+    if (!RtRes->ReadPixels(Pixels) || Pixels.Num() != 640 * 360)
+    {
+        return;
+    }
+    for (FColor& Px : Pixels)
+    {
+        Px.A = 255;
+    }
+    TArray64<uint8> PngBytes;
+    FImageUtils::PNGCompressImageArray(640, 360, TArrayView64<const FColor>(Pixels.GetData(), Pixels.Num()), PngBytes);
+
+    ++CaptureFrameIdx;
+    const FString Stem = FString::Printf(TEXT("frame_%06d"), CaptureFrameIdx);
+    const FString PngPath = FPaths::Combine(CaptureCameraDir, Stem + TEXT(".png"));
+    const FString JsonPath = FPaths::Combine(CaptureCameraDir, Stem + TEXT(".json"));
+    FFileHelper::SaveArrayToFile(PngBytes, *PngPath);
+
+    const FString MetaJson = FString::Printf(
+        TEXT("{\"frame\":%d,\"sim_time\":%.4f,\"pos_cm\":[%.2f,%.2f,%.2f],\"rot_deg\":[%.2f,%.2f,%.2f],")
+        TEXT("\"speed_kph\":%.2f,\"steer_deg\":%.2f,\"throttle\":%.3f,\"brake\":%.3f,\"gear\":%d,\"traffic_count\":%d}\n"),
+        CaptureFrameIdx, LatestSimTime, CarPosCm.X + CellShiftCm, CarPosCm.Y, CarPosCm.Z,
+        CarRot.Pitch, CarRot.Yaw, CarRot.Roll, CarSpeedKph, FrontSteerDegTarget, SimThrottle, SimBrake, CarGear, LatestTrafficStates.Num());
+    FFileHelper::SaveStringToFile(MetaJson, *JsonPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 }
 
 void ACareerBridgeGameMode::ParseGhostPacket(const TCHAR* Fields)
@@ -6160,6 +6841,11 @@ void ACareerBridgeGameMode::BeginPlay()
     bLiveGameHost = FParse::Param(CmdLine, TEXT("LiveGameHost"));
     bShowHudInShot = FParse::Param(CmdLine, TEXT("ShowHud"));
     bHudHintsManualOverride = FParse::Param(CmdLine, TEXT("ShowHudHints"));
+    FParse::Value(CmdLine, TEXT("CaptureCameraDir="), CaptureCameraDir);
+    if (FParse::Value(CmdLine, TEXT("CaptureFps="), CaptureFps))
+    {
+        CaptureFps = FMath::Clamp(CaptureFps, 1.0, 30.0);
+    }
 
     // 解析跨关卡 URL Options 与命令行启动意图（URL Options 优先于进程启动命令行）
     FString CliMapId, CliEventId, CliRunMode, CliScreen, CliTrafficDensity;
@@ -6266,7 +6952,16 @@ void ACareerBridgeGameMode::BeginPlay()
         bEndlessChallenge = (LaunchRunMode == TEXT("distance_challenge"));
     }
 
-    const bool bWantAutoStart = (!OptAutoStart.IsEmpty()) ? (FCString::Atoi(*OptAutoStart) != 0) : (CliAutoStart != 0);
+    const int32 AutoStartCode = (!OptAutoStart.IsEmpty()) ? FCString::Atoi(*OptAutoStart) : CliAutoStart;
+    const bool bWantAutoStart = (AutoStartCode != 0);
+    if (AutoStartCode == 2 || AutoStartCode == 3)
+    {
+        PendingAiAutoAction = AutoStartCode;
+        PendingAiScenarioId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiScenario"));
+        PendingAiSurfaceId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiSurface"));
+        const FString OptAiTraffic = UGameplayStatics::ParseOption(OptionsString, TEXT("AiTraffic"));
+        PendingAiTraffic = OptAiTraffic.IsEmpty() ? 6 : FCString::Atoi(*OptAiTraffic);
+    }
     if (bWantAutoStart && !bPerfEndless && ShotStation < 0.0 && !bLiveGameHost)
     {
         bPendingAutoStart = true;
@@ -7195,6 +7890,10 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         {
             SendSimpleCommand(TEXT("toggle_ai"));
         }
+        if (PC->WasInputKeyJustPressed(EKeys::Y) && (RacePhaseCode == 1 || RacePhaseCode == 2))
+        {
+            SendSimpleCommand(TEXT("toggle_ai_xray"));
+        }
     }
 
     if (bPerfBench && bBridgeConnected)
@@ -7295,6 +7994,8 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
     UpdateCamera(DeltaSeconds);
     ApplyPendingCameraCut();
     UpdateCareerMarkers();
+    UpdateAdsDebugVisuals();
+    TickOfflineCameraCapture(DeltaSeconds);
     const bool bBrakingNow = SimBrake > 0.08f;
     UpdatePlayerLamps(bBrakingNow);
     UpdateAtmosphereRuntimeFx(DeltaSeconds, bBrakingNow);

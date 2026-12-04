@@ -1,0 +1,19 @@
+{
+  "id": "procedural_highway_mix",
+  "name": "程序化随机域混合训练场",
+  "domain": "procedural",
+  "description": "每回合按种子随机抽取路面附着（0.52-1.0）、横风、局部湿滑带、施工封道锥桶与对抗车流，专为 RL/IL 大规模泛化训练设计。",
+  "map_id": "expressway-amber",
+  "track": "endless",
+  "road_shape": "hills",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 100,
+  "max_duration_s": 35.0,
+  "asphalt_mu": 0.9,
+  "traffic_count": 10,
+  "traffic_scenario": 1,
+  "traffic_intensity": 0.75,
+  "speed_limit_mps": 32.0,
+  "procedural_randomize": true,
+  "goal": {"kind": "distance", "target_s": 620.0}
+}

@@ -1,0 +1,18 @@
+{
+  "id": "mountain_hairpin_wet",
+  "name": "湿滑山脊双回头弯极限轨迹跟踪",
+  "domain": "mountain",
+  "description": "金秋山脊 1000 米盘山起伏双回头弯叠加湿滑路面（μ=0.68），检验弯前速度剖面规划与横向 MPC 高曲率跟踪能力。",
+  "map_id": "coastal-loop",
+  "track": "coastal",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 0,
+  "max_duration_s": 68.0,
+  "asphalt_mu": 0.68,
+  "wind": [3.5, 0.0, 0.0],
+  "traffic_count": 0,
+  "speed_limit_mps": 26.0,
+  "lane_centers": [0.0],
+  "goal": {"kind": "distance", "target_s": 650.0}
+}

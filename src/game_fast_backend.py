@@ -46,6 +46,9 @@ _GAME_LIB: ctypes.CDLL | None = None
 
 MAX_GAME_TRAFFIC = 24
 MAX_GAME_IMPACTS = 4
+MAX_STATIC_OBSTACLES = 64
+MAX_SURFACE_ZONES = 16
+MAX_ACTOR_TRIGGERS = 16
 
 ROAD_STRAIGHT = 0
 ROAD_HIGHWAY_CURVE = 1
@@ -105,6 +108,42 @@ class GameWorldConfig(ctypes.Structure):
         ("traffic_span", ctypes.c_double),
         ("traffic_seed", ctypes.c_int),
         ("settle_on_create", ctypes.c_int),
+    ]
+
+
+class GameStaticObstacle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("heading_deg", ctypes.c_double),
+        ("half_width", ctypes.c_double),
+        ("half_length", ctypes.c_double),
+        ("height", ctypes.c_double),
+        ("kind", ctypes.c_int),
+        ("collidable", ctypes.c_int),
+    ]
+
+
+class GameSurfaceZone(ctypes.Structure):
+    _fields_ = [
+        ("s_start", ctypes.c_double),
+        ("s_end", ctypes.c_double),
+        ("lat_min", ctypes.c_double),
+        ("lat_max", ctypes.c_double),
+        ("mu", ctypes.c_double),
+        ("kind", ctypes.c_int),
+        ("value", ctypes.c_double),
+    ]
+
+
+class GameActorTrigger(ctypes.Structure):
+    _fields_ = [
+        ("actor_slot", ctypes.c_int),
+        ("trigger_kind", ctypes.c_int),
+        ("trigger_value", ctypes.c_double),
+        ("action_kind", ctypes.c_int),
+        ("action_param", ctypes.c_double),
+        ("duration_s", ctypes.c_double),
     ]
 
 
@@ -268,6 +307,21 @@ def _game_library() -> ctypes.CDLL:
     ]
     recover_player.restype = ctypes.c_int
 
+    set_scenario = getattr(lib, "fast_game_set_traffic_scenario", None)
+    if set_scenario is not None:
+        set_scenario.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_double]
+        set_scenario.restype = ctypes.c_int
+
+    for fn_name, struct_cls in (
+        ("fast_game_set_obstacles", GameStaticObstacle),
+        ("fast_game_set_surface_zones", GameSurfaceZone),
+        ("fast_game_set_actor_triggers", GameActorTrigger),
+    ):
+        fn = getattr(lib, fn_name, None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(struct_cls), ctypes.c_int]
+            fn.restype = ctypes.c_int
+
     lib.fast_game_destroy.argtypes = [ctypes.c_void_p]
     lib.fast_game_destroy.restype = None
     _GAME_LIB = lib
@@ -412,6 +466,9 @@ class FastGameSimulation:
         traffic_input_config=GAME_INPUT,
         physics_workers: int = 0,
         controller_profile: dict | None = None,
+        asphalt_mu: float = 1.0,
+        traffic_scenario: int = 0,
+        traffic_intensity: float = 0.0,
     ) -> None:
         from vehicle_workspace import validate_controller_profile
 
@@ -425,6 +482,9 @@ class FastGameSimulation:
         self._chassis_controller = None
         self.last_vehicle_command: VehicleCommand = VehicleCommand()
         self.wind = wind
+        self.asphalt_mu = max(0.25, min(1.3, float(asphalt_mu)))
+        self.traffic_scenario = int(traffic_scenario)
+        self.traffic_intensity = max(0.0, min(1.0, float(traffic_intensity)))
         self.track = track
         self.road_shape = road_shape
         self.traffic_span = float(traffic_span)
@@ -482,8 +542,8 @@ class FastGameSimulation:
             spawn_z=sz,
             spawn_heading_deg=sh,
             spawn_pitch_deg=sp,
-            asphalt_mu=1.0,
-            grass_mu=0.65,
+            asphalt_mu=float(self.asphalt_mu),
+            grass_mu=min(0.65, 0.65 * float(self.asphalt_mu)),
             grass_rolling_scale=3.0,
             body_half_width=half_w,
             body_half_length=half_l,
@@ -527,6 +587,10 @@ class FastGameSimulation:
         if rc != 0 or not handle.value:
             raise RuntimeError(f"C++20 游戏物理初始化失败 (rc={rc}, track={self.track}, shape={self.road_shape})")
         self._handle = handle
+        if self.traffic_scenario != 0 and hasattr(self._lib, "fast_game_set_traffic_scenario"):
+            self._lib.fast_game_set_traffic_scenario(
+                self._handle, int(self.traffic_scenario), float(self.traffic_intensity)
+            )
         try:
             self._read_native_snapshot()
         except RuntimeError:
@@ -571,6 +635,75 @@ class FastGameSimulation:
 
     def set_checkpoint_frames_enabled(self, enabled: bool) -> None:
         return None
+
+    def set_static_obstacles(self, items: list[dict] | tuple[dict, ...]) -> None:
+        """向 C++20 权威世界注入静态 OBB 障碍物（锥桶/施工护栏/停放车辆），参与真实 2D SAT 碰撞。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_set_obstacles"):
+            return
+        n = min(len(items), MAX_STATIC_OBSTACLES)
+        if n == 0:
+            self._lib.fast_game_set_obstacles(self._handle, None, 0)
+            return
+        arr = (GameStaticObstacle * n)()
+        for idx, it in enumerate(items[:n]):
+            arr[idx] = GameStaticObstacle(
+                x=float(it["x"]),
+                y=float(it["y"]),
+                heading_deg=float(it.get("heading_deg", 0.0)),
+                half_width=float(it.get("half_width", 0.45)),
+                half_length=float(it.get("half_length", 0.45)),
+                height=float(it.get("height", 1.0)),
+                kind=int(it.get("kind", 0)),
+                collidable=int(it.get("collidable", 1)),
+            )
+        rc = self._lib.fast_game_set_obstacles(self._handle, arr, n)
+        if rc != 0:
+            raise RuntimeError(f"C++20 静态障碍物注入失败 (rc={rc})")
+
+    def set_surface_zones(self, items: list[dict] | tuple[dict, ...]) -> None:
+        """向 C++20 权威世界注入空间附着区（对开冰面/局域水洼）、施工封道区与限速区。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_set_surface_zones"):
+            return
+        n = min(len(items), MAX_SURFACE_ZONES)
+        if n == 0:
+            self._lib.fast_game_set_surface_zones(self._handle, None, 0)
+            return
+        arr = (GameSurfaceZone * n)()
+        for idx, it in enumerate(items[:n]):
+            arr[idx] = GameSurfaceZone(
+                s_start=float(it["s_start"]),
+                s_end=float(it["s_end"]),
+                lat_min=float(it["lat_min"]),
+                lat_max=float(it["lat_max"]),
+                mu=float(it.get("mu", self.asphalt_mu)),
+                kind=int(it.get("kind", 0)),
+                value=float(it.get("value", 0.0)),
+            )
+        rc = self._lib.fast_game_set_surface_zones(self._handle, arr, n)
+        if rc != 0:
+            raise RuntimeError(f"C++20 空间表面区注入失败 (rc={rc})")
+
+    def set_actor_triggers(self, items: list[dict] | tuple[dict, ...]) -> None:
+        """向 C++20 交通系统注入确定性脚本事件触发器（按自车弧长/TTC/时刻触发急刹/加塞/故障/汇入）。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_set_actor_triggers"):
+            return
+        n = min(len(items), MAX_ACTOR_TRIGGERS)
+        if n == 0:
+            self._lib.fast_game_set_actor_triggers(self._handle, None, 0)
+            return
+        arr = (GameActorTrigger * n)()
+        for idx, it in enumerate(items[:n]):
+            arr[idx] = GameActorTrigger(
+                actor_slot=int(it.get("actor_slot", -1)),
+                trigger_kind=int(it.get("trigger_kind", 0)),
+                trigger_value=float(it.get("trigger_value", 0.0)),
+                action_kind=int(it.get("action_kind", 0)),
+                action_param=float(it.get("action_param", 0.0)),
+                duration_s=float(it.get("duration_s", 2.5)),
+            )
+        rc = self._lib.fast_game_set_actor_triggers(self._handle, arr, n)
+        if rc != 0:
+            raise RuntimeError(f"C++20 脚本事件注入失败 (rc={rc})")
 
     def recover_player(self) -> bool:
         """车位安全时，将玩家车停放在当前里程的道路中心。"""

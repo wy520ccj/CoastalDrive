@@ -1,0 +1,29 @@
+{
+  "id": "workzone_lane_drop",
+  "name": "施工区三变二车道收窄汇流",
+  "domain": "workzone",
+  "description": "180–340 m 区间封闭中央车道并布设真实物理碰撞锥桶与隔离水马，叠加 60 km/h 限速区与社会车流汇流。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 203,
+  "max_duration_s": 35.0,
+  "asphalt_mu": 1.0,
+  "traffic_count": 6,
+  "speed_limit_mps": 30.0,
+  "surface_zones": [
+    {"s_start": 165.0, "s_end": 350.0, "lat_min": -2.1, "lat_max": 2.1, "mu": 1.0, "kind": "closed_lane"},
+    {"s_start": 140.0, "s_end": 360.0, "lat_min": -7.0, "lat_max": 7.0, "mu": 1.0, "kind": "speed_limit", "value": 20.0}
+  ],
+  "obstacles": [
+    {"s": 175.0, "d": -1.4, "half_width": 0.45, "half_length": 0.45, "height": 0.9, "kind": "cone"},
+    {"s": 185.0, "d": -0.5, "half_width": 0.45, "half_length": 0.45, "height": 0.9, "kind": "cone"},
+    {"s": 195.0, "d": 0.0, "half_width": 0.95, "half_length": 2.2, "height": 1.1, "kind": "barrier"},
+    {"s": 225.0, "d": 0.0, "half_width": 0.95, "half_length": 2.2, "height": 1.1, "kind": "workzone_block"},
+    {"s": 260.0, "d": 0.0, "half_width": 0.95, "half_length": 2.2, "height": 1.1, "kind": "barrier"},
+    {"s": 295.0, "d": 0.0, "half_width": 0.95, "half_length": 2.2, "height": 1.1, "kind": "workzone_block"},
+    {"s": 330.0, "d": 0.0, "half_width": 0.55, "half_length": 0.55, "height": 0.9, "kind": "cone"}
+  ],
+  "goal": {"kind": "distance", "target_s": 540.0}
+}

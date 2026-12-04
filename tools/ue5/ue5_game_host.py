@@ -44,12 +44,32 @@ loadPrcFileData("", "window-type none")
 loadPrcFileData("", "audio-library-name p3openal_audio")
 loadPrcFileData("", "notify-level warning")
 
+from ai.game_training import (
+    ALGORITHMS,
+    DURATIONS,
+    EXPLORE_STDS,
+    HIDDEN_DIMS,
+    INIT_MODES,
+    LEARNING_RATES,
+    TRAFFIC_OPTIONS,
+    GameAITraining,
+)
+from ai.lab_bridge import export_ai_vs_rule_lab_report
+from ai.observation import extract_observation_from_raw, extract_observation_from_snapshot
 from ai.policy_runtime import (
     DEFAULT_AI_WEIGHTS_REL,
     AIController,
     MLPPolicyRuntime,
 )
 from ai.rule_policy import RuleBaselinePolicy
+from ai.scenarios import (
+    REWARD_PRESETS,
+    SCENARIO_BY_ID,
+    SURFACE_BY_ID,
+    RewardConfig,
+    scenario_catalog_payload,
+)
+from ai.xray import format_ai_xray_packet, record_reference_ghost_lap
 from audio.music import STATIONS
 from career import CHAPTERS, EVENT_BY_ID, EVENTS, PARTS, CareerProgress
 from career_courses import COURSES
@@ -294,6 +314,7 @@ EVENT_MAP_ID: dict[str, str] = {
 DEFAULT_MAP_ID = "coast-club"
 DEFAULT_EVENT_ID = "coast-sprint"
 KEY_BITS = ((1, "w"), (2, "s"), (4, "a"), (8, "d"))
+CONTROL_TIMEOUT_S = 0.25
 
 PI_CLASSES = (
     ("S2", 901),
@@ -520,11 +541,30 @@ class UE5GameHost:
         self._telemetry_recording = False
         self._last_telemetry_dir = ""
         self._ai_enabled = False
-        self._ai_policy_name = "ppo"
+        self._ai_policy_name = "rule"
         self._ai_controller: AIController | None = None
         self._ai_label = ""
         self._ai_assisted_run = False
         self._ai_weights_path = self._resolve_ai_weights_path()
+        self.ai_training = GameAITraining(self.data_root / "ai-training", self._ai_weights_path)
+        self._training_view = self.ai_training.view()
+        self._last_training_check = 0.0
+        self._training_trial = False
+        self._training_trial_result: dict | None = None
+        self._ai_xray_enabled = True
+        self._ai_xray_was_visible = False
+        self._last_xray_t = 0.0
+        self._trial_scenario_id = "expressway-amber"
+        self._trial_surface_id = "dry"
+        self._trial_duration_s = 30.0
+        self._trial_reward_cfg = RewardConfig()
+        self._trial_start_s = 0.0
+        self._demo_recording = False
+        self._dagger_capturing = False
+        self._dagger_ticks_left = 0
+        self._demo_obs_buf: list = []
+        self._demo_act_buf: list = []
+        self._demo_is_dagger = False
 
         self.session = self._create_menu_session()
 
@@ -569,12 +609,19 @@ class UE5GameHost:
         if self.session.phase not in (Phase.DRIVING, Phase.COUNTDOWN):
             self._emit_toast("请先发车进入驾驶后再开启 AI 驾驶")
             return False
-        chosen = self._ai_policy_name if policy_name is None else str(policy_name).strip().lower()
+        previous = self._ai_policy_name if self._ai_policy_name != "trained" else "rule"
+        chosen = previous if policy_name is None else str(policy_name).strip().lower()
         if chosen not in ("ppo", "rule"):
-            chosen = "ppo"
+            self._emit_toast("未知 AI 驾驶策略")
+            return False
+        sim = self.session.simulation
         try:
             if chosen == "rule":
-                policy = RuleBaselinePolicy()
+                policy = RuleBaselinePolicy(
+                    vehicle_config=sim.config,
+                    input_config=sim.input_config,
+                    allow_lane_changes=sim.track == "endless",
+                )
             else:
                 policy = MLPPolicyRuntime.from_npz(self._ai_weights_path)
         except (FileNotFoundError, ValueError, OSError):
@@ -587,12 +634,17 @@ class UE5GameHost:
             self._emit_toast("AI 模型缺失或损坏，已保持人工驾驶")
             return False
 
+        self._install_ai(chosen, policy)
+        return True
+
+    def _install_ai(self, chosen: str, policy: RuleBaselinePolicy | MLPPolicyRuntime) -> None:
+        sim = self.session.simulation
         self._ai_policy_name = chosen
         self._ai_controller = AIController(
-            self.session.simulation.road,
+            sim.road,
             policy=policy,
             policy_name=chosen,
-            sim=self.session.simulation,
+            sim=sim,
         )
         self._ai_controller.reset()
         self.session.keyboard.clear()
@@ -600,25 +652,254 @@ class UE5GameHost:
         self.session.controller = self._ai_controller
         self._ai_enabled = True
         self._ai_assisted_run = True
-        self._ai_label = "AI巡航 (PPO)" if chosen == "ppo" else "AI巡航 (规则)"
+        # 滨海计时圈在 Session.tick 内保存，必须在当局第一次启用 AI 时关闭写榜。
+        if self.run_mode == "time_trial":
+            self.session.race.record_scores = False
+            self.session.ghost_recording = None
+        labels = {"ppo": "AI巡航 (PPO)", "rule": "AI巡航 (规则)", "trained": "训练策略试跑"}
+        self._ai_label = labels[chosen]
         if self._ghost_recorder is not None:
             self._ghost_recorder.invalidate()
-        if self._telemetry_recorder is not None:
-            self._telemetry_recorder.control_source = f"ai_{chosen}"
         self._emit_toast("已开启 AI 驾驶（转向或刹车随时接管）")
-        return True
+
+    def _ai_training_context(self) -> tuple:
+        mode = self.mode_store.mode
+        config = mode.configured_vehicle(
+            self.mode_store.abs_enabled, self.mode_store.tcs_enabled, self.mode_store.esc_enabled,
+            base_config=self.vehicle.config,
+        )
+        return config, mode.input_config, self.vehicle.controller_profile
+
+    def _start_ai_training(self, cmd: dict) -> None:
+        if self.session.phase != Phase.MENU:
+            return
+        duration = _command_int(cmd.get("duration", 60))
+        traffic = _command_int(cmd.get("traffic", 6))
+        rate = _command_int(cmd.get("rate", 1))
+        explore = _command_int(cmd.get("explore", 1))
+        hidden_dim = _command_int(cmd.get("hidden_dim", 64))
+        scenario_id = str(cmd.get("scenario_id", "expressway-amber")).strip()
+        surface_id = str(cmd.get("surface_id", "dry")).strip()
+        algo = str(cmd.get("algo", "ppo")).strip().lower()
+        init_mode = str(cmd.get("init_mode", "continue")).strip().lower()
+        reward_preset = str(cmd.get("reward_preset", "balanced")).strip().lower()
+        curriculum = bool(cmd.get("curriculum", False))
+        use_demos = bool(cmd.get("use_demos", False))
+        driver_id = cmd.get("driver_id")
+        driver_name = cmd.get("driver_name")
+        reward_weights = cmd.get("reward_weights")
+        if reward_weights is not None and not isinstance(reward_weights, dict):
+            raise InvalidCommandValue
+        if (
+            duration not in DURATIONS
+            or traffic not in TRAFFIC_OPTIONS
+            or rate not in range(len(LEARNING_RATES))
+            or explore not in range(len(EXPLORE_STDS))
+            or hidden_dim not in HIDDEN_DIMS
+            or scenario_id not in SCENARIO_BY_ID
+            or surface_id not in SURFACE_BY_ID
+            or algo not in ALGORITHMS
+            or init_mode not in INIT_MODES
+        ):
+            raise InvalidCommandValue
+        if reward_preset not in REWARD_PRESETS:
+            reward_preset = "balanced"
+        if self.ai_training.start(
+            duration,
+            traffic,
+            rate,
+            self._ai_training_context(),
+            scenario_id=scenario_id,
+            surface_id=surface_id,
+            algo=algo,
+            hidden_dim=hidden_dim,
+            init_mode=init_mode,
+            explore_index=explore,
+            curriculum=curriculum,
+            use_demos=use_demos,
+            reward_preset=reward_preset,
+            reward_weights=reward_weights,
+            driver_id=str(driver_id) if driver_id else None,
+            driver_name=str(driver_name) if driver_name else None,
+        ):
+            self._training_trial_result = None
+        self._state_dirty = True
+
+    def _start_training_trial(self, cmd: dict | None = None) -> None:
+        if self.session.phase != Phase.MENU:
+            return
+        spec = self.ai_training.best_trial_spec(self._ai_training_context())
+        if spec is None:
+            self._training_trial_result = {"notice": "请先用当前车辆完成至少一次评估"}
+            self._state_dirty = True
+            return
+        model = spec["model"]
+        sc_id = str((cmd or {}).get("scenario_id") or spec["scenario_id"])
+        if sc_id not in SCENARIO_BY_ID:
+            sc_id = spec["scenario_id"]
+        sf_id = str((cmd or {}).get("surface_id") or spec["surface_id"])
+        if sf_id not in SURFACE_BY_ID:
+            sf_id = spec["surface_id"]
+        sc = SCENARIO_BY_ID[sc_id]
+        surf = SURFACE_BY_ID[sf_id]
+        traffic = int(spec["traffic"]) if sc.supports_traffic else 0
+        self.active_map = MAP_BY_ID[sc.map_id]
+        self._trial_scenario_id = sc.id
+        self._trial_surface_id = surf.id
+        self._trial_duration_s = float(sc.trial_seconds)
+        self._trial_reward_cfg = spec["reward_config"]
+        self._training_trial_result = None
+        self._demo_recording = False
+        self._dagger_capturing = False
+        self._dagger_ticks_left = 0
+        self._demo_obs_buf.clear()
+        self._demo_act_buf.clear()
+
+        run_mode = "endless" if self.active_map.is_endless else "free_drive"
+        self._start_run(
+            run_mode,
+            training_traffic=traffic,
+            asphalt_mu=surf.asphalt_mu,
+            wind=surf.wind,
+            traffic_scenario=sc.traffic_scenario,
+            traffic_intensity=sc.traffic_intensity,
+        )
+        self._trial_start_s = float(getattr(self.session.simulation._raw, "road_s", 0.0)) if hasattr(self.session.simulation, "_raw") else 0.0
+        # 生成同种子规则基线幽灵车用于同屏对比竞速
+        try:
+            ref_policy = spec.get("baseline_model") or RuleBaselinePolicy(
+                vehicle_config=self.session.vehicle_config,
+                input_config=self.session.driving_mode.input_config,
+                allow_lane_changes=bool(traffic > 0),
+            )
+            self._active_ghost = record_reference_ghost_lap(
+                ref_policy,
+                map_id=self.active_map.id,
+                track=self.active_map.track,
+                road_shape=self.active_map.road_shape,
+                seed=self.active_map.seed,
+                traffic_count=traffic,
+                asphalt_mu=surf.asphalt_mu,
+                wind=surf.wind,
+                traffic_scenario=sc.traffic_scenario,
+                traffic_intensity=sc.traffic_intensity,
+                vehicle_design_id=self.vehicle.design_id,
+                vehicle_config=self.session.vehicle_config,
+                input_config=self.session.driving_mode.input_config,
+                controller_profile=self.vehicle.controller_profile,
+                duration_s=self._trial_duration_s,
+            )
+        except (OSError, ValueError, RuntimeError):
+            self._active_ghost = None
+
+        self._install_ai("trained", model)
+        self._emit_toast(
+            f"{spec['driver_name']} Gen {spec['generation']} 试跑 · {sc.short_name}/{surf.name} · 转向或刹车可随时示范救车"
+        )
+
+    def _start_demo_record(self, cmd: dict) -> None:
+        if self.session.phase != Phase.MENU or self.ai_training.is_busy():
+            return
+        sc_id = str(cmd.get("scenario_id", "expressway-amber")).strip()
+        sf_id = str(cmd.get("surface_id", "dry")).strip()
+        if sc_id not in SCENARIO_BY_ID:
+            sc_id = "expressway-amber"
+        if sf_id not in SURFACE_BY_ID:
+            sf_id = "dry"
+        sc = SCENARIO_BY_ID[sc_id]
+        surf = SURFACE_BY_ID[sf_id]
+        req_traffic = _command_int(cmd.get("traffic", sc.default_traffic))
+        traffic = max(0, min(18, req_traffic)) if sc.supports_traffic else 0
+        self.active_map = MAP_BY_ID[sc.map_id]
+        self._trial_scenario_id = sc.id
+        self._trial_surface_id = surf.id
+        self._trial_duration_s = 60.0
+        self._demo_obs_buf.clear()
+        self._demo_act_buf.clear()
+        self._demo_is_dagger = False
+        run_mode = "endless" if self.active_map.is_endless else "free_drive"
+        self._start_run(
+            run_mode,
+            training_traffic=None,
+            asphalt_mu=surf.asphalt_mu,
+            wind=surf.wind,
+            traffic_scenario=sc.traffic_scenario,
+            traffic_intensity=sc.traffic_intensity,
+            override_traffic=traffic,
+        )
+        self._demo_recording = True
+        self._training_trial = False
+        self._emit_toast(f"人工示范录制中 · {sc.short_name}/{surf.name}（开完按 Esc 返回即可供 AI 模仿学习）")
+
+    def _commit_demo_buffer(self) -> int:
+        if not self._demo_obs_buf:
+            return 0
+        added = self.ai_training.record_demo_samples(
+            self._demo_obs_buf, self._demo_act_buf, is_dagger=self._demo_is_dagger
+        )
+        self._demo_obs_buf.clear()
+        self._demo_act_buf.clear()
+        return added
+
+    def _export_ai_lab_report(self, cmd: dict) -> None:
+        if self.session.phase != Phase.MENU or self.ai_training.is_busy():
+            return
+        view = self.ai_training.view()
+        sc_id = str(cmd.get("scenario_id") or view.get("scenario_id") or "expressway-amber")
+        sf_id = str(cmd.get("surface_id") or view.get("surface_id") or "dry")
+        if sc_id not in SCENARIO_BY_ID:
+            sc_id = "expressway-amber"
+        if sf_id not in SURFACE_BY_ID:
+            sf_id = "dry"
+        sc = SCENARIO_BY_ID[sc_id]
+        traffic = _command_int(cmd.get("traffic", view.get("traffic", sc.default_traffic)))
+        rec = self.ai_training.roster.active_record()
+        try:
+            policy = self.ai_training.roster.load_policy(rec.driver_id)
+            vcfg, icfg, cprof = self._ai_training_context()
+            folder, report = export_ai_vs_rule_lab_report(
+                live_telemetry_root(self.data_root),
+                policy=policy,
+                driver_name=rec.name,
+                generation=rec.generation,
+                scenario_id=sc_id,
+                surface_id=sf_id,
+                traffic=traffic,
+                vehicle_design_id=self.vehicle.design_id,
+                vehicle_config=vcfg,
+                input_config=icfg,
+                controller_profile=cprof,
+            )
+            ai_s = report["ai_driver"]
+            ru_s = report["rule_baseline"]
+            self._last_telemetry_dir = str(folder)
+            notice = (
+                f"已导出试验台对比报告（AI {ai_s['distance_m']:.0f}m / g-g {ai_s['gg_utilization_pct']:.0f}% "
+                f"vs 规则 {ru_s['distance_m']:.0f}m）：{folder.name}"
+            )
+            self._training_trial_result = {"notice": notice, "report_dir": str(folder)}
+            self._emit_toast("AI vs 规则 120 Hz 试验台对比报告已导出")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._training_trial_result = {"notice": f"试验台对比导出失败：{exc}"}
+            self._state_dirty = True
 
     def _disable_ai(self, *, reason_toast: str = "", restore_analog: bool = False) -> None:
         was_enabled = self._ai_enabled
         self._ai_enabled = False
         self._ai_label = ""
+        if self._training_trial and was_enabled:
+            # 试跑期间人工介入：自动开启 5 秒 DAgger 救车示范采集，而不是直接作废试跑
+            self._dagger_capturing = True
+            self._dagger_ticks_left = round(5.0 / FIXED_DT)
+            self._demo_is_dagger = True
+            self._demo_obs_buf.clear()
+            self._demo_act_buf.clear()
+            reason_toast = "人工接管救车 · 正在录制 5 秒 DAgger 纠错样本"
         if self._ai_controller is not None:
             self._ai_controller.reset()
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self._analog_controller if restore_analog else self.session.keyboard
-        if self._telemetry_recorder is not None:
-            self._telemetry_recorder.control_source = "human"
         if reason_toast and was_enabled:
             self._emit_toast(reason_toast)
         self._state_dirty = True
@@ -1032,6 +1313,13 @@ class UE5GameHost:
                 else self._ai_label
             ),
             "ai_assisted_run": bool(self._ai_assisted_run),
+            "ai_xray_enabled": bool(self._ai_xray_enabled),
+            "ai_demo_recording": bool(self._demo_recording),
+            "ai_dagger_capturing": bool(self._dagger_capturing),
+            "ai_scenarios": scenario_catalog_payload(),
+            "ai_training": self.ai_training.view(),
+            "ai_training_trial": self._training_trial,
+            "ai_training_result": self._training_trial_result,
         }
 
     def _send_state(self) -> None:
@@ -1130,12 +1418,7 @@ class UE5GameHost:
         r, g, b = SKINS[self.paint_index].color
         steer_val = float(p.steering)
         signed_speed_mps = 0.0 if self.session.phase == Phase.MENU else float(p.speed)
-        max_steer_deg = min(32.0, float(self.session.vehicle_config.steering_degrees))
-        front_steer_deg = (
-            0.0
-            if self.session.phase == Phase.MENU
-            else (steer_val if abs(steer_val) > 1.5 else steer_val * max_steer_deg)
-        )
+        front_steer_deg = 0.0 if self.session.phase == Phase.MENU else steer_val
         sim_t = float(self._sim_tick_count) * FIXED_DT
         if phase_code == 0:
             self._impact_intensity = 0.0
@@ -1183,6 +1466,7 @@ class UE5GameHost:
         self._send_bytes(msg.encode("ascii"))
         self._send_traffic()
         self._send_ghost()
+        self._send_ai_xray(now)
         self._last_snap_t = now
 
     def _emit_toast(self, text: str) -> None:
@@ -1197,7 +1481,9 @@ class UE5GameHost:
             return f"ABS-DYC {profile.get('version', 'v4.0')}"
         return "原厂 ESC"
 
-    def _start_telemetry_recording(self, *, control_source: str = "human") -> None:
+    def _start_telemetry_recording(self, *, control_source: str = "human", emit_toast: bool = True) -> None:
+        if self._telemetry_recorder is not None and self._stop_and_export_telemetry() is None:
+            return
         design = vehicle_design(self.vehicle.design_id)
         self._telemetry_recorder = UE5TelemetryRecorder(
             vehicle_design_id=self.vehicle.design_id,
@@ -1209,27 +1495,31 @@ class UE5GameHost:
             controller_profile=self.vehicle.controller_profile,
         )
         self._telemetry_recording = True
-        self._emit_toast("已开始录制 120 Hz 实驾遥测（按 F9 停止并导出）")
+        if emit_toast:
+            self._emit_toast("已开始录制 120 Hz 实驾遥测（按 F9 停止并导出）")
 
     def _stop_and_export_telemetry(self, *, emit_toast: bool = True) -> Path | None:
         recorder = self._telemetry_recorder
         self._telemetry_recording = False
-        self._telemetry_recorder = None
+        self._state_dirty = True
         if recorder is None or recorder.frames < 2:
+            self._telemetry_recorder = None
             if emit_toast:
                 self._emit_toast("已停止遥测录制（有效帧数不足，未导出）")
             return None
         try:
             folder = recorder.export(live_telemetry_root(self.data_root))
         except (OSError, ValueError) as exc:
+            message = f"遥测导出失败，数据已保留，按 F9 重试：{exc}"
             if emit_toast:
-                self._emit_toast(f"实驾遥测导出失败：{exc}")
+                self._emit_toast(message)
+            else:
+                print(f"[UE5GameHost] {message}", file=sys.stderr, flush=True)
             return None
+        self._telemetry_recorder = None
         self._last_telemetry_dir = str(folder)
         if emit_toast:
             self._emit_toast("实驾遥测已导出，可在试验台载入复盘")
-        else:
-            self._state_dirty = True
         return folder
 
     def _ghost_physics_version(self) -> str:
@@ -1240,7 +1530,7 @@ class UE5GameHost:
             dll_path if dll_path.is_file() else None,
             self.vehicle.design_id,
             self.session.vehicle_config,
-        )
+        ) + "-steer-deg"
 
     def _current_ghost_event_id(self) -> str:
         return self.event.id if self.run_mode == "career" else ""
@@ -1265,9 +1555,6 @@ class UE5GameHost:
             wz = (sum(float(w.position[2]) for w in p.wheels) / len(p.wheels)) - wheel_r
         else:
             wz = float(p.position[2]) - float(self.session.vehicle_config.center_of_mass_height)
-        steer_val = float(p.steering)
-        max_steer_deg = min(32.0, float(self.session.vehicle_config.steering_degrees))
-        steer_deg = steer_val if abs(steer_val) > 1.5 else steer_val * max_steer_deg
         self._ghost_recorder.append(
             self._current_ghost_time(),
             wx,
@@ -1276,7 +1563,7 @@ class UE5GameHost:
             float(p.heading),
             float(p.pitch),
             float(p.roll),
-            steer_deg,
+            p.steering,
             float(p.speed),
         )
 
@@ -1295,6 +1582,65 @@ class UE5GameHost:
                 return
         if self._ghost_was_visible and self._send_bytes(b"GHOST 0\n"):
             self._ghost_was_visible = False
+
+    def _send_ai_xray(self, now: float) -> None:
+        active = (
+            self.session.phase == Phase.DRIVING
+            and self._ai_xray_enabled
+            and (self._ai_enabled or self._demo_recording or self._dagger_capturing)
+        )
+        if active:
+            if now - self._last_xray_t < 0.05:
+                return
+            self._last_xray_t = now
+            sim = self.session.simulation
+            if hasattr(sim, "_raw"):
+                obs = extract_observation_from_raw(sim._raw, sim.road)
+                mu = float(getattr(sim, "asphalt_mu", 1.0))
+            else:
+                obs = extract_observation_from_snapshot(self.session.current, sim.road)
+                mu = 1.0
+            if self._ai_enabled and self._ai_controller is not None:
+                action = self._ai_controller.last_action
+                label = self._ai_controller.status_label
+            else:
+                ctrl = self.session.last_control
+                action = [float(ctrl.steering), float(ctrl.throttle) - float(ctrl.brake)]
+                label = "DAgger 救车采集" if self._dagger_capturing else "人工示范录制"
+            sc = SCENARIO_BY_ID.get(self._trial_scenario_id)
+            sc_name = sc.short_name if sc is not None else self.active_map.name
+            pkt = format_ai_xray_packet(
+                obs,
+                action,
+                label,
+                sc_name,
+                self._trial_reward_cfg,
+                mu,
+                dagger_frames=len(self._demo_obs_buf),
+                demo_recording=(self._demo_recording or self._dagger_capturing),
+            )
+            if self._send_bytes(pkt.encode("utf-8")):
+                self._ai_xray_was_visible = True
+            # 同步下发 3D 预测路径带（供 UE5 渲染路面立体绿色/琥珀色轨迹带）
+            if self._ai_enabled:
+                snap = self.session.current
+                if hasattr(sim, "_raw"):
+                    s0 = float(sim._raw.road_s)
+                    d0 = float(sim._raw.road_lateral)
+                else:
+                    s0, d0 = sim.road.project((float(snap.player.position[0]), float(snap.player.position[1])))
+                spd = max(4.0, abs(float(snap.player.speed)))
+                pts_str: list[str] = []
+                for k in range(1, 13):
+                    sk = s0 + spd * (k * 0.16)
+                    dk = d0 * max(0.0, 1.0 - k * 0.06)
+                    pt = sim.road.sample_lateral(sk, dk) if hasattr(sim.road, "sample_lateral") else sim.road.curve.sample(sk, dk)
+                    pts_str.append(f"{float(pt.x):.3f},{float(pt.y):.3f},{float(pt.z):.3f}")
+                self._send_bytes(f"ADTRAJ 0 {len(pts_str)}|{';'.join(pts_str)}\n".encode("ascii"))
+            return
+        if self._ai_xray_was_visible and self._send_bytes(b"AIXRAY 0\n"):
+            self._ai_xray_was_visible = False
+            self._send_bytes(b"ADTRAJ 0 0|\n")
 
     def _send_traffic(self) -> None:
         """与 SNAP 同频发送交通车位姿、转向灯、双闪与刹车灯状态。"""
@@ -1333,7 +1679,23 @@ class UE5GameHost:
         if self._send_bytes(payload.encode("ascii")):
             self._traffic_was_present = True
 
-    def _start_run(self, mode: str) -> None:
+    def _start_run(
+        self,
+        mode: str,
+        *,
+        training_traffic: int | None = None,
+        asphalt_mu: float = 1.0,
+        wind: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        traffic_scenario: int = 0,
+        traffic_intensity: float = 0.0,
+        override_traffic: int | None = None,
+    ) -> None:
+        self.ai_training.stop()
+        self._training_trial = training_traffic is not None
+        eff_override_traffic = training_traffic if training_traffic is not None else override_traffic
+        continue_recording = self._telemetry_recording
+        if continue_recording:
+            self._stop_and_export_telemetry()
         if mode == "time_trial" and self.active_map.track == "coastal":
             self.run_mode = "time_trial"
         elif mode == "endless":
@@ -1386,6 +1748,11 @@ class UE5GameHost:
                 countdown=False,
                 mode=GameMode.FREE_DRIVE,
                 track="endless",
+                traffic_count=eff_override_traffic,
+                asphalt_mu=asphalt_mu,
+                wind=wind,
+                traffic_scenario=traffic_scenario,
+                traffic_intensity=traffic_intensity,
             )
         elif self.run_mode == "distance_challenge":
             if not self.active_map.is_endless:
@@ -1404,7 +1771,11 @@ class UE5GameHost:
                 countdown=False,
                 mode=GameMode.FREE_DRIVE,
                 track=self.active_map.track,
-                traffic_count=0,
+                traffic_count=0 if eff_override_traffic is None else eff_override_traffic,
+                asphalt_mu=asphalt_mu,
+                wind=wind,
+                traffic_scenario=traffic_scenario,
+                traffic_intensity=traffic_intensity,
             )
 
         self._accum = 0.0
@@ -1431,6 +1802,9 @@ class UE5GameHost:
             self._active_ghost = None
             self._ghost_recorder = None
         self._last_tick_t = time.perf_counter()
+        self.last_ctrl_time = self._last_tick_t
+        if continue_recording and self._telemetry_recorder is None:
+            self._start_telemetry_recording(emit_toast=False)
         self._play_cue("confirm")
         self._state_dirty = True
 
@@ -1469,6 +1843,21 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _return_to_menu(self) -> None:
+        if self._demo_recording or self._dagger_capturing:
+            added = self._commit_demo_buffer()
+            if added > 0:
+                kind = "救车纠错" if self._demo_is_dagger else "人工示范"
+                self._training_trial_result = {
+                    "notice": f"已保存 {added} 帧{kind}样本，可在工坊点击「消化纠错」教导 AI",
+                }
+            elif self._training_trial and self._training_trial_result is None:
+                self._training_trial_result = {"notice": "试跑已中断"}
+        elif self._training_trial and self._training_trial_result is None:
+            self._training_trial_result = {"notice": "试跑已中断"}
+        self._training_trial = False
+        self._demo_recording = False
+        self._dagger_capturing = False
+        self._dagger_ticks_left = 0
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
         self._ai_enabled = False
@@ -1724,6 +2113,73 @@ class UE5GameHost:
             elif op == "recover":
                 if self.session.phase == Phase.DRIVING:
                     self._recover()
+            elif op == "start_ai_training":
+                self._start_ai_training(cmd)
+            elif op == "stop_ai_training":
+                self.ai_training.stop()
+                self._state_dirty = True
+            elif op == "trial_ai_training":
+                self._start_training_trial(cmd)
+            elif op == "select_ai_driver":
+                did = str(cmd.get("driver_id", "")).strip()
+                rec = self.ai_training.select_driver(did)
+                if rec is not None:
+                    self._training_trial_result = {"notice": f"已切换至车手：{rec['name']} (Gen {rec['generation']})"}
+                self._state_dirty = True
+            elif op == "clone_ai_driver":
+                did = cmd.get("driver_id")
+                name = cmd.get("name")
+                rec = self.ai_training.clone_driver(str(did) if did else None, str(name) if name else None)
+                if rec is not None:
+                    self._training_trial_result = {"notice": f"已克隆车手分支：{rec['name']}"}
+                else:
+                    self._training_trial_result = {"notice": "车手名册已满或训练中，无法克隆"}
+                self._state_dirty = True
+            elif op == "delete_ai_driver":
+                did = str(cmd.get("driver_id", "")).strip()
+                if self.ai_training.delete_driver(did):
+                    self._training_trial_result = {"notice": "已移除指定 AI 车手"}
+                else:
+                    self._training_trial_result = {"notice": "至少需保留 1 名车手且训练中不可删除"}
+                self._state_dirty = True
+            elif op == "export_ai_driver":
+                out_p = self.ai_training.export_active_driver(self.data_root / "ai-training" / "exports")
+                if out_p is not None:
+                    self._training_trial_result = {"notice": f"已导出车手权重：{out_p.name}", "export_path": str(out_p)}
+                self._state_dirty = True
+            elif op == "start_demo_record":
+                self._start_demo_record(cmd)
+            elif op == "stop_demo_record":
+                if self._demo_recording or self._dagger_capturing:
+                    self._return_to_menu()
+            elif op == "absorb_dagger":
+                sc_id = str(cmd.get("scenario_id") or "")
+                sf_id = str(cmd.get("surface_id") or "")
+                if self.ai_training.start_dagger_absorb(
+                    self._ai_training_context(),
+                    scenario_id=sc_id or None,
+                    surface_id=sf_id or None,
+                ):
+                    self._training_trial_result = None
+                else:
+                    self._training_trial_result = {"notice": "样本不足（至少 8 帧），请先录制示范或试跑接管救车"}
+                self._state_dirty = True
+            elif op == "clear_ai_demos":
+                self.ai_training.clear_demos()
+                self._training_trial_result = {"notice": "已清空人工示范与纠错样本库"}
+                self._state_dirty = True
+            elif op == "run_ai_license":
+                did = cmd.get("driver_id")
+                if self.ai_training.start_license_exam(
+                    self._ai_training_context(), driver_id=str(did) if did else None
+                ):
+                    self._training_trial_result = None
+                self._state_dirty = True
+            elif op == "toggle_ai_xray":
+                self._ai_xray_enabled = not self._ai_xray_enabled
+                self._emit_toast("AI 感知透视：开启" if self._ai_xray_enabled else "AI 感知透视：关闭")
+            elif op == "export_ai_lab_report":
+                self._export_ai_lab_report(cmd)
             elif op == "toggle_ai":
                 if self._ai_enabled:
                     self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
@@ -1738,7 +2194,7 @@ class UE5GameHost:
                 else:
                     self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
             elif op == "toggle_telemetry":
-                if self._telemetry_recording:
+                if self._telemetry_recorder is not None:
                     self._stop_and_export_telemetry(emit_toast=True)
                 elif self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED):
                     self._start_telemetry_recording()
@@ -1749,16 +2205,28 @@ class UE5GameHost:
                 if want and not self._telemetry_recording:
                     if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED):
                         self._start_telemetry_recording(control_source=str(cmd.get("control_source", "human")))
-                elif not want and self._telemetry_recording:
+                elif not want and self._telemetry_recorder is not None:
                     self._stop_and_export_telemetry(emit_toast=True)
             elif op == "reload_workspace_vehicle":
-                reloaded = self._load_initial_vehicle()
-                self.vehicle = reloaded
-                self.paint_index = saved_paint(self.garage_dir, self.vehicle.design_id)
-                self.session.set_vehicle_config(self.vehicle.config)
-                self.session.set_controller_profile(self.vehicle.controller_profile)
-                self._emit_toast(f"已重载工程车：{self._controller_mode_label()}")
-                self._send_snapshot()
+                if self.session.phase != Phase.MENU:
+                    self.status_notice = "请先返回车库，再重载工程车"
+                else:
+                    try:
+                        reloaded = WorkspaceVehicle.load(self.workspace_path)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self.status_notice = "工程车读取失败，当前车辆已保留"
+                    else:
+                        if reloaded is None:
+                            self.status_notice = "请先在试验台保存工程车"
+                        else:
+                            paint_index = saved_paint(self.garage_dir, reloaded.design_id)
+                            self.session.set_vehicle_config(reloaded.config)
+                            self.session.set_controller_profile(reloaded.controller_profile)
+                            self.vehicle = reloaded
+                            self.paint_index = paint_index
+                            self.status_notice = f"已重载工程车 · {self._controller_mode_label()}"
+                            self._send_snapshot()
+                self._emit_toast(self.status_notice)
             elif op == "menu":
                 self._return_to_menu()
             elif op == "ui_cue":
@@ -2148,6 +2616,12 @@ class UE5GameHost:
                     return
 
     def _step_driving_ticks(self, dt: float) -> tuple[int, float, tuple[ImpactEvent, ...]]:
+        if time.perf_counter() - self.last_ctrl_time >= CONTROL_TIMEOUT_S:
+            if self._ai_enabled:
+                self._disable_ai(reason_toast="控制连接中断，已退出 AI 驾驶")
+            self.session.keyboard.clear()
+            analog = self._analog_controller
+            analog.set_analog(0., 0., 0.)
         self._accum += dt
         if self._accum > FIXED_DT * 6.0:
             self._accum = FIXED_DT * 4.0
@@ -2168,7 +2642,9 @@ class UE5GameHost:
                 self._record_ghost_step()
                 if self._telemetry_recording and self._telemetry_recorder is not None:
                     self._telemetry_recorder.append(
-                        snap, getattr(self.session.simulation, "last_vehicle_command", None)
+                        snap,
+                        getattr(self.session.simulation, "last_vehicle_command", None),
+                        control_source=f"ai_{self._ai_policy_name}" if self._ai_enabled else None,
                     )
             if "player_reset" in snap.events:
                 self._impact_intensity = impact_peak = 0.0
@@ -2179,6 +2655,42 @@ class UE5GameHost:
             self._sim_tick_count += 1
             self._accum -= FIXED_DT
             steps += 1
+            # 20 Hz 采样人工示范或试跑救车纠错样本（DAgger）
+            if (self._demo_recording or self._dagger_capturing) and (self._sim_tick_count % 6 == 0):
+                sim = self.session.simulation
+                obs = (
+                    extract_observation_from_raw(sim._raw, sim.road)
+                    if hasattr(sim, "_raw")
+                    else extract_observation_from_snapshot(snap, sim.road)
+                )
+                ctrl = self.session.last_control
+                act = [float(ctrl.steering), float(ctrl.throttle) - float(ctrl.brake)]
+                self._demo_obs_buf.append(obs)
+                self._demo_act_buf.append(act)
+            if self._dagger_capturing:
+                self._dagger_ticks_left -= 1
+                if self._dagger_ticks_left <= 0 or snap.collisions:
+                    added = self._commit_demo_buffer()
+                    self._dagger_capturing = False
+                    self._training_trial_result = {
+                        "notice": f"试跑人工救车 · 已采集 {added} 帧 DAgger 样本，点击「消化纠错」即可让 AI 学会",
+                    }
+                    self._return_to_menu()
+                    break
+            elif self._training_trial and (
+                self._sim_tick_count >= round(self._trial_duration_s / FIXED_DT) or snap.collisions
+            ):
+                if self.active_map.is_endless:
+                    road_s = self.session.highway.snapshot.distance
+                elif hasattr(self.session.simulation, "_raw"):
+                    road_s = max(0.0, float(self.session.simulation._raw.road_s) - self._trial_start_s)
+                else:
+                    road_s = 0.0
+                self._training_trial_result = {
+                    "notice": f"试跑 · {road_s:.0f} m · 碰撞 {snap.collisions}",
+                }
+                self._return_to_menu()
+                break
             if self.session.phase == Phase.RESULTS:
                 self._handle_run_finished()
                 break
@@ -2237,6 +2749,12 @@ class UE5GameHost:
                 if not self.running:
                     break
                 now = time.perf_counter()
+                if now - self._last_training_check >= 0.25:
+                    self._last_training_check = now
+                    training_view = self.ai_training.view()
+                    if training_view != self._training_view:
+                        self._training_view = training_view
+                        self._state_dirty = True
 
                 if now - self._last_parent_check_t >= 1.0:
                     self._last_parent_check_t = now
@@ -2286,6 +2804,9 @@ class UE5GameHost:
 
     def close(self) -> None:
         try:
+            self.ai_training.close()
+            if self._telemetry_recorder is not None:
+                self._stop_and_export_telemetry(emit_toast=False)
             if self.soundscape is not None:
                 self.soundscape.close()
             if self.audio_base is not None:

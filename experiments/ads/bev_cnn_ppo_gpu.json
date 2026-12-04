@@ -1,0 +1,19 @@
+{
+  "name": "BEV-6x64x64 CNN Residual-Frenet PPO on RTX 4060 CUDA",
+  "backend": "sb3",
+  "algo": "ppo",
+  "device": "cuda",
+  "scenarios": "procedural_highway_mix,workzone_lane_drop,stalled_double_block",
+  "obs_mode": "bev",
+  "action_mode": "residual_frenet",
+  "sensor_mode": "ideal",
+  "latency_steps": 0,
+  "timesteps": 4096,
+  "n_envs": 2,
+  "n_steps": 128,
+  "batch_size": 64,
+  "n_epochs": 4,
+  "learning_rate": 0.0003,
+  "gamma": 0.99,
+  "seed": 108
+}

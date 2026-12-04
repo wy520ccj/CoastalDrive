@@ -313,6 +313,9 @@ struct NpcAgent {
     double road_lat = 0.0;
     double road_heading = 0.0; // 缓存当前所在路面切向航向，避免 sense_npc 重复 project()
     double hazard_timer = 0.0; // 被撞后的短暂双闪计时
+    double adv_brake_timer = 0.0; // 对抗场景突发急刹计时
+    double adv_stall_timer = 0.0; // 对抗场景故障占道计时
+    double adv_cooldown = 0.0; // 同一 NPC 再次触发对抗事件冷却
     double cached_curve_limit = 50.0; // 20 Hz 刷新的弯道曲率前瞻限速
 
     // --- 驾驶 AI 状态（原版 HighwayDriver / Driver） ---
@@ -1388,6 +1391,25 @@ public:
                     plan_highway_agent(road, i, a, self, others_buf_, reservations_buf_);
                 }
                 a.last_control = compute_control(road, a, self, others_buf_);
+                if ((scenario_mode_ != 0 || !triggers_.empty()) && a.is_highway_driver && !a.recovering) {
+                    if (a.adv_brake_timer > 0.0) {
+                        a.last_control.throttle = 0.0;
+                        a.last_control.brake = std::max(a.last_control.brake, 0.80);
+                    } else if (a.adv_stall_timer > 0.0) {
+                        a.last_control.throttle = 0.0;
+                        a.last_control.brake = (a.speed > 1.5) ? 0.58 : 0.28;
+                        a.hazard_timer = std::max(a.hazard_timer, 0.5);
+                    }
+                }
+            }
+            if (!closed_zones_.empty()) {
+                avoid_closed_zones(road);
+            }
+            if (!triggers_.empty()) {
+                step_actor_triggers(player_road, p_speed, cur_tick * dt);
+            }
+            if (scenario_mode_ != 0 && scenario_intensity_ > 0.0) {
+                step_adversarial_scenario(player_road, p_speed);
             }
         }
 
@@ -1417,6 +1439,9 @@ public:
                             a.has_recovery_action = false;
                             a.avoid_offset = 0.0;
                             a.hazard_brake = 0.0;
+                            a.adv_brake_timer = 0.0;
+                            a.adv_stall_timer = 0.0;
+                            a.adv_cooldown = 0.0;
                             a.place_on_road(road, try_s, cand_lat, cand_spd);
                             ++a.generation;
                             break;
@@ -1457,9 +1482,239 @@ public:
         out_count = tc;
     }
 
+    void set_scenario(int mode, double intensity, int seed) {
+        scenario_mode_ = mode;
+        scenario_intensity_ = std::clamp(intensity, 0.0, 1.0);
+        scenario_rng_ = static_cast<std::uint64_t>(seed) * 0x9E3779B97F4A7C15ULL + 0xA11CE5EEDULL;
+        scenario_event_cd_ = 2.5;
+        for (auto& a : agents_) {
+            a.adv_brake_timer = 0.0;
+            a.adv_stall_timer = 0.0;
+            a.adv_cooldown = 0.0;
+        }
+    }
+
+    void set_actor_triggers(const GameActorTrigger* items, int count) {
+        triggers_.clear();
+        trigger_fired_.clear();
+        if (!items || count <= 0) return;
+        const int n = std::min(count, kMaxActorTriggers);
+        triggers_.assign(items, items + n);
+        trigger_fired_.assign(static_cast<std::size_t>(n), false);
+    }
+
+    void set_closed_zones(const std::vector<GameSurfaceZone>& zones) {
+        closed_zones_.clear();
+        for (const auto& z : zones) {
+            if (z.kind == 1) closed_zones_.push_back(z);
+        }
+    }
+
     const std::vector<NpcAgent>& agents() const { return agents_; }
 
 private:
+    void avoid_closed_zones(const GameRoad&) {
+        if (lanes_.size() < 2) return;
+        for (auto& a : agents_) {
+            if (!a.active || !a.is_highway_driver || a.recovering || a.phase != NpcAgent::Phase::Cruise) continue;
+            const double lane_lat = lanes_[std::clamp(a.lane, 0, static_cast<int>(lanes_.size()) - 1)];
+            for (const auto& z : closed_zones_) {
+                if (lane_lat >= z.lat_min && lane_lat <= z.lat_max &&
+                    a.road_s >= z.s_start - 95.0 && a.road_s <= z.s_end) {
+                    int best_lane = -1;
+                    for (int cand = 0; cand < static_cast<int>(lanes_.size()); ++cand) {
+                        if (cand == a.lane) continue;
+                        if (lanes_[cand] < z.lat_min || lanes_[cand] > z.lat_max) {
+                            if (best_lane < 0 || std::abs(cand - a.lane) < std::abs(best_lane - a.lane)) {
+                                best_lane = cand;
+                            }
+                        }
+                    }
+                    if (best_lane >= 0) {
+                        a.target_lane = best_lane;
+                        a.phase = NpcAgent::Phase::Signal;
+                        a.elapsed = 0.55;
+                        a.signal = (best_lane > a.lane) ? 1 : -1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    void step_actor_triggers(const GameRoadSample& player_road, double p_speed, double sim_time) {
+        for (auto& a : agents_) {
+            if (a.adv_brake_timer > 0.0) a.adv_brake_timer = std::max(0.0, a.adv_brake_timer - kDecisionDt);
+            if (a.adv_stall_timer > 0.0) a.adv_stall_timer = std::max(0.0, a.adv_stall_timer - kDecisionDt);
+        }
+        if (lanes_.empty()) return;
+        int ego_lane = 0;
+        double best_lat = std::numeric_limits<double>::infinity();
+        for (int li = 0; li < static_cast<int>(lanes_.size()); ++li) {
+            const double d = std::fabs(player_road.lateral - lanes_[li]);
+            if (d < best_lat) { best_lat = d; ego_lane = li; }
+        }
+
+        for (std::size_t ti = 0; ti < triggers_.size(); ++ti) {
+            if (trigger_fired_[ti]) continue;
+            const auto& trig = triggers_[ti];
+            bool cond = false;
+            if (trig.trigger_kind == 0) {
+                cond = player_road.s >= trig.trigger_value;
+            } else if (trig.trigger_kind == 2) {
+                cond = sim_time >= trig.trigger_value;
+            } else if (trig.trigger_kind == 1 && p_speed > 5.0) {
+                for (const auto& a : agents_) {
+                    if (!a.active) continue;
+                    const double ds = a.road_s - player_road.s;
+                    const double closing = p_speed - a.speed;
+                    if (ds > 5.0 && ds < 95.0 && closing > 0.5 && (ds - 4.3) / closing <= trig.trigger_value) {
+                        cond = true;
+                        break;
+                    }
+                }
+            }
+            if (!cond) continue;
+
+            int target_idx = trig.actor_slot;
+            if (target_idx < 0 || target_idx >= static_cast<int>(agents_.size()) || !agents_[target_idx].active) {
+                target_idx = -1;
+                double best_ds = 140.0;
+                for (int i = 0; i < static_cast<int>(agents_.size()); ++i) {
+                    const auto& a = agents_[i];
+                    if (!a.active || !a.is_highway_driver || a.recovering) continue;
+                    const double ds = a.road_s - player_road.s;
+                    if (ds < 14.0 || ds > 130.0) continue;
+                    const bool lane_ok = (trig.action_kind == 1)
+                        ? (std::abs(a.lane - ego_lane) == 1)
+                        : (trig.action_kind == 3 ? (a.lane != 1) : (a.lane == ego_lane));
+                    if (lane_ok && ds < best_ds) {
+                        best_ds = ds;
+                        target_idx = i;
+                    }
+                }
+                if (target_idx < 0) {
+                    // 若严格车道未命中则放宽到前方最近任意活跃车辆
+                    for (int i = 0; i < static_cast<int>(agents_.size()); ++i) {
+                        const auto& a = agents_[i];
+                        if (!a.active || !a.is_highway_driver || a.recovering) continue;
+                        const double ds = a.road_s - player_road.s;
+                        if (ds >= 14.0 && ds <= 130.0 && ds < best_ds) {
+                            best_ds = ds;
+                            target_idx = i;
+                        }
+                    }
+                }
+            }
+            if (target_idx < 0) continue;
+
+            auto& a = agents_[target_idx];
+            const double dur = trig.duration_s > 0.2 ? trig.duration_s : 2.5;
+            if (trig.action_kind == 0) {
+                a.adv_brake_timer = dur;
+            } else if (trig.action_kind == 1) {
+                a.target_lane = ego_lane;
+                a.phase = NpcAgent::Phase::Signal;
+                a.elapsed = 0.72;
+                a.signal = (ego_lane > a.lane) ? 1 : (ego_lane < a.lane ? -1 : 0);
+            } else if (trig.action_kind == 2) {
+                a.adv_stall_timer = dur;
+                a.hazard_timer = std::max(a.hazard_timer, dur);
+            } else if (trig.action_kind == 3) {
+                const int mid = static_cast<int>(lanes_.size()) / 2;
+                a.target_lane = mid;
+                a.phase = NpcAgent::Phase::Signal;
+                a.elapsed = 0.70;
+                a.signal = (mid > a.lane) ? 1 : (mid < a.lane ? -1 : 0);
+            }
+            trigger_fired_[ti] = true;
+        }
+    }
+    void step_adversarial_scenario(const GameRoadSample& player_road, double p_speed) {
+        for (auto& a : agents_) {
+            if (a.adv_brake_timer > 0.0) a.adv_brake_timer = std::max(0.0, a.adv_brake_timer - kDecisionDt);
+            if (a.adv_stall_timer > 0.0) a.adv_stall_timer = std::max(0.0, a.adv_stall_timer - kDecisionDt);
+            if (a.adv_cooldown > 0.0) a.adv_cooldown = std::max(0.0, a.adv_cooldown - kDecisionDt);
+        }
+        scenario_event_cd_ = std::max(0.0, scenario_event_cd_ - kDecisionDt);
+        if (scenario_event_cd_ > 0.0 || p_speed < 10.0 || lanes_.size() < 2) return;
+
+        int ego_lane = 0;
+        double best_lat = std::numeric_limits<double>::infinity();
+        for (int li = 0; li < static_cast<int>(lanes_.size()); ++li) {
+            const double d = std::fabs(player_road.lateral - lanes_[li]);
+            if (d < best_lat) { best_lat = d; ego_lane = li; }
+        }
+
+        const double roll = rng_unit(scenario_rng_);
+        const double scale = scenario_intensity_;
+        bool triggered = false;
+        if (roll < 0.42) {
+            // 同车道前车突发重刹
+            int best_idx = -1;
+            double best_ds = 90.0;
+            for (int i = 0; i < static_cast<int>(agents_.size()); ++i) {
+                const auto& a = agents_[i];
+                if (!a.active || !a.is_highway_driver || a.recovering || a.adv_cooldown > 0.0) continue;
+                if (a.lane != ego_lane) continue;
+                const double ds = a.road_s - player_road.s;
+                if (ds >= 26.0 && ds <= 78.0 && ds < best_ds) {
+                    best_ds = ds;
+                    best_idx = i;
+                }
+            }
+            if (best_idx >= 0) {
+                agents_[best_idx].adv_brake_timer = 1.6 + 0.7 * scale;
+                agents_[best_idx].adv_cooldown = 14.0;
+                triggered = true;
+            }
+        } else if (roll < 0.76) {
+            // 相邻车道前车激进加塞切入自车车道
+            int best_idx = -1;
+            double best_ds = 70.0;
+            for (int i = 0; i < static_cast<int>(agents_.size()); ++i) {
+                const auto& a = agents_[i];
+                if (!a.active || !a.is_highway_driver || a.recovering || a.adv_cooldown > 0.0) continue;
+                if (a.phase != NpcAgent::Phase::Cruise || std::abs(a.lane - ego_lane) != 1) continue;
+                const double ds = a.road_s - player_road.s;
+                if (ds >= 24.0 && ds <= 64.0 && ds < best_ds) {
+                    best_ds = ds;
+                    best_idx = i;
+                }
+            }
+            if (best_idx >= 0) {
+                auto& a = agents_[best_idx];
+                a.target_lane = ego_lane;
+                a.phase = NpcAgent::Phase::Signal;
+                a.elapsed = 0.65; // 短促打灯 0.35s 后切入
+                a.signal = (ego_lane > a.lane) ? 1 : -1;
+                a.adv_cooldown = 14.0;
+                triggered = true;
+            }
+        } else {
+            // 前方故障车开启双闪减速占道
+            int best_idx = -1;
+            double best_ds = 170.0;
+            for (int i = 0; i < static_cast<int>(agents_.size()); ++i) {
+                const auto& a = agents_[i];
+                if (!a.active || !a.is_highway_driver || a.recovering || a.adv_cooldown > 0.0) continue;
+                const double ds = a.road_s - player_road.s;
+                if (ds >= 70.0 && ds <= 160.0 && ds < best_ds) {
+                    best_ds = ds;
+                    best_idx = i;
+                }
+            }
+            if (best_idx >= 0) {
+                auto& a = agents_[best_idx];
+                a.adv_stall_timer = 8.0;
+                a.hazard_timer = 8.0;
+                a.adv_cooldown = 20.0;
+                triggered = true;
+            }
+        }
+        scenario_event_cd_ = triggered ? (5.8 - 2.6 * scale) : 1.0;
+    }
+
     NpcVehicleSpec spec_{};
     std::vector<double> lanes_;
     std::vector<NpcAgent> agents_;
@@ -1467,6 +1722,13 @@ private:
     std::vector<SensedCar> others_buf_;
     std::vector<LaneReservation> reservations_buf_;
     int decision_tick_ = 0;
+    int scenario_mode_ = 0;
+    double scenario_intensity_ = 0.0;
+    std::uint64_t scenario_rng_ = 0xA11CE5EEDULL;
+    double scenario_event_cd_ = 2.5;
+    std::vector<GameActorTrigger> triggers_;
+    std::vector<bool> trigger_fired_;
+    std::vector<GameSurfaceZone> closed_zones_;
 };
 
 } // namespace traffic_sim

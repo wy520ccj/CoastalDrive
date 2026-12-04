@@ -1,0 +1,29 @@
+{
+  "id": "apa_parallel_park",
+  "name": "低速窄车位侧方自动泊车（APA）",
+  "domain": "apa_parking",
+  "description": "路侧前后停放两辆边界车（净空 8.0 米），自车从旁道前进就位后挂倒挡（direction=-1）完成无碰撞侧方泊车入库。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 209,
+  "max_duration_s": 32.0,
+  "asphalt_mu": 1.0,
+  "traffic_count": 0,
+  "speed_limit_mps": 8.0,
+  "obstacles": [
+    {"s": 25.0, "d": 4.3, "half_width": 0.92, "half_length": 2.15, "height": 1.45, "kind": "parked_car"},
+    {"s": 37.5, "d": 4.3, "half_width": 0.92, "half_length": 2.15, "height": 1.45, "kind": "parked_car"}
+  ],
+  "goal": {
+    "kind": "parking_slot",
+    "target_s": 31.2,
+    "target_d": 4.3,
+    "target_heading_deg": 0.0,
+    "pos_tol_m": 1.25,
+    "lat_tol_m": 0.65,
+    "heading_tol_deg": 8.0,
+    "max_speed_mps": 0.45
+  }
+}

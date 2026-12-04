@@ -2,12 +2,55 @@
 
 更新：2026-12-04。开发路线已升级至 V3（[development-plan.md](development-plan.md)，旧 V2 归档于 [development-plan-v2-2026-10.md](archive/development-plan-v2-2026-10.md)）；历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
 
+## 智能驾驶仿真与训练平台主干构建（2026-12-04，本地未提交，[ADS-PLATFORM-V1](tasks/ADS-PLATFORM-V1.md)）
+
+1. **RTX 4060 CUDA 训练环境配齐与独立包零污染隔离**：在 `.venv`（Python 3.14.2）完成 PyTorch `2.11.0+cu128`、Stable-Baselines3 `2.9.2` 与 SciPy `1.18.1` 安装与 GPU 实算验证，同时保持独立游戏 `SimBundle` 零 PyTorch 污染（`211.7 MB`）。
+2. **P1 物理世界原语、10 场景与多模态感知**：在 C++20 `fast_game_engine` 新增 ABI 零破坏的静态 OBB 碰撞（最多 64 项）、空间区域与单轮对开路面附着区（最多 16 项，联动 NPC 施工封道避让）及确定性脚本事件触发器（最多 16 项）；新增 `src/ads/`（`types.py`、`world_map.py`、`scenario.py`、`perception.py`）与 `scenarios/ads/*.json` 全部 10 个标准化智驾场景，支持理想真值、遮挡/噪声/延迟统计感知、72 线 2D LiDAR 与 `6x64x64` BEV 鸟瞰栅格。
+3. **P2–P3 标准分层规控栈、多核 SIL 评测与双后端多范式训练**：实现可热插拔 `ADAgent` / `TrajectoryPlanner` / `TrajectoryController` 协议、`FrenetLatticePlanner`、三阶段 `HybridAStarPlanner`（侧方自动泊车 APA 零碰撞入库）、双线性 Tustin 离散化 `LateralMPCController` 与 `PurePursuitTracker`；落地 `src/ads/evaluator.py` + `tools/ads/run_benchmark.py`（JSON/Markdown/SVG-HTML/120 Hz `LabRecord` 导出）及 `ADSUniversalGymEnv`（`vector`/`lidar`/`bev` × `direct`/`residual_frenet`/`high_level` 全部 9 组合通过 `check_env`）+ `tools/ads/train_ads_rl.py`（RTX 4060 CUDA PPO/SAC/TD3 + BEV CNN + 纯 NumPy ES + 专家示范 BC 采集）。4 方 10 场景理想感知对比：`Frenet+HybridA*+PurePursuit` 70%（73.2 分）、CUDA 训练 `SB3-ppo_vector_residual_frenet` 70%（71.7 分，总碰撞最低仅 1 次）、`RuleBaseline-48D` 60%（70.1 分，3 碰撞）、`Frenet+HybridA*+MPC` 60%（63.4 分，含 APA 0 碰撞完赛）；4 场景真实噪声感知（遮挡+噪声+100 ms 延迟）+ `LabRecord` 导出：`Frenet+HybridA*+MPC` **100% (4/4, 88.4 分, 0 碰撞, 0 求解器异常)** 居首。
+4. **P4 UE5 5.8 3D 调试叠加与离线相机采集**：在 `CareerBridgeGameMode.h/.cpp` 实装 `ADTRAJ`（3D 发光规划轨迹带）、`ADOBS`（3D 障碍物实体标）、`ADPERC`（青色感知追踪框）与可选 `-CaptureCameraDir=<dir> -CaptureFps=<fps>` 640×360 前视 RGB+JSON 采集钩子，新增 `tools/ads/replay_in_ue5.py`；Ruff 0 错、全仓 `pytest --collect-only` 3,431 项零错收集、139 项回归全通；UE5 Shipping 独立版 0 错编译打包并通过 8/8 地图隔离校验（`0.173–0.284 ms/tick`，`emerg=0`），实景截图与离线前视相机帧已落盘 `logs/ads-ue5-verify/` 审验。待用户上机体验签收。
+
+## AI 训练工坊与演化实验室大规模拓展（2026-12-04，本地未提交，[AI-STUDIO-EXPANSION-2026](tasks/AI-STUDIO-EXPANSION-2026.md)）
+
+1. **C++20 对抗交通与物理工况升维**：在 `native/fast_solver/fast_game_traffic.hpp` 与 `fast_game_engine.hpp/.cpp` 新增 ABI 兼容对抗交通接口（前车急刹、临道加塞、双闪故障占道，`mode=0` 与既有基线逐位一致），在 `src/game_fast_backend.py` 与 `src/session.py` 暴露路面附着系数 `asphalt_mu`、横风与对抗交通强度；重编 3 个 C++20 DLL 后 `test_game_fast_backend.py` 30/30 通过。
+2. **多场景、多算法、人机共训与盲测执照**：新增 `src/ai/scenarios.py`、`src/ai/roster.py`、`src/ai/xray.py`、`src/ai/lab_bridge.py`，全面升级 `highway_env.py`、`ppo_training.py` 与 `game_training.py`，支持 6 大训练场景（暮金高速、晴晨高速、沿海 S 弯、山脊双回头弯、碧海环岛赛道、突发险情高速）、3 档路面附着（干/湿/暴雨横风）、5 项可调奖励函数权重与 4 套风格预设、多线程 PPO / ES 演化双算法（32/64/128 网络规模）、从零进化与科目一至科目五自动晋级、多车手名册持久化（切换/克隆/删除/导出 `.npz`）、人工示范 BC 与试跑接管自动 DAgger 纠错、5 项未见种子 AI 驾照盲测（含五维雷达分）、试跑规则对比幽灵车及 120 Hz 试验台定量复盘导出。
+3. **UE5 5.8 前端与验证**：升级 `ue5_game_host.py`、`CareerBridgeGameMode.h/.cpp` 与 `CoastalAtelierUI.cpp` 为三页签「AI 训练工坊」、4 指标动态图、失败归因诊断与驾驶期 `AI 脑内透视` HUD（`Y` 键开关）；Ruff 0 错，125 项 AI/宿主/物理回归通过（含新增 `tests/test_ai_studio_expansion.py`）；UE5 Shipping 独立版 0 错打包，`SimBundle`（211.5 MB，零 PyTorch）8/8 地图隔离校验通过（`0.134–0.230 ms/tick`，`emerg=0`），独立包实测并行 PPO（`1,440 步/秒`）、盲测与试验台导出全通，1600×900 实机界面截图落盘 `logs/ai-studio-expansion/shots/AtelierUI-AiTraining-studio_v2.png` 并肉眼审验通过。待用户运行 `launchers/game-ue5-standalone.cmd` 上机体验签收。
+
+## 玩家可操作的 AI 训练（2026-12-04，本地未提交）
+
+主页新增「AI 训练」。可设 30 秒、1 分钟或 3 分钟，控制车流和学习率，随时停止。PPO 每轮更新后用固定留出种子测量 30 秒行驶距离，界面同时显示曲线、起始和最佳评估。最佳检查点可在暮金红岩高速试跑，回到训练面板查看里程与碰撞。120 项相关回归通过，独立版窗口已实测训练和试跑。见 [AI-TRAIN-PLAYER-01](tasks/AI-TRAIN-PLAYER-01.md)。
+
+## AI 驾驶与训练课程（2026-12-04，本地未提交）
+
+- Shipping 独立版默认使用规则驾驶。高速接管继承当前车道，滨海 S 弯按近端曲率限速。人工刹车即时接管，实驾遥测按物理帧标出人工和 AI 控制区间。
+- 完成四级 BC／DAgger／PPO 课程、候选权重检查点、已有权重微调和未见种子评估。规则策略在 40 组 5 km 测试中全部完赛、0 碰撞。微调候选在 12 车关完成 8/10，在 18 车坡道关完成 3/10，继续作为实验权重。命令、对照与验收见 [AI-ENV-01](tasks/AI-ENV-01-CPP-GYM-RL.md#2026-12-04-驾驶策略与训练课程)。
+
+## 车辆动力学试验台交互 Bug 全面排查与修复（2026-12-04，本地未提交状态，基线 `60c0c6d0`）
+
+1. **修复 7 类独立试验台运行时崩溃**：
+   1. 补齐 `VehicleLab.close()` 别名（修复 `src/main.py` 退出调用 `lab.close()` 触发 `AttributeError`）与 `self.offscreen` 属性（修复「保存车辆并试驾」`DesignLoopPanel.drive()` 崩溃）；
+   2. 新增 `_LabShowBase(ShowBase)` 显式宿主接口（`skin_index`/`budget_origin`/`challenge_presets`）并令 `WorkshopPanel.begin_trial()` 使用 `backend="reference"`，根治独立试验台打开「新手工坊」崩溃与 A/B 评分因 `unsprung_enabled` 覆写全部失败的问题；
+   3. 修复 `SchemesPanel.build_menu()` 销毁旧 `LabOptionMenu` 未从 `app._option_menus` 注销导致后续操作触发 Panda3D `AssertionError: !is_empty()`，同步禁用 `popupMarker_state` 并在 `VirtualDriverPanel.drive_slalom()` 透传 `workspace_path`；
+   4. 修复 `ParameterHelp` 中 `tire_model` 触发 `KeyError` 与全部 39 项 `metric.std.*` 触发 `StopIteration`，补全 `sine_freq`/`chirp_end`/`dwell` 读数与协调控制下 `abs` 状态文案；
+   5. 修复 `UE5TelemetryRecorder.build_record()` 缺少 `stopping_distance_m` 导致「载入 UE5 实驾遥测」在 `present_summary()` 触发 `KeyError`，同时对旧记录做兼容读取；
+   6. 为 `steady_cornering_braking` 补齐可行默认预设，并在 `VehicleLab.update()` 补齐 `infeasible_precheck` / `steady_state_not_reached` 状态标签防止 `KeyError`。
+2. **修复菜单、回放、时间轴、曲线、模态面板、焦点与 3D 视窗闪烁问题**：
+   1. `LabOptionMenu` 禁止禁用态弹出、关闭时清除残留悬停高亮；修复长列表（22 项工况、21 项曲线组）弹出重叠触发按钮导致松开鼠标即误选闪闭的问题（改为上下空间不足时自动紧贴右侧展开，并解除裸 `B1RELEASE` 误关窗）；`VehicleLab.escape()` 在关闭已展开下拉菜单后立即返回，不再误关底层面板或退出程序；
+   2. 根治实验完成后 3D 视窗概率闪烁：独立试验台切换为单线程同步渲染（移除 Windows WGL `threading-model /Draw` 并发管线）、在 `ScenePipeline` 屏蔽同尺寸 `window-event` 触发的 `FilterManager` 无意义 FBO 重建、消除试验完成后每帧 60 Hz 冗余摘要重绘与 `infeasible_precheck` 下 10 Hz 空转重建轨迹，并收紧视锥近平面（`0.4..1200`）与补齐路面/锥桶分层 `setDepthOffset` 防 Z-fighting；
+   3. 修复试验完成后「单步」无响应、暂停/回放按钮文案不随状态更新、回放首帧/弹窗返回后 `dt` 跳帧、空时间轴拖动偏移与轨道点击 `pageSize` 整段跳变（改为点击直达对应时刻）；
+   4. 修复 `CareerPanel` 鼠标聚焦输入框不响应方向键/`Enter`/`Esc`（检查 `PGEntry.getFocus()`）、`manual_panel` 关闭未释放焦点、模态面板互斥与残留 `hovered_parameter`、空试验切车不更新 3D 预览、`LabPlot` 双通道标题错标/缺读数及 `NaN` 容错，以及 `LabWorkspace` 漏保存 `tire_model` 与倍速按钮文案。
+3. **验证（离线与真机窗口探针通过，待用户人工复测确认）**：
+   1. `ruff check` 全部改动文件 0 错；`pytest --collect-only` 3,396 项零报错收集；
+   2. `tests/test_lab_ui.py`（新增 12 项交互与稳定性回归，共 52 项）+ `test_parameter_help.py` + `test_ui_clarity.py` + `test_ui_theme.py` 共 **63 passed**；`test_lab_new_maneuvers.py` + 工坊/方案库/输入记录回归全通。待用户双击 `launchers/vehicle-lab.cmd` 上机实测工况下拉与试验后视窗稳定性。
+
+4. **追加修复六处已复现问题**。实驾遥测完整保存约 5 分钟，写盘失败可重试。鱼钩、麋鹿、扫频与损坏记录的结果和错误提示已修正，正常结束的麋鹿记录可送往试驾与对照。相关回归共 207 项通过，已更新独立版 Sim，包内实测 36,000 帧出入库完整。全仓 Ruff 的 8 项既有问题和人工验收状态见 [LAB-ENHANCEMENT-2026](tasks/LAB-ENHANCEMENT-2026.md#2026-12-04-试验台缺陷修复)。
+
 ## V3 阶段 M2–M3：纯 C++20 极速 Gymnasium 环境、Rule/PPO 自动驾驶与 UE5 一键 AI 接管（2026-12-04，[AI-ENV-01-CPP-GYM-RL](tasks/AI-ENV-01-CPP-GYM-RL.md)）
 
 1. **极速无头 RL 底座与 48 维同源观测**：在 `pyproject.toml` 隔离可选训练依赖 `[ai]`；在 `src/game_fast_backend.py` 新增 `step_fast_control(control, substeps=6)`；新建 `src/ai/observation.py`（`_raw` 与 `Snapshot` 48 维逐位一致）、`src/ai/highway_env.py`（`CoastalHighwayEnv`，20 Hz/120 Hz，单核吞吐 `3,140 env-steps/s`，零求解器异常）、`src/ai/rule_policy.py`（齿条滞后补偿 Pure-Pursuit + IDM/MOBIL）与零 PyTorch `src/ai/policy_runtime.py`（`MLPPolicyRuntime` + `AIController`）。
 2. **纯 NumPy 训练与未见种子公平评估**：新增 `tools/ai/train_highway_rl.py` 与 `tools/ai/eval_highway_ai.py`，训练并冻结 `assets/game/ai/highway-ppo-v1.npz`（`54.4 KB`）。未见测试种子（`200–209`，12 车弯道高速 5 km）：Rule 基线完赛率 `100% (10/10)`、碰撞 `0.000/km`、均速 `98.8 km/h`、`0.0086 ms/step`；Neural PPO 完赛率 `70% (7/10)`、碰撞 `0.022/km`、均速 `94.2 km/h`、`0.0160 ms/step`、求解器异常 `0`；跨车型零微调泛化（`gr86-2022-premium-6mt` `60%` 0 碰撞、`subaru-wrx-sti` `80%` 0 碰撞）与 `seed=200` 120 Hz 遥测回灌 V&V 对比（`mean_iso_18571 = 0.6197`）均落盘 `logs/ai-env-01/`。
 3. **UE5 一键 `T` 键 AI 驾驶与 1 帧人工安全接管**：在 `ue5_game_host.py` 与 UE5 C++ 前端接入 `T` / 手柄 `X/□` 一键切换、左上角青色 AI 状态胶囊、手动转向（`> 0.25` 或 `A/D`）或刹车（`> 0.20` 或 `S`）1 帧接管且零残留油门、缺失/损坏模型安全拒绝及 AI 辅助局榜单/幽灵严格隔离；`build_standalone_ue5_game.py` 纳入 `assets/game/ai`。
 4. **验证**：Ruff 0 错、`test_ai_highway_env.py` + `test_ue5_game_host.py` + `test_game_fast_backend.py` 共 **109 passed in 14.22s**；UE5 5.8 Shipping 独立版编译打包通过（`3m19s`），`SimBundle`（`211.4 MB`）8/8 地图隔离校验全通（`0.099–0.223 ms/tick`，`emerg=0`），零 `torch` 依赖且纯 NumPy 权重加载推理通过。待用户实机体验签收。
+5. **游戏缺陷修复已进入独立版**。控制中断 250 ms 释放油门、刹车与方向输入并退出 AI。AI 辅助计时圈与人工最佳隔离，修复生涯道路启用 AI 时的崩溃。重开时分段保存遥测，实时车轮和幽灵车使用物理转角，车库可重载试验台车辆。202 项回归、三种子无头、8 图隔离校验及 Shipping 重打包通过，车库实测重载 WRX STI 并进入试跑。详见 [UE5-PLAY-01](tasks/UE5-PLAY-01-GAMEPAD-RECOVER-GHOST.md#2026-12-04-游戏缺陷修复)。
 
 ## V3 阶段 M0–M1 自动化里程碑汇总（2026-12-04，本地已提交）
 

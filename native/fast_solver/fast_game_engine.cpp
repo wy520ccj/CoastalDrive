@@ -166,6 +166,7 @@ public:
         collisions_ = 0;
         last_rail_collision_tick_ = -120;
         last_car_collision_tick_ = -120;
+        last_obstacle_collision_tick_ = -120;
         solver_substep_count_ = 0;
         solver_fail_count_ = 0;
         half_step_retry_count_ = 0;
@@ -193,6 +194,9 @@ public:
 
         const auto k_after = body_.read_kinematics();
         const Vec3 ref_pos = body_.reference_position(k_after);
+        if (!static_obstacles_.empty()) {
+            resolve_static_obstacles(ref_pos, k_after);
+        }
         const GameRoadSample player_road = road_.project(ref_pos[0], ref_pos[1]);
         step_traffic(player_road, ref_pos, k_after);
 
@@ -319,6 +323,30 @@ public:
         out.half_step_retry_count = half_step_retry_count_;
         out.emergency_damped_count = emergency_damped_count_;
         out.last_solver_status = last_solver_status_;
+    }
+
+    void set_traffic_scenario(int mode, double intensity) {
+        traffic_.set_scenario(mode, intensity, cfg_.traffic_seed);
+    }
+
+    void set_obstacles(const GameStaticObstacle* items, int count) {
+        static_obstacles_.clear();
+        if (!items || count <= 0) return;
+        const int n = std::min(count, kMaxStaticObstacles);
+        static_obstacles_.assign(items, items + n);
+    }
+
+    void set_surface_zones(const GameSurfaceZone* items, int count) {
+        surface_zones_.clear();
+        if (items && count > 0) {
+            const int n = std::min(count, kMaxSurfaceZones);
+            surface_zones_.assign(items, items + n);
+        }
+        traffic_.set_closed_zones(surface_zones_);
+    }
+
+    void set_actor_triggers(const GameActorTrigger* items, int count) {
+        traffic_.set_actor_triggers(items, count);
     }
 
 private:
@@ -540,7 +568,18 @@ private:
         const double grass_roll = cfg_.grass_rolling_scale > 0. ? cfg_.grass_rolling_scale : 3.0;
         for (int i = 0; i < 4; ++i) {
             const bool on_a = wheel_asphalt_[i];
-            wm.mu[i] = on_a ? mu_asphalt : mu_grass;
+            double wheel_mu = on_a ? mu_asphalt : mu_grass;
+            if (!surface_zones_.empty()) {
+                const auto ws = road_.project(body_.centers[i][0], body_.centers[i][1]);
+                for (const auto& z : surface_zones_) {
+                    if (z.kind == 0 && ws.s >= z.s_start && ws.s <= z.s_end &&
+                        ws.lateral >= z.lat_min && ws.lateral <= z.lat_max) {
+                        wheel_mu = std::clamp(z.mu, 0.12, 1.4);
+                        break;
+                    }
+                }
+            }
+            wm.mu[i] = wheel_mu;
             wm.rolling[i] = v_.tire.rolling_coefficient * (on_a ? 1.0 : grass_roll);
         }
         wm.split = false;
@@ -994,6 +1033,59 @@ private:
         }
     }
 
+    void resolve_static_obstacles(const Vec3& ref_pos, const Kinematics& pk) {
+        const double p_hw = cfg_.body_half_width > 0. ? cfg_.body_half_width : 0.92;
+        const double p_hl = cfg_.body_half_length > 0. ? cfg_.body_half_length : 2.15;
+        double rx = pk.rotation[0][0], ry = pk.rotation[1][0];
+        double rlen = std::hypot(rx, ry);
+        if (rlen > 1e-6) { rx /= rlen; ry /= rlen; } else { rx = 1.0; ry = 0.0; }
+        double fx = pk.rotation[0][1], fy = pk.rotation[1][1];
+        double flen = std::hypot(fx, fy);
+        if (flen > 1e-6) { fx /= flen; fy /= flen; } else { fx = 0.0; fy = 1.0; }
+        traffic_sim::Obb2D player_obb{ref_pos[0], ref_pos[1], {rx, ry}, {fx, fy}, p_hw, p_hl};
+
+        for (int idx = 0; idx < static_cast<int>(static_obstacles_.size()); ++idx) {
+            const auto& ob = static_obstacles_[idx];
+            if (!ob.collidable || ob.half_width <= 0. || ob.half_length <= 0.) continue;
+            const double rad = ob.heading_deg * radians;
+            const double orx = std::cos(rad), ory = std::sin(rad);
+            const double ofx = -std::sin(rad), ofy = std::cos(rad);
+            traffic_sim::Obb2D obs_obb{ob.x, ob.y, {orx, ory}, {ofx, ofy}, ob.half_width, ob.half_length};
+            double nx = 0., ny = 0., depth = 0.;
+            if (!traffic_sim::obb_overlap_2d(player_obb, obs_obb, nx, ny, depth)) continue;
+
+            const double push = depth + 0.004;
+            const double delta[3] = {nx * push, ny * push, 0.};
+            translate_whole_vehicle(delta);
+            player_obb.cx += nx * push;
+            player_obb.cy += ny * push;
+
+            const double pt[3] = {0.5 * (player_obb.cx + ob.x), 0.5 * (player_obb.cy + ob.y), ref_pos[2]};
+            const double normal[3] = {nx, ny, 0.};
+            double r[3] = {pt[0] - body_.position[0], pt[1] - body_.position[1], pt[2] - body_.position[2]};
+            const auto rot_v = cross3(body_.angular_vel.data(), r);
+            double vp[3] = {body_.linear_vel[0] + rot_v[0], body_.linear_vel[1] + rot_v[1], body_.linear_vel[2] + rot_v[2]};
+            const double vn = vp[0] * nx + vp[1] * ny;
+            if (vn < 0.) {
+                const double k_n = effective_inv_mass(pt, normal);
+                const double j_n = -(1. + 0.25) * vn / std::max(1e-9, k_n);
+                const double imp[3] = {j_n * nx, j_n * ny, 0.};
+                apply_body_impulse(pt, imp);
+                const double impact_speed = -vn;
+                const double side_dot = rx * (-nx) + ry * (-ny);
+                const int side = side_dot >= 0. ? 1 : -1;
+                push_impact(3, side, idx, impact_speed, j_n, 0.);
+                if (impact_speed >= 0.45 && (tick_ - last_obstacle_collision_tick_) >= 24) {
+                    ++collisions_;
+                    last_obstacle_collision_tick_ = tick_;
+                }
+            } else if ((tick_ - last_obstacle_collision_tick_) >= 24) {
+                ++collisions_;
+                last_obstacle_collision_tick_ = tick_;
+            }
+        }
+    }
+
     void init_traffic() {
         const auto k = body_.read_kinematics();
         const Vec3 ref_pos = body_.reference_position(k);
@@ -1051,6 +1143,7 @@ private:
     int collisions_ = 0;
     int last_rail_collision_tick_ = -120;
     int last_car_collision_tick_ = -120;
+    int last_obstacle_collision_tick_ = -120;
     int impact_count_ = 0;
     int solver_substep_count_ = 0;
     int solver_fail_count_ = 0;
@@ -1061,6 +1154,8 @@ private:
     Vec3 previous_velocity_{};
     double last_throttle_ = 0., last_brake_ = 0., last_aero_drag_ = 0., last_rolling_drag_ = 0.;
     double last_ax_ = 0., last_ay_ = 0., observed_yaw_ = 0., observed_beta_ = 0.;
+    std::vector<GameStaticObstacle> static_obstacles_;
+    std::vector<GameSurfaceZone> surface_zones_;
     traffic_sim::TrafficSystem traffic_;
 };
 
@@ -1151,6 +1246,58 @@ FAST_GAME_API int fast_game_recover_player(
         const int rc = world->recover_player(*pose_cfg, check_traffic != 0);
         if (rc == 0 && out_snapshot) world->snapshot(*out_snapshot);
         return rc;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_set_traffic_scenario(
+    void* handle,
+    int mode,
+    double intensity) {
+    if (!handle) return -1;
+    try {
+        static_cast<fast_solver::FastGameWorld*>(handle)->set_traffic_scenario(mode, intensity);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_set_obstacles(
+    void* handle,
+    const fast_solver::GameStaticObstacle* items,
+    int count) {
+    if (!handle) return -1;
+    try {
+        static_cast<fast_solver::FastGameWorld*>(handle)->set_obstacles(items, count);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_set_surface_zones(
+    void* handle,
+    const fast_solver::GameSurfaceZone* items,
+    int count) {
+    if (!handle) return -1;
+    try {
+        static_cast<fast_solver::FastGameWorld*>(handle)->set_surface_zones(items, count);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_set_actor_triggers(
+    void* handle,
+    const fast_solver::GameActorTrigger* items,
+    int count) {
+    if (!handle) return -1;
+    try {
+        static_cast<fast_solver::FastGameWorld*>(handle)->set_actor_triggers(items, count);
+        return 0;
     } catch (...) {
         return -2;
     }

@@ -1,0 +1,23 @@
+{
+  "id": "highway_cutin_wet",
+  "name": "湿滑高速加塞与横风避险",
+  "domain": "highway",
+  "description": "雨后湿滑路面（μ=0.65）叠加 5 m/s 横风与 10 车流，按 TTC 与里程触发突发性切入与急刹。",
+  "map_id": "expressway-amber",
+  "track": "endless",
+  "road_shape": "hills",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 202,
+  "max_duration_s": 35.0,
+  "asphalt_mu": 0.65,
+  "wind": [5.0, 0.0, 0.0],
+  "traffic_count": 10,
+  "traffic_scenario": 1,
+  "traffic_intensity": 0.65,
+  "speed_limit_mps": 27.78,
+  "triggers": [
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 130.0, "action_kind": "cut_in_ego_lane", "action_param": 1.0, "duration_s": 3.0},
+    {"actor_slot": -1, "trigger_kind": "ttc_below", "trigger_value": 3.2, "action_kind": "hard_brake", "action_param": 0.8, "duration_s": 2.2}
+  ],
+  "goal": {"kind": "distance", "target_s": 560.0}
+}
