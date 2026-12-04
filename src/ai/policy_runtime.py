@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +47,14 @@ def save_mlp_weights(
         payload["obs_std"] = np.asarray(weights["obs_std"], dtype=np.float32)
     meta_str = json.dumps(metadata or {}, ensure_ascii=False)
     payload["metadata_json"] = np.array(meta_str)
-    np.savez_compressed(out, **payload)
+    fd, name = tempfile.mkstemp(dir=out.parent, prefix=f".{out.stem}-", suffix=".npz")
+    temp_path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as temporary:
+            np.savez_compressed(temporary, **payload)
+        temp_path.replace(out)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return out
 
 
@@ -182,7 +191,7 @@ class AIController:
         self._last_control = Control()
         self.last_action = np.zeros(2, dtype=np.float32)
         self.status_label = "AI待命"
-        if hasattr(self.policy, "reset"):
+        if isinstance(self.policy, RuleBaselinePolicy):
             self.policy.reset()
 
     def sample(self, state, dt: float) -> Control:
@@ -195,6 +204,6 @@ class AIController:
                 obs = extract_observation_from_snapshot(state, self.road)
             action, label = self.policy.predict(obs, dt=self.control_interval)
             self.last_action = np.asarray(action, dtype=np.float32).reshape(2)
-            self.status_label = label
+            self.status_label = "训练策略试跑" if self.policy_name == "trained" else label
             self._last_control = action_to_control(self.last_action)
         return self._last_control

@@ -15,6 +15,7 @@
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SScaleBox.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
 #include "Widgets/Notifications/SProgressBar.h"
 #include "Widgets/Layout/SSpacer.h"
 #include "Widgets/SBoxPanel.h"
@@ -337,6 +338,135 @@ namespace
                 ]
             ];
     }
+
+    const TArray<float>& TrainingChartSeries(const ACareerBridgeGameMode* Game, int32 MetricIdx)
+    {
+        static const TArray<float> Empty;
+        if (!Game) return Empty;
+        if (MetricIdx == 1) return Game->AiTrainingSpeedPoints;
+        if (MetricIdx == 2) return Game->AiTrainingSafetyPoints;
+        if (MetricIdx == 3) return Game->AiTrainingRewardPoints;
+        return Game->AiTrainingPoints;
+    }
+
+    FVector2f TrainingChartRange(const ACareerBridgeGameMode* Game, int32 MetricIdx = 0)
+    {
+        if (MetricIdx == 2) return FVector2f(0.0f, 100.0f);
+        const TArray<float>& Series = TrainingChartSeries(Game, MetricIdx);
+        if (!Game || Series.IsEmpty())
+        {
+            if (MetricIdx == 1) return FVector2f(0.0f, 140.0f);
+            if (MetricIdx == 3) return FVector2f(-20.0f, 120.0f);
+            return FVector2f(0.0f, 1000.0f);
+        }
+        float Low = Series[0];
+        float High = Series[0];
+        if (MetricIdx == 0 && Game->AiTrainingBaselineM >= 0.0)
+        {
+            Low = FMath::Min(Low, static_cast<float>(Game->AiTrainingBaselineM));
+            High = FMath::Max(High, static_cast<float>(Game->AiTrainingBaselineM));
+        }
+        else if (MetricIdx == 1 && Game->AiTrainingBaselineSpeedKmh >= 0.0)
+        {
+            Low = FMath::Min(Low, static_cast<float>(Game->AiTrainingBaselineSpeedKmh));
+            High = FMath::Max(High, static_cast<float>(Game->AiTrainingBaselineSpeedKmh));
+        }
+        for (const float Val : Series)
+        {
+            Low = FMath::Min(Low, Val);
+            High = FMath::Max(High, Val);
+        }
+        const float Step = (MetricIdx == 0) ? 50.0f : 10.0f;
+        const float Pad = (MetricIdx == 0) ? 20.0f : 5.0f;
+        const float MinBound = (MetricIdx == 3) ? FMath::FloorToFloat((Low - Pad) / Step) * Step
+            : FMath::Max(0.0f, FMath::FloorToFloat((Low - Pad) / Step) * Step);
+        float MaxBound = FMath::CeilToFloat((High + Pad) / Step) * Step;
+        if (MaxBound <= MinBound + 1.0f) MaxBound = MinBound + Step;
+        return FVector2f(MinBound, MaxBound);
+    }
+
+    class SAiTrainingChart : public SLeafWidget
+    {
+    public:
+        SLATE_BEGIN_ARGS(SAiTrainingChart) : _MetricIndex(0) {}
+            SLATE_ARGUMENT(TWeakObjectPtr<ACareerBridgeGameMode>, GameMode)
+            SLATE_ATTRIBUTE(int32, MetricIndex)
+        SLATE_END_ARGS()
+
+        void Construct(const FArguments& InArgs)
+        {
+            GM = InArgs._GameMode;
+            MetricIndex = InArgs._MetricIndex;
+            ForceVolatile(true);
+        }
+
+        FVector2D ComputeDesiredSize(float) const override { return FVector2D(560.0, 178.0); }
+
+        int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&,
+            FSlateWindowElementList& Elements, int32 Layer, const FWidgetStyle&, bool) const override
+        {
+            const ACareerBridgeGameMode* Game = GM.Get();
+            if (!Game) return Layer;
+
+            const int32 Metric = MetricIndex.Get(0);
+            const TArray<float>& Series = TrainingChartSeries(Game, Metric);
+            const float Width = Geometry.GetLocalSize().X - 10.0f;
+            const float Height = Geometry.GetLocalSize().Y - 12.0f;
+            const auto Paint = Geometry.ToPaintGeometry();
+            const FVector2f Range = TrainingChartRange(Game, Metric);
+            const auto Y = [Height, Range](float V)
+            { return 6.0f + Height * (1.0f - FMath::Clamp((V - Range.X) / FMath::Max(1e-3f, Range.Y - Range.X), 0.0f, 1.0f)); };
+            const auto Line = [&](int32 At, TArray<FVector2f> Points, FLinearColor Color, float Thickness)
+            {
+                FSlateDrawElement::MakeLines(Elements, At, Paint, MoveTemp(Points),
+                    ESlateDrawEffect::None, Color, true, Thickness);
+            };
+            for (const float V : { Range.X, (Range.X + Range.Y) * 0.5f, Range.Y })
+            {
+                Line(Layer, { FVector2f(6.0f, Y(V)), FVector2f(Width, Y(V)) }, CarbonEdge, 1.0f);
+            }
+            const double BaseVal = (Metric == 0) ? Game->AiTrainingBaselineM
+                : (Metric == 1 ? Game->AiTrainingBaselineSpeedKmh : -1.0);
+            if (BaseVal >= 0.0)
+            {
+                const float BaseY = Y(static_cast<float>(BaseVal));
+                for (float X = 6.0f; X < Width; X += 14.0f)
+                {
+                    Line(Layer + 1, { FVector2f(X, BaseY), FVector2f(FMath::Min(Width, X + 7.0f), BaseY) }, DarkLocked, 1.0f);
+                }
+            }
+            const FLinearColor Curve = (Metric == 2)
+                ? FLinearColor::FromSRGBColor(FColor(92, 224, 146))
+                : (Metric == 3 ? FLinearColor::FromSRGBColor(FColor(248, 184, 78))
+                    : FLinearColor::FromSRGBColor(FColor(88, 222, 209)));
+            TArray<FVector2f> Points;
+            const int32 Count = Series.Num();
+            float MaxVal = -1e9f;
+            for (int32 I = 0; I < Count; ++I)
+            {
+                const float X = 6.0f + (Width - 6.0f) * I / FMath::Max(8, Count - 1);
+                Points.Add(FVector2f(X, Y(Series[I])));
+                MaxVal = FMath::Max(MaxVal, Series[I]);
+            }
+            if (Points.Num() >= 2)
+            {
+                Line(Layer + 2, Points, Curve, 2.2f);
+            }
+            for (int32 I = 0; I < Points.Num(); ++I)
+            {
+                const FVector2f Point = Points[I];
+                const bool bBest = (Metric == 0 && Game->AiTrainingBestM >= 0.0)
+                    ? (FMath::Abs(Game->AiTrainingBestM - Series[I]) < 0.05)
+                    : (FMath::Abs(MaxVal - Series[I]) < 0.05f);
+                Line(Layer + 3, { Point - FVector2f(2.5f, 0.0f), Point + FVector2f(2.5f, 0.0f) },
+                    bBest ? Amber : Curve, bBest ? 4.5f : 3.0f);
+            }
+            return Layer + 3;
+        }
+    private:
+        TWeakObjectPtr<ACareerBridgeGameMode> GM;
+        TAttribute<int32> MetricIndex;
+    };
 
     class SCoastalMinimap : public SLeafWidget
     {
@@ -852,7 +982,8 @@ namespace
                                         if (!GM.IsValid()) return FText::FromString(TEXT("沿海冲刺"));
                                         if (GM->RunMode == TEXT("endless"))
                                         {
-                                            return FText::FromString(FString::Printf(TEXT("无限高速 · %s"), *GM->ActiveMapName));
+                                            return FText::FromString(FString::Printf(TEXT("%s · %s"),
+                                                GM->bAiTrainingTrial ? TEXT("训练试跑") : TEXT("无限高速"), *GM->ActiveMapName));
                                         }
                                         if (GM->RunMode == TEXT("distance_challenge"))
                                         {
@@ -940,6 +1071,11 @@ namespace
                                     if (!GM.IsValid()) return FText::FromString(TEXT("距终点 900 米"));
                                     if (GM->RunMode == TEXT("endless"))
                                     {
+                                        if (GM->bAiTrainingTrial)
+                                        {
+                                            return FText::FromString(FString::Printf(TEXT("%d 辆车 · 碰撞 %d 次 · 转向或刹车接管"),
+                                                GM->AiTrainingTrafficCount, GM->EndlessCollisions));
+                                        }
                                         return FText::FromString(FString::Printf(TEXT("无限巡航  ·  %s  ·  碰撞 %d 次"),
                                             *FormatTrafficDensityLabel(GM->TrafficDensity), GM->EndlessCollisions));
                                     }
@@ -1237,28 +1373,201 @@ namespace
                     ]
                 ]
 
-                // 3c) 左上角下方：AI 自动驾驶运行状态胶囊（开启时常亮，提示 T 切换或转向/刹车 1 帧接管）
+                // 3c) 左上角下方：AI 自动驾驶 / 示范采集 / DAgger 救车状态胶囊
                 + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(FMargin(34.0f, 114.0f, 0.0f, 0.0f))
                 [
                     SNew(SBorder)
                     .Visibility_Lambda([this]()
                     {
-                        return GM.IsValid() && GM->bAiDrivingEnabled
-                            ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+                        if (!GM.IsValid()) return EVisibility::Collapsed;
+                        const bool bShow = (GM->bAiDrivingEnabled && !GM->bAiTrainingTrial)
+                            || GM->bAiDemoRecording || GM->bAiDaggerCapturing;
+                        return bShow ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
                     })
                     .BorderImage(&Surfaces().HudPill)
-                    .BorderBackgroundColor(FLinearColor(0.06f, 0.36f, 0.44f, 0.90f))
+                    .BorderBackgroundColor_Lambda([this]() -> FSlateColor
+                    {
+                        if (GM.IsValid() && (GM->bAiDemoRecording || GM->bAiDaggerCapturing))
+                        {
+                            return FLinearColor(0.56f, 0.28f, 0.05f, 0.92f);
+                        }
+                        return FLinearColor(0.06f, 0.36f, 0.44f, 0.90f);
+                    })
                     .Padding(FMargin(14.0f, 7.0f))
                     [
                         SNew(STextBlock)
                         .Text_Lambda([this]()
                         {
                             if (!GM.IsValid()) return FText::GetEmpty();
+                            if (GM->bAiDaggerCapturing)
+                            {
+                                return FText::FromString(FString::Printf(
+                                    TEXT("DAgger 救车纠错采集中（已录 %d 帧）  [保持正常驾驶 5 秒自动回工坊]"),
+                                    GM->AiXray.DaggerFrames));
+                            }
+                            if (GM->bAiDemoRecording)
+                            {
+                                return FText::FromString(FString::Printf(
+                                    TEXT("人工示范录制中（已录 %d 帧）  [开完按 Esc 返回工坊供 AI 学习]"),
+                                    GM->AiXray.DaggerFrames));
+                            }
                             const FString Lbl = GM->AiStatusLabel.IsEmpty() ? TEXT("AI自动驾驶") : GM->AiStatusLabel;
-                            return FText::FromString(FString::Printf(TEXT("%s   [T 关闭 / 转向或刹车随时接管]"), *Lbl));
+                            return FText::FromString(FString::Printf(TEXT("%s   [T 关闭 | Y 透视 | 转向或刹车随时接管]"), *Lbl));
                         })
                         .Font(FReg16)
-                        .ColorAndOpacity(FLinearColor(0.74f, 0.98f, 1.0f, 1.0f))
+                        .ColorAndOpacity(FLinearColor(0.84f, 0.98f, 1.0f, 1.0f))
+                    ]
+                ]
+
+                // 3d) 右中侧：AI 脑内透视（X-Ray）实时感知、神经网络出力与单步奖励拆分
+                + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Center).Padding(FMargin(0.0f, 96.0f, 34.0f, 0.0f))
+                [
+                    SNew(SBox).WidthOverride(252.0f)
+                    .Visibility_Lambda([this]()
+                    {
+                        return (GM.IsValid() && GM->RacePhaseCode == 2 && GM->AiXray.bActive)
+                            ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+                    })
+                    [
+                        SNew(SBorder).BorderImage(&Surfaces().HudPanel).Padding(FMargin(12.0f, 10.0f))
+                        [
+                            SNew(SVerticalBox)
+                            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                            [
+                                SNew(SHorizontalBox)
+                                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                                [
+                                    SNew(SBox).WidthOverride(3.5f).HeightOverride(16.0f)
+                                    [
+                                        SNew(SBorder).BorderImage(WB)
+                                        .BorderBackgroundColor_Lambda([this]() -> FSlateColor
+                                        {
+                                            return (GM.IsValid() && GM->AiXray.ModeFlag == 2)
+                                                ? Amber : FLinearColor::FromSRGBColor(FColor(88, 222, 209));
+                                        })
+                                    ]
+                                ]
+                                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                                [
+                                    SNew(STextBlock)
+                                    .Text_Lambda([this]()
+                                    {
+                                        if (!GM.IsValid()) return FText::GetEmpty();
+                                        return FText::FromString(FString::Printf(TEXT("AI 透视 | %s"), *GM->AiXray.Label));
+                                    })
+                                    .Font(FBold14).ColorAndOpacity(White)
+                                ]
+                                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                                [
+                                    SNew(STextBlock)
+                                    .Text_Lambda([this]()
+                                    {
+                                        return FText::FromString(FString::Printf(TEXT("μ %.2f"), GM.IsValid() ? GM->AiXray.AsphaltMu : 1.0f));
+                                    })
+                                    .Font(FNum13).ColorAndOpacity(Amber)
+                                ]
+                            ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                            [
+                                SNew(STextBlock)
+                                .Text_Lambda([this]()
+                                {
+                                    if (!GM.IsValid()) return FText::GetEmpty();
+                                    const float Ttc = GM->AiXray.MinTtc;
+                                    const FString TtcStr = Ttc > 15.0f ? TEXT("安全") : FString::Printf(TEXT("%.1f s"), Ttc);
+                                    return FText::FromString(FString::Printf(
+                                        TEXT("转向 %+.2f  纵控 %+.2f  TTC %s"),
+                                        GM->AiXray.Steer, GM->AiXray.Accel, *TtcStr));
+                                })
+                                .Font(FReg12).ColorAndOpacity(Soft)
+                            ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                            [
+                                SNew(SHorizontalBox)
+                                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                                [
+                                    SNew(SBorder).BorderImage(WB).Padding(FMargin(4.0f, 3.0f)).HAlign(HAlign_Center)
+                                    .BorderBackgroundColor_Lambda([this]() -> FSlateColor
+                                    {
+                                        const float G = GM.IsValid() ? GM->AiXray.FrontGaps[0] : 180.0f;
+                                        return G < 25.0f ? FLinearColor(0.75f, 0.16f, 0.14f, 0.85f)
+                                            : (G < 60.0f ? FLinearColor(0.72f, 0.45f, 0.08f, 0.80f) : FLinearColor(0.10f, 0.24f, 0.28f, 0.78f));
+                                    })
+                                    [
+                                        SNew(STextBlock).Font(FReg12).ColorAndOpacity(White)
+                                        .Text_Lambda([this]()
+                                        {
+                                            const float G = GM.IsValid() ? GM->AiXray.FrontGaps[0] : 180.0f;
+                                            return FText::FromString(G >= 175.0f ? TEXT("左道 空") : FString::Printf(TEXT("左 %.0fm"), G));
+                                        })
+                                    ]
+                                ]
+                                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                                [
+                                    SNew(SBorder).BorderImage(WB).Padding(FMargin(4.0f, 3.0f)).HAlign(HAlign_Center)
+                                    .BorderBackgroundColor_Lambda([this]() -> FSlateColor
+                                    {
+                                        const float G = GM.IsValid() ? GM->AiXray.FrontGaps[1] : 180.0f;
+                                        return G < 25.0f ? FLinearColor(0.75f, 0.16f, 0.14f, 0.85f)
+                                            : (G < 60.0f ? FLinearColor(0.72f, 0.45f, 0.08f, 0.80f) : FLinearColor(0.10f, 0.24f, 0.28f, 0.78f));
+                                    })
+                                    [
+                                        SNew(STextBlock).Font(FReg12).ColorAndOpacity(White)
+                                        .Text_Lambda([this]()
+                                        {
+                                            const float G = GM.IsValid() ? GM->AiXray.FrontGaps[1] : 180.0f;
+                                            return FText::FromString(G >= 175.0f ? TEXT("中道 空") : FString::Printf(TEXT("中 %.0fm"), G));
+                                        })
+                                    ]
+                                ]
+                                + SHorizontalBox::Slot().FillWidth(1.0f)
+                                [
+                                    SNew(SBorder).BorderImage(WB).Padding(FMargin(4.0f, 3.0f)).HAlign(HAlign_Center)
+                                    .BorderBackgroundColor_Lambda([this]() -> FSlateColor
+                                    {
+                                        const float G = GM.IsValid() ? GM->AiXray.FrontGaps[2] : 180.0f;
+                                        return G < 25.0f ? FLinearColor(0.75f, 0.16f, 0.14f, 0.85f)
+                                            : (G < 60.0f ? FLinearColor(0.72f, 0.45f, 0.08f, 0.80f) : FLinearColor(0.10f, 0.24f, 0.28f, 0.78f));
+                                    })
+                                    [
+                                        SNew(STextBlock).Font(FReg12).ColorAndOpacity(White)
+                                        .Text_Lambda([this]()
+                                        {
+                                            const float G = GM.IsValid() ? GM->AiXray.FrontGaps[2] : 180.0f;
+                                            return FText::FromString(G >= 175.0f ? TEXT("右道 空") : FString::Printf(TEXT("右 %.0fm"), G));
+                                        })
+                                    ]
+                                ]
+                            ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 2.0f, 0.0f, 4.0f)
+                            [
+                                SNew(STextBlock)
+                                .Text_Lambda([this]()
+                                {
+                                    if (!GM.IsValid()) return FText::GetEmpty();
+                                    return FText::FromString(FString::Printf(
+                                        TEXT("奖励 速%+.2f 安%+.2f 道%+.2f 顺%+.2f 超%+.2f"),
+                                        GM->AiXray.RewardTerms[0], GM->AiXray.RewardTerms[1],
+                                        GM->AiXray.RewardTerms[2], GM->AiXray.RewardTerms[3],
+                                        GM->AiXray.RewardTerms[4]));
+                                })
+                                .Font(FReg12).ColorAndOpacity(FLinearColor(0.76f, 0.90f, 0.95f))
+                            ]
+                            + SVerticalBox::Slot().AutoHeight()
+                            [
+                                SNew(STextBlock)
+                                .Text_Lambda([this]()
+                                {
+                                    if (!GM.IsValid()) return FText::GetEmpty();
+                                    if (GM->AiXray.ModeFlag == 2)
+                                    {
+                                        return FText::FromString(FString::Printf(TEXT("已采集 %d 帧示范 | Esc 返回工坊"), GM->AiXray.DaggerFrames));
+                                    }
+                                    return FText::FromString(TEXT("按 Y 隐藏透视 | 转向或刹车随时接管示教"));
+                                })
+                                .Font(FReg12).ColorAndOpacity(DarkSub)
+                            ]
+                        ]
                     ]
                 ]
 
@@ -1484,6 +1793,7 @@ namespace
                 + SOverlay::Slot()[ BuildCareerBriefScreen() ]
                 + SOverlay::Slot()[ BuildMapSelectScreen() ]
                 + SOverlay::Slot()[ BuildEndlessHighwayScreen() ]
+                + SOverlay::Slot()[ BuildAiTrainingScreen() ]
                 + SOverlay::Slot()[ BuildGarageScreen() ]
                 + SOverlay::Slot()[ BuildSettingsScreen() ]
                 + SOverlay::Slot()[ BuildPauseScreen() ]
@@ -1544,6 +1854,833 @@ namespace
         TSharedPtr<SBox> HomeMiniCarHost;
         TSharedPtr<SBox> GarageMiniCarHost;
         TSharedPtr<SVerticalBox> SettingsRowsBox;
+        TSharedPtr<SVerticalBox> AiRosterBox;
+        FString CachedAiRosterKey;
+        int32 AiStudioTab = 0;
+        int32 AiChartMetric = 0;
+        FString AiScenarioId = TEXT("expressway-amber");
+        FString AiSurfaceId = TEXT("dry");
+        int32 AiTrainingSeconds = 60;
+        int32 AiTrainingTraffic = 6;
+        int32 AiTrainingRate = 1;
+        int32 AiTrainingExplore = 1;
+        FString AiAlgo = TEXT("ppo");
+        int32 AiHiddenDim = 64;
+        FString AiInitMode = TEXT("continue");
+        bool bAiCurriculum = false;
+        bool bAiUseDemos = false;
+        FString AiRewardPreset = TEXT("balanced");
+        float AiRewardWeights[5] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+
+        bool AiScenarioSupportsTraffic() const
+        {
+            return AiScenarioId == TEXT("expressway-amber")
+                || AiScenarioId == TEXT("expressway-morning")
+                || AiScenarioId == TEXT("adversarial-amber");
+        }
+
+        FString AiScenarioDesc() const
+        {
+            if (AiScenarioId == TEXT("expressway-morning")) return TEXT("三车道直道高速：演练高密度车流穿插与高速跟驰。");
+            if (AiScenarioId == TEXT("coast-club")) return TEXT("900 米滨海悬崖连续 S 弯：专注弯前制动与流畅重心转移。");
+            if (AiScenarioId == TEXT("ridge-club")) return TEXT("1000 米盘山起伏双回头弯：考验下坡重刹与大曲率控车。");
+            if (AiScenarioId == TEXT("coastal-loop")) return TEXT("1.35 公里闭合海岛赛道：检验整圈节奏、走线与连续稳态。");
+            if (AiScenarioId == TEXT("adversarial-amber")) return TEXT("突发险情高速：注入前车急刹、临道加塞与双闪故障占道。");
+            return TEXT("三车道起伏弯坡高速：综合考验高速巡航、弯道控速与变道超车。");
+        }
+
+        void ApplyRewardPreset(const FString& Preset)
+        {
+            AiRewardPreset = Preset;
+            if (Preset == TEXT("cautious"))
+            {
+                AiRewardWeights[0] = 0.65f; AiRewardWeights[1] = 2.0f; AiRewardWeights[2] = 1.5f; AiRewardWeights[3] = 1.6f; AiRewardWeights[4] = 0.3f;
+            }
+            else if (Preset == TEXT("racer"))
+            {
+                AiRewardWeights[0] = 1.8f; AiRewardWeights[1] = 0.8f; AiRewardWeights[2] = 0.15f; AiRewardWeights[3] = 0.4f; AiRewardWeights[4] = 1.2f;
+            }
+            else if (Preset == TEXT("weaver"))
+            {
+                AiRewardWeights[0] = 1.5f; AiRewardWeights[1] = 1.2f; AiRewardWeights[2] = 0.4f; AiRewardWeights[3] = 0.6f; AiRewardWeights[4] = 2.0f;
+            }
+            else
+            {
+                AiRewardPreset = TEXT("balanced");
+                AiRewardWeights[0] = 1.0f; AiRewardWeights[1] = 1.0f; AiRewardWeights[2] = 1.0f; AiRewardWeights[3] = 1.0f; AiRewardWeights[4] = 1.0f;
+            }
+        }
+
+        TSharedRef<SWidget> TrainingOptions(const TCHAR* Label, int32& Setting,
+            const TCHAR* A, int32 AV, const TCHAR* B, int32 BV, const TCHAR* C, int32 CV)
+        {
+            const auto Choice = [this, &Setting](const TCHAR* Name, int32 Value)
+            {
+                return SNew(SButton)
+                    .ButtonStyle(FCoreStyle::Get(), "NoBorder")
+                    .ContentPadding(FMargin(0.0f))
+                    .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                    .OnClicked_Lambda([&Setting, Value]() { Setting = Value; return FReply::Handled(); })
+                    [
+                        SNew(SBorder)
+                        .BorderImage_Lambda([&Setting, Value]()
+                        { return Setting == Value ? &Surfaces().Primary : &Surfaces().Ghost; })
+                        .HAlign(HAlign_Center).VAlign(VAlign_Center)
+                        .Padding(FMargin(4.0f, 7.0f))
+                        [
+                            SNew(STextBlock).Text(FText::FromString(Name)).Font(FontBold(13.0f))
+                            .ColorAndOpacity_Lambda([&Setting, Value]() -> FSlateColor { return Setting == Value ? Ink : White; })
+                        ]
+                    ];
+            };
+            return SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                [ SNew(STextBlock).Text(FText::FromString(Label)).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ Choice(A, AV) ]
+                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ Choice(B, BV) ]
+                    + SHorizontalBox::Slot().FillWidth(1.0f)[ Choice(C, CV) ]
+                ];
+        }
+
+        TSharedRef<SWidget> MakeStrChoiceBtn(const TCHAR* Name, FString& Target, const TCHAR* Value, TFunction<void()> Extra = nullptr)
+        {
+            const FString ValStr(Value);
+            return SNew(SButton)
+                .ButtonStyle(FCoreStyle::Get(), "NoBorder")
+                .ContentPadding(FMargin(0.0f))
+                .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                .OnClicked_Lambda([&Target, ValStr, Extra]()
+                {
+                    Target = ValStr;
+                    if (Extra) Extra();
+                    return FReply::Handled();
+                })
+                [
+                    SNew(SBorder)
+                    .BorderImage_Lambda([&Target, ValStr]()
+                    { return Target == ValStr ? &Surfaces().Primary : &Surfaces().Ghost; })
+                    .HAlign(HAlign_Center).VAlign(VAlign_Center)
+                    .Padding(FMargin(4.0f, 7.0f))
+                    [
+                        SNew(STextBlock).Text(FText::FromString(Name)).Font(FontBold(13.0f))
+                        .ColorAndOpacity_Lambda([&Target, ValStr]() -> FSlateColor { return Target == ValStr ? Ink : White; })
+                    ]
+                ];
+        }
+
+        TSharedRef<SWidget> MakeRewardSliderRow(const TCHAR* Label, int32 Idx, float MinV, float MaxV)
+        {
+            return SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                [
+                    SNew(SBox).WidthOverride(74.0f)
+                    [ SNew(STextBlock).Text(FText::FromString(Label)).Font(FontRegular(13.5f)).ColorAndOpacity(White) ]
+                ]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                [
+                    SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                    .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                    .OnClicked_Lambda([this, Idx, MinV]()
+                    {
+                        AiRewardWeights[Idx] = FMath::Max(MinV, FMath::RoundToFloat((AiRewardWeights[Idx] - 0.15f) * 20.0f) / 20.0f);
+                        AiRewardPreset = TEXT("custom");
+                        return FReply::Handled();
+                    })
+                    [
+                        SNew(SBox).WidthOverride(26.0f).HeightOverride(24.0f)
+                        [
+                            SNew(SBorder).BorderImage(&Surfaces().Ghost).HAlign(HAlign_Center).VAlign(VAlign_Center)
+                            [ SNew(STextBlock).Text(FText::FromString(TEXT("-"))).Font(FontBold(15.0f)).ColorAndOpacity(White) ]
+                        ]
+                    ]
+                ]
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(4.0f, 0.0f)
+                [
+                    SNew(SBox).HeightOverride(8.0f)
+                    [
+                        SNew(SProgressBar).Style(&AtelierBarStyle()).FillColorAndOpacity(Amber)
+                        .Percent_Lambda([this, Idx, MinV, MaxV]() -> TOptional<float>
+                        {
+                            return FMath::Clamp((AiRewardWeights[Idx] - MinV) / FMath::Max(0.1f, MaxV - MinV), 0.0f, 1.0f);
+                        })
+                    ]
+                ]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4.0f, 0.0f, 6.0f, 0.0f)
+                [
+                    SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                    .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                    .OnClicked_Lambda([this, Idx, MaxV]()
+                    {
+                        AiRewardWeights[Idx] = FMath::Min(MaxV, FMath::RoundToFloat((AiRewardWeights[Idx] + 0.15f) * 20.0f) / 20.0f);
+                        AiRewardPreset = TEXT("custom");
+                        return FReply::Handled();
+                    })
+                    [
+                        SNew(SBox).WidthOverride(26.0f).HeightOverride(24.0f)
+                        [
+                            SNew(SBorder).BorderImage(&Surfaces().Ghost).HAlign(HAlign_Center).VAlign(VAlign_Center)
+                            [ SNew(STextBlock).Text(FText::FromString(TEXT("+"))).Font(FontBold(15.0f)).ColorAndOpacity(White) ]
+                        ]
+                    ]
+                ]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                [
+                    SNew(SBox).WidthOverride(44.0f).HAlign(HAlign_Right)
+                    [
+                        SNew(STextBlock).Font(FontBold(13.0f)).ColorAndOpacity(Amber)
+                        .Text_Lambda([this, Idx]() { return FText::FromString(FString::Printf(TEXT("%.2fx"), AiRewardWeights[Idx])); })
+                    ]
+                ];
+        }
+
+        FText TrainingStatusText() const
+        {
+            if (!GM.IsValid()) return FText::GetEmpty();
+            const FString& Status = GM->AiTrainingStatus;
+            if (Status == TEXT("error")) return FText::FromString(TEXT("训练失败"));
+            if (GM->AiTrainingDuration <= 0 || Status == TEXT("idle")) return FText::FromString(TEXT("准备训练"));
+            const TCHAR* Prefix = Status == TEXT("running") ? TEXT("训练中")
+                : Status == TEXT("stopping") ? TEXT("正在停止")
+                : Status == TEXT("stopped") ? TEXT("已停止") : TEXT("训练结束");
+            const int32 S = GM->AiTrainingElapsed;
+            const int32 D = GM->AiTrainingDuration;
+            return FText::FromString(FString::Printf(TEXT("%s  %02d:%02d / %02d:%02d"), Prefix, S / 60, S % 60, D / 60, D % 60));
+        }
+
+        TSharedRef<SWidget> BuildAiTrainingScreen()
+        {
+            const auto Header = [](const TCHAR* Text, float Size)
+            {
+                return SNew(STextBlock).Text(FText::FromString(Text)).Font(FontBold(Size)).ColorAndOpacity(White);
+            };
+            const auto Rule = []()
+            {
+                return SNew(SBox).HeightOverride(1.0f)
+                    [ SNew(SBorder).BorderImage(WhiteBox()).BorderBackgroundColor(CarbonEdge) ];
+            };
+            const auto Axis = [this](float Alpha)
+            {
+                return SNew(STextBlock).Text_Lambda([this, Alpha]()
+                {
+                    const FVector2f Range = TrainingChartRange(GM.Get(), AiChartMetric);
+                    const float V = FMath::Lerp(Range.X, Range.Y, Alpha);
+                    if (AiChartMetric == 1) return FText::FromString(FString::Printf(TEXT("%.0f"), V));
+                    if (AiChartMetric == 2) return FText::FromString(FString::Printf(TEXT("%.0f%%"), V));
+                    if (AiChartMetric == 3) return FText::FromString(FString::Printf(TEXT("%.0f"), V));
+                    return FText::FromString(FString::Printf(TEXT("%.0fm"), V));
+                }).Font(FontBold(11.5f)).ColorAndOpacity(DarkSub);
+            };
+            const auto StudioTabBtn = [this](const TCHAR* Label, int32 Idx)
+            {
+                return SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                    .OnClicked_Lambda([this, Idx]() { AiStudioTab = Idx; return FReply::Handled(); })
+                    [
+                        SNew(SBorder)
+                        .BorderImage_Lambda([this, Idx]() { return AiStudioTab == Idx ? &Surfaces().Primary : &Surfaces().Ghost; })
+                        .HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(FMargin(6.0f, 8.0f))
+                        [
+                            SNew(STextBlock).Text(FText::FromString(Label)).Font(FontBold(13.5f))
+                            .ColorAndOpacity_Lambda([this, Idx]() -> FSlateColor { return AiStudioTab == Idx ? Ink : White; })
+                        ]
+                    ];
+            };
+            const auto MetricTabBtn = [this](const TCHAR* Label, int32 Idx)
+            {
+                return SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                    .OnClicked_Lambda([this, Idx]() { AiChartMetric = Idx; return FReply::Handled(); })
+                    [
+                        SNew(SBorder)
+                        .BorderImage_Lambda([this, Idx]() { return AiChartMetric == Idx ? &Surfaces().Primary : &Surfaces().Ghost; })
+                        .HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(FMargin(10.0f, 4.0f))
+                        [
+                            SNew(STextBlock).Text(FText::FromString(Label)).Font(FontBold(12.5f))
+                            .ColorAndOpacity_Lambda([this, Idx]() -> FSlateColor { return AiChartMetric == Idx ? Ink : Soft; })
+                        ]
+                    ];
+            };
+            const auto TrafficBtn = [this](const TCHAR* Name, int32 Val)
+            {
+                return SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                    .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy() && AiScenarioSupportsTraffic(); })
+                    .OnClicked_Lambda([this, Val]() { AiTrainingTraffic = Val; return FReply::Handled(); })
+                    [
+                        SNew(SBorder)
+                        .BorderImage_Lambda([this, Val]()
+                        {
+                            const int32 Eff = AiScenarioSupportsTraffic() ? AiTrainingTraffic : 0;
+                            return Eff == Val ? &Surfaces().Primary : &Surfaces().Ghost;
+                        })
+                        .HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(FMargin(4.0f, 7.0f))
+                        [
+                            SNew(STextBlock).Text(FText::FromString(Name)).Font(FontBold(13.0f))
+                            .ColorAndOpacity_Lambda([this, Val]() -> FSlateColor
+                            {
+                                const int32 Eff = AiScenarioSupportsTraffic() ? AiTrainingTraffic : 0;
+                                return Eff == Val ? Ink : (AiScenarioSupportsTraffic() ? White : DarkLocked);
+                            })
+                        ]
+                    ];
+            };
+            const auto RadarChip = [this](const TCHAR* Label, int32 Idx)
+            {
+                return SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight()
+                    [
+                        SNew(SHorizontalBox)
+                        + SHorizontalBox::Slot().FillWidth(1.0f)
+                        [ SNew(STextBlock).Text(FText::FromString(Label)).Font(FontRegular(11.5f)).ColorAndOpacity(DarkSub) ]
+                        + SHorizontalBox::Slot().AutoWidth()
+                        [
+                            SNew(STextBlock).Font(FontBold(11.5f)).ColorAndOpacity(White)
+                            .Text_Lambda([this, Idx]() { return FText::FromString(FString::Printf(TEXT("%d"), GM.IsValid() ? GM->AiRadar[Idx] : 0)); })
+                        ]
+                    ]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 2.0f, 0.0f, 0.0f)
+                    [
+                        SNew(SBox).HeightOverride(4.5f)
+                        [
+                            SNew(SProgressBar).Style(&AtelierBarStyle())
+                            .FillColorAndOpacity(FLinearColor::FromSRGBColor(FColor(88, 222, 209)))
+                            .Percent_Lambda([this, Idx]() -> TOptional<float>
+                            { return GM.IsValid() ? FMath::Clamp(GM->AiRadar[Idx] / 100.0f, 0.0f, 1.0f) : 0.0f; })
+                        ]
+                    ];
+            };
+
+            return SNew(SOverlay)
+                .Visibility_Lambda([this]()
+                {
+                    return GM.IsValid() && GM->RacePhaseCode == 0 && GM->CurrentScreen == EAtelierScreen::AiTraining
+                        ? EVisibility::Visible : EVisibility::Collapsed;
+                })
+                + SOverlay::Slot()
+                [ SNew(SBorder).BorderImage(WhiteBox()).BorderBackgroundColor(FLinearColor(0.005f, 0.008f, 0.012f, 0.78f)) ]
+                + SOverlay::Slot().HAlign(HAlign_Fill).VAlign(VAlign_Fill).Padding(26.0f, 18.0f)
+                [
+                    SNew(SScaleBox).Stretch(EStretch::ScaleToFit)
+                    [
+                        SNew(SBox).WidthOverride(1240.0f).HeightOverride(680.0f)
+                        [
+                            SNew(SBorder).BorderImage(WhiteBox())
+                            .BorderBackgroundColor(FLinearColor::FromSRGBColor(FColor(21, 25, 31)))
+                            .Padding(FMargin(22.0f, 14.0f))
+                            [
+                                SNew(SVerticalBox)
+                                // 顶栏：主页返回 | 标题 | 当前车手与执照 | 当前车辆与底盘控制器
+                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                [
+                                    SNew(SHorizontalBox)
+                                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 16.0f, 0.0f)
+                                    [ MakeTopNavTab(TEXT("‹ 主页"), false, [this]() { if (GM.IsValid()) GM->NavigateTo(EAtelierScreen::Home); }) ]
+                                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 18.0f, 0.0f)
+                                    [ Header(TEXT("AI 训练工坊"), 26.0f) ]
+                                    + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                                    [
+                                        SNew(STextBlock)
+                                        .Text_Lambda([this]()
+                                        {
+                                            if (!GM.IsValid()) return FText::GetEmpty();
+                                            return FText::FromString(FString::Printf(
+                                                TEXT("当前车手：%s  Gen %d  |  执照：%s (%.0f分)"),
+                                                *GM->AiTrainingDriverName, GM->AiTrainingGeneration,
+                                                *GM->AiTrainingLicenseTier, GM->AiTrainingLicenseScore));
+                                        })
+                                        .Font(FontBold(14.5f)).ColorAndOpacity(Amber)
+                                    ]
+                                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                                    [
+                                        SNew(STextBlock)
+                                        .Text_Lambda([this]()
+                                        {
+                                            if (!GM.IsValid()) return FText::GetEmpty();
+                                            return FText::FromString(FString::Printf(TEXT("%s  |  %s"),
+                                                *GM->ActiveCarName, *GM->VehicleControllerMode));
+                                        })
+                                        .Font(FontRegular(14.5f)).ColorAndOpacity(Soft)
+                                    ]
+                                ]
+                                + SVerticalBox::Slot().AutoHeight()[ Rule() ]
+                                + SVerticalBox::Slot().FillHeight(1.0f).Padding(0.0f, 12.0f, 0.0f, 0.0f)
+                                [
+                                    SNew(SHorizontalBox)
+                                    // 左栏 (39%)：三页签显性调参控制台 + 底部主按钮
+                                    + SHorizontalBox::Slot().FillWidth(0.39f).Padding(0.0f, 0.0f, 18.0f, 0.0f)
+                                    [
+                                        SNew(SVerticalBox)
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                        [
+                                            SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ StudioTabBtn(TEXT("1 场景课程"), 0) ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ StudioTabBtn(TEXT("2 奖励示教"), 1) ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f)[ StudioTabBtn(TEXT("3 算法车手"), 2) ]
+                                        ]
+                                        + SVerticalBox::Slot().FillHeight(1.0f)
+                                        [
+                                            SNew(SWidgetSwitcher)
+                                            .WidgetIndex_Lambda([this]() { return AiStudioTab; })
+                                            // Tab 0：场景与物理工况
+                                            + SWidgetSwitcher::Slot()
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("训练场景（全地图与对抗险情）"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 4.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("暮金高速"), AiScenarioId, TEXT("expressway-amber")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("晴晨高速"), AiScenarioId, TEXT("expressway-morning")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)[ MakeStrChoiceBtn(TEXT("沿海 S 弯"), AiScenarioId, TEXT("coast-club")) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("山脊急弯"), AiScenarioId, TEXT("ridge-club")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("环岛赛道"), AiScenarioId, TEXT("coastal-loop")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)[ MakeStrChoiceBtn(TEXT("突发险情"), AiScenarioId, TEXT("adversarial-amber")) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                                [
+                                                    SNew(STextBlock).Text_Lambda([this]() { return FText::FromString(AiScenarioDesc()); })
+                                                    .Font(FontRegular(12.0f)).ColorAndOpacity(FLinearColor(0.68f, 0.80f, 0.88f))
+                                                    .AutoWrapText(true)
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("路面附着与横风"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("干爽 μ1.0"), AiSurfaceId, TEXT("dry")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("湿滑 μ0.68"), AiSurfaceId, TEXT("wet")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)[ MakeStrChoiceBtn(TEXT("暴雨 μ0.45"), AiSurfaceId, TEXT("storm")) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("车流密度"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ TrafficBtn(TEXT("无车"), 0) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ TrafficBtn(TEXT("6 辆"), 6) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ TrafficBtn(TEXT("12 辆"), 12) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)[ TrafficBtn(TEXT("18 辆"), 18) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                                [ TrainingOptions(TEXT("单轮训练时长"), AiTrainingSeconds, TEXT("30 秒"), 30, TEXT("1 分钟"), 60, TEXT("3 分钟"), 180) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("起点与课程模式"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("续训当前"), AiInitMode, TEXT("continue")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("从零进化"), AiInitMode, TEXT("scratch")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)[ MakeStrChoiceBtn(TEXT("预训练基线"), AiInitMode, TEXT("pretrained")) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight()
+                                                [
+                                                    SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                                    .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                                                    .OnClicked_Lambda([this]() { bAiCurriculum = !bAiCurriculum; return FReply::Handled(); })
+                                                    [
+                                                        SNew(SBorder)
+                                                        .BorderImage_Lambda([this]() { return bAiCurriculum ? &Surfaces().Primary : &Surfaces().Ghost; })
+                                                        .HAlign(HAlign_Center).Padding(FMargin(6.0f, 7.0f))
+                                                        [
+                                                            SNew(STextBlock).Font(FontBold(13.0f))
+                                                            .Text_Lambda([this]() { return FText::FromString(bAiCurriculum ? TEXT("自动科目晋级：已开启（科目一至科目五）") : TEXT("自动科目晋级：关闭（单图专训）")); })
+                                                            .ColorAndOpacity_Lambda([this]() -> FSlateColor { return bAiCurriculum ? Ink : White; })
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                            // Tab 1：奖励塑形与人机示教
+                                            + SWidgetSwitcher::Slot()
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("驾驶风格预设"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 12.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                                                    [ MakeStrChoiceBtn(TEXT("均衡"), AiRewardPreset, TEXT("balanced"), [this]() { ApplyRewardPreset(TEXT("balanced")); }) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                                                    [ MakeStrChoiceBtn(TEXT("稳健"), AiRewardPreset, TEXT("cautious"), [this]() { ApplyRewardPreset(TEXT("cautious")); }) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                                                    [ MakeStrChoiceBtn(TEXT("刷圈"), AiRewardPreset, TEXT("racer"), [this]() { ApplyRewardPreset(TEXT("racer")); }) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)
+                                                    [ MakeStrChoiceBtn(TEXT("穿插"), AiRewardPreset, TEXT("weaver"), [this]() { ApplyRewardPreset(TEXT("weaver")); }) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("奖励函数塑形权重（实时影响 AI 性格）"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)[ MakeRewardSliderRow(TEXT("速度渴望"), 0, 0.2f, 2.0f) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)[ MakeRewardSliderRow(TEXT("安全洁癖"), 1, 0.2f, 2.5f) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)[ MakeRewardSliderRow(TEXT("车道纪律"), 2, 0.0f, 2.0f) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)[ MakeRewardSliderRow(TEXT("舒适平顺"), 3, 0.0f, 2.0f) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 14.0f)[ MakeRewardSliderRow(TEXT("超车激励"), 4, 0.0f, 2.0f) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)[ Rule() ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                                                [
+                                                    SNew(STextBlock)
+                                                    .Text_Lambda([this]()
+                                                    {
+                                                        const int32 D = GM.IsValid() ? GM->AiTrainingDemoCount : 0;
+                                                        const int32 G = GM.IsValid() ? GM->AiTrainingDaggerCount : 0;
+                                                        return FText::FromString(FString::Printf(TEXT("人机共训样本库：示范 %d 帧  /  救车纠错 %d 帧"), D, G));
+                                                    })
+                                                    .Font(FontBold(13.0f)).ColorAndOpacity(White)
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                                                [
+                                                    SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                                    .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                                                    .OnClicked_Lambda([this]() { bAiUseDemos = !bAiUseDemos; return FReply::Handled(); })
+                                                    [
+                                                        SNew(SBorder)
+                                                        .BorderImage_Lambda([this]() { return bAiUseDemos ? &Surfaces().Primary : &Surfaces().Ghost; })
+                                                        .HAlign(HAlign_Center).Padding(FMargin(6.0f, 7.0f))
+                                                        [
+                                                            SNew(STextBlock).Font(FontBold(13.0f))
+                                                            .Text_Lambda([this]() { return FText::FromString(bAiUseDemos ? TEXT("训练前先模仿人工示范（BC 热启动）：开启") : TEXT("训练前先模仿人工示范（BC 热启动）：关闭")); })
+                                                            .ColorAndOpacity_Lambda([this]() -> FSlateColor { return bAiUseDemos ? Ink : White; })
+                                                        ]
+                                                    ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight()
+                                                [
+                                                    SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                                    .IsEnabled_Lambda([this]()
+                                                    {
+                                                        return GM.IsValid() && !GM->IsAiTrainingBusy()
+                                                            && (GM->AiTrainingDemoCount + GM->AiTrainingDaggerCount) > 0;
+                                                    })
+                                                    .OnClicked_Lambda([this]()
+                                                    {
+                                                        if (GM.IsValid()) GM->SendSimpleCommand(TEXT("clear_ai_demos"));
+                                                        return FReply::Handled();
+                                                    })
+                                                    [
+                                                        SNew(SBorder).BorderImage(&Surfaces().Ghost).HAlign(HAlign_Center).Padding(FMargin(6.0f, 6.0f))
+                                                        [ SNew(STextBlock).Text(FText::FromString(TEXT("清空样本库"))).Font(FontRegular(12.5f)).ColorAndOpacity(DarkSub) ]
+                                                    ]
+                                                ]
+                                            ]
+                                            // Tab 2：算法超参与 AI 车手名册
+                                            + SWidgetSwitcher::Slot()
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                                                [ SNew(STextBlock).Text(FText::FromString(TEXT("强化学习算法"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)[ MakeStrChoiceBtn(TEXT("PPO 策略梯度"), AiAlgo, TEXT("ppo")) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)[ MakeStrChoiceBtn(TEXT("ES 演化策略"), AiAlgo, TEXT("es")) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                                                [ TrainingOptions(TEXT("神经网络规模（隐藏层宽度）"), AiHiddenDim, TEXT("32 轻量"), 32, TEXT("64 标准"), 64, TEXT("128 深脑"), 128) ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+                                                    [ TrainingOptions(TEXT("学习率"), AiTrainingRate, TEXT("低"), 0, TEXT("中"), 1, TEXT("高"), 2) ]
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f)
+                                                    [ TrainingOptions(TEXT("探索强度"), AiTrainingExplore, TEXT("稳"), 0, TEXT("中"), 1, TEXT("狂"), 2) ]
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 2.0f, 0.0f, 5.0f)
+                                                [
+                                                    SNew(SHorizontalBox)
+                                                    + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("AI 车手名册（点击切换）"))).Font(FontBold(13.5f)).ColorAndOpacity(White) ]
+                                                    + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                                                    [
+                                                        SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                                        .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                                                        .OnClicked_Lambda([this]() { if (GM.IsValid()) GM->SendSimpleCommand(TEXT("clone_ai_driver")); return FReply::Handled(); })
+                                                        [
+                                                            SNew(SBorder).BorderImage(&Surfaces().Ghost).Padding(FMargin(8.0f, 4.0f))
+                                                            [ SNew(STextBlock).Text(FText::FromString(TEXT("克隆分支"))).Font(FontBold(12.0f)).ColorAndOpacity(Amber) ]
+                                                        ]
+                                                    ]
+                                                    + SHorizontalBox::Slot().AutoWidth()
+                                                    [
+                                                        SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                                        .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                                                        .OnClicked_Lambda([this]() { if (GM.IsValid()) GM->SendSimpleCommand(TEXT("export_ai_driver")); return FReply::Handled(); })
+                                                        [
+                                                            SNew(SBorder).BorderImage(&Surfaces().Ghost).Padding(FMargin(8.0f, 4.0f))
+                                                            [ SNew(STextBlock).Text(FText::FromString(TEXT("导出权重"))).Font(FontRegular(12.0f)).ColorAndOpacity(White) ]
+                                                        ]
+                                                    ]
+                                                ]
+                                                + SVerticalBox::Slot().FillHeight(1.0f)
+                                                [
+                                                    SNew(SScrollBox)
+                                                    + SScrollBox::Slot()[ SAssignNew(AiRosterBox, SVerticalBox) ]
+                                                ]
+                                            ]
+                                        ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 10.0f, 0.0f, 0.0f)
+                                        [
+                                            MakeAtelierButton(TAttribute<FText>::CreateLambda([this]()
+                                            {
+                                                return FText::FromString(GM.IsValid() && GM->IsAiTrainingBusy() ? TEXT("停止训练") : TEXT("开始训练"));
+                                            }), true, [this]()
+                                            {
+                                                if (!GM.IsValid()) return FReply::Handled();
+                                                if (GM->IsAiTrainingBusy())
+                                                {
+                                                    GM->SendSimpleCommand(TEXT("stop_ai_training"));
+                                                }
+                                                else
+                                                {
+                                                    const int32 EffTraffic = AiScenarioSupportsTraffic() ? AiTrainingTraffic : 0;
+                                                    const FString Json = FString::Printf(
+                                                        TEXT("{\"op\":\"start_ai_training\",\"duration\":%d,\"traffic\":%d,\"rate\":%d,\"explore\":%d,\"hidden_dim\":%d,\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"algo\":\"%s\",\"init_mode\":\"%s\",\"curriculum\":%s,\"use_demos\":%s,\"reward_preset\":\"%s\",\"reward_weights\":{\"speed_weight\":%.3f,\"safety_weight\":%.3f,\"lane_weight\":%.3f,\"smooth_weight\":%.3f,\"overtake_weight\":%.3f}}"),
+                                                        AiTrainingSeconds, EffTraffic, AiTrainingRate, AiTrainingExplore, AiHiddenDim,
+                                                        *AiScenarioId, *AiSurfaceId, *AiAlgo, *AiInitMode,
+                                                        bAiCurriculum ? TEXT("true") : TEXT("false"),
+                                                        bAiUseDemos ? TEXT("true") : TEXT("false"),
+                                                        *AiRewardPreset,
+                                                        AiRewardWeights[0], AiRewardWeights[1], AiRewardWeights[2], AiRewardWeights[3], AiRewardWeights[4]);
+                                                    GM->SendJsonCommand(Json);
+                                                }
+                                                return FReply::Handled();
+                                            }, TEXT(""), 46.0f, TAttribute<bool>::CreateLambda([this]()
+                                            { return GM.IsValid() && GM->bBridgeConnected && GM->AiTrainingStatus != TEXT("stopping"); }))
+                                        ]
+                                    ]
+                                    + SHorizontalBox::Slot().AutoWidth()
+                                    [
+                                        SNew(SBox).WidthOverride(1.0f)
+                                        [ SNew(SBorder).BorderImage(WhiteBox()).BorderBackgroundColor(CarbonEdge) ]
+                                    ]
+                                    // 右栏 (61%)：实时演化遥测、失败归因、五维能力与五大实战出口
+                                    + SHorizontalBox::Slot().FillWidth(0.61f).Padding(18.0f, 0.0f, 0.0f, 0.0f)
+                                    [
+                                        SNew(SVerticalBox)
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                                        [
+                                            SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                                            [
+                                                SNew(STextBlock).Text_Lambda([this]() { return TrainingStatusText(); })
+                                                .Font(FontBold(17.5f)).ColorAndOpacity(White)
+                                            ]
+                                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                                            [
+                                                SNew(STextBlock)
+                                                .Text_Lambda([this]()
+                                                {
+                                                    if (!GM.IsValid()) return FText::GetEmpty();
+                                                    const FString Stage = GM->AiTrainingCurriculumLabel.IsEmpty()
+                                                        ? FString::Printf(TEXT("%s / %s"), *GM->AiTrainingScenarioName, *GM->AiTrainingSurfaceName)
+                                                        : GM->AiTrainingCurriculumLabel;
+                                                    return FText::FromString(FString::Printf(
+                                                        TEXT("%s  |  %d 步/秒  (%.1fk 步)"),
+                                                        *Stage, GM->AiTrainingStepsPerSec, GM->AiTrainingTotalSteps / 1000.0f));
+                                                })
+                                                .Font(FontRegular(13.0f)).ColorAndOpacity(FLinearColor(0.68f, 0.88f, 0.94f))
+                                            ]
+                                        ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                                        [
+                                            SNew(SBox).HeightOverride(6.5f)
+                                            [
+                                                SNew(SProgressBar).Style(&AtelierBarStyle()).FillColorAndOpacity(Amber)
+                                                .Percent_Lambda([this]() -> TOptional<float>
+                                                {
+                                                    return GM.IsValid() && GM->AiTrainingDuration > 0
+                                                        ? float(GM->AiTrainingElapsed) / GM->AiTrainingDuration : 0.0f;
+                                                })
+                                            ]
+                                        ]
+                                        // 图表指标切换
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                                        [
+                                            SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 5.0f, 0.0f)[ MetricTabBtn(TEXT("里程 m"), 0) ]
+                                            + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 5.0f, 0.0f)[ MetricTabBtn(TEXT("均速 km/h"), 1) ]
+                                            + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 5.0f, 0.0f)[ MetricTabBtn(TEXT("零撞率 %"), 2) ]
+                                            + SHorizontalBox::Slot().AutoWidth()[ MetricTabBtn(TEXT("综合奖励"), 3) ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).HAlign(HAlign_Right).VAlign(VAlign_Center)
+                                            [
+                                                SNew(STextBlock)
+                                                .Text_Lambda([this]()
+                                                { return FText::FromString(FString::Printf(TEXT("实线本轮 | 虚线起始 | 已评估 %d 次"), GM.IsValid() ? GM->AiTrainingUpdates : 0)); })
+                                                .Font(FontRegular(12.0f)).ColorAndOpacity(DarkSub)
+                                            ]
+                                        ]
+                                        + SVerticalBox::Slot().FillHeight(1.0f).Padding(0.0f, 2.0f, 0.0f, 8.0f)
+                                        [
+                                            SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)[ Axis(1.0f) ]
+                                                + SVerticalBox::Slot().FillHeight(1.0f).HAlign(HAlign_Right).VAlign(VAlign_Center)[ Axis(0.5f) ]
+                                                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)[ Axis(0.0f) ]
+                                            ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f)
+                                            [
+                                                SNew(SAiTrainingChart).GameMode(GM)
+                                                .MetricIndex_Lambda([this]() { return AiChartMetric; })
+                                            ]
+                                        ]
+                                        // 失败归因 + 智能诊断建议
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                                        [
+                                            SNew(SBorder).BorderImage(WhiteBox())
+                                            .BorderBackgroundColor(FLinearColor::FromSRGBColor(FColor(28, 34, 42)))
+                                            .Padding(FMargin(12.0f, 8.0f))
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 4.0f)
+                                                [
+                                                    SNew(STextBlock)
+                                                    .Text_Lambda([this]()
+                                                    {
+                                                        if (!GM.IsValid()) return FText::GetEmpty();
+                                                        const int32 Total = GM->AiFailCollision + GM->AiFailOffroad + GM->AiFailStalled + GM->AiFailFinished + GM->AiFailTimeLimit;
+                                                        if (Total <= 0) return FText::FromString(TEXT("回合归因统计：等待采样中"));
+                                                        return FText::FromString(FString::Printf(
+                                                            TEXT("回合归因（%d 回合）：碰撞 %d  |  冲出 %d  |  停滞 %d  |  安全完成 %d"),
+                                                            Total, GM->AiFailCollision, GM->AiFailOffroad, GM->AiFailStalled,
+                                                            GM->AiFailFinished + GM->AiFailTimeLimit));
+                                                    })
+                                                    .Font(FontBold(12.5f)).ColorAndOpacity(Soft)
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight()
+                                                [
+                                                    SNew(STextBlock)
+                                                    .Text_Lambda([this]()
+                                                    {
+                                                        return FText::FromString(GM.IsValid() && !GM->AiTrainingAdvice.IsEmpty()
+                                                            ? FString::Printf(TEXT("诊断建议：%s"), *GM->AiTrainingAdvice)
+                                                            : TEXT("诊断建议：选择场景与奖励偏好开始训练，支持从零进化与人机共训。"));
+                                                    })
+                                                    .Font(FontRegular(12.5f)).ColorAndOpacity(Amber).AutoWrapText(true)
+                                                ]
+                                            ]
+                                        ]
+                                        // 成绩摘要 + 五维能力雷达条
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                                        [
+                                            SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().FillWidth(0.52f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 12.0f, 0.0f)
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight()
+                                                [
+                                                    SNew(STextBlock).Text_Lambda([this]()
+                                                    {
+                                                        if (!GM.IsValid() || GM->AiTrainingBestM < 0.0)
+                                                            return FText::FromString(TEXT("起始 —  |  最佳 —  |  碰撞 —"));
+                                                        const double Base = GM->AiTrainingBaselineM >= 0.0 ? GM->AiTrainingBaselineM : GM->AiTrainingBestM;
+                                                        return FText::FromString(FString::Printf(TEXT("起始 %.0fm  |  最佳 %.0fm (%+.0f)  |  碰撞 %d"),
+                                                            Base, GM->AiTrainingBestM, GM->AiTrainingBestM - Base, GM->AiTrainingCollisions));
+                                                    }).Font(FontBold(14.5f)).ColorAndOpacity(White)
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
+                                                [
+                                                    SNew(STextBlock).Text_Lambda([this]()
+                                                    {
+                                                        if (!GM.IsValid() || GM->AiTrainingBestSpeedKmh < 0.0)
+                                                            return FText::FromString(TEXT("最佳均速 —  |  超车 —"));
+                                                        return FText::FromString(FString::Printf(TEXT("均速 %.1f km/h  |  超车 %d 次  |  安全 %.0f%%"),
+                                                            GM->AiTrainingBestSpeedKmh, GM->AiTrainingOvertakes,
+                                                            GM->AiTrainingBestSafetyPct >= 0.0 ? GM->AiTrainingBestSafetyPct : 0.0));
+                                                    }).Font(FontRegular(13.0f)).ColorAndOpacity(Soft)
+                                                ]
+                                            ]
+                                            + SHorizontalBox::Slot().FillWidth(0.48f).VAlign(VAlign_Center)
+                                            [
+                                                SNew(SHorizontalBox)
+                                                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)[ RadarChip(TEXT("速度"), 0) ]
+                                                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)[ RadarChip(TEXT("安全"), 1) ]
+                                                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)[ RadarChip(TEXT("平顺"), 2) ]
+                                                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)[ RadarChip(TEXT("超车"), 3) ]
+                                                + SHorizontalBox::Slot().FillWidth(1.0f)[ RadarChip(TEXT("湿滑"), 4) ]
+                                            ]
+                                        ]
+                                        + SVerticalBox::Slot().AutoHeight()[ Rule() ]
+                                        // 反馈提示 + 五大实战/科研动作按钮
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 8.0f, 0.0f, 6.0f)
+                                        [
+                                            SNew(STextBlock).Text_Lambda([this]()
+                                            { return FText::FromString(GM.IsValid() ? GM->AiTrainingResult : FString()); })
+                                            .Font(FontRegular(13.0f)).ColorAndOpacity(FLinearColor(0.95f, 0.84f, 0.56f))
+                                        ]
+                                        + SVerticalBox::Slot().AutoHeight()
+                                        [
+                                            SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().FillWidth(1.2f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+                                            [
+                                                MakeAtelierButton(FText::FromString(TEXT("试跑最佳")), true, [this]()
+                                                {
+                                                    if (GM.IsValid()) GM->LaunchAiTrialOnScenario(AiScenarioId, AiSurfaceId);
+                                                    return FReply::Handled();
+                                                }, TEXT(""), 40.0f, TAttribute<bool>::CreateLambda([this]()
+                                                { return GM.IsValid() && GM->AiTrainingBestM >= 0.0 && !GM->IsAiTrainingBusy(); }))
+                                            ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+                                            [
+                                                MakeAtelierButton(FText::FromString(TEXT("录制示范")), false, [this]()
+                                                {
+                                                    if (GM.IsValid()) GM->LaunchAiDemoRecord(AiScenarioId, AiSurfaceId, AiScenarioSupportsTraffic() ? AiTrainingTraffic : 0);
+                                                    return FReply::Handled();
+                                                }, TEXT(""), 40.0f, TAttribute<bool>::CreateLambda([this]()
+                                                { return GM.IsValid() && GM->bBridgeConnected && !GM->IsAiTrainingBusy(); }))
+                                            ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+                                            [
+                                                MakeAtelierButton(FText::FromString(TEXT("消化纠错")), false, [this]()
+                                                {
+                                                    if (GM.IsValid())
+                                                    {
+                                                        GM->SendJsonCommand(FString::Printf(
+                                                            TEXT("{\"op\":\"absorb_dagger\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+                                                            *AiScenarioId, *AiSurfaceId));
+                                                    }
+                                                    return FReply::Handled();
+                                                }, TEXT(""), 40.0f, TAttribute<bool>::CreateLambda([this]()
+                                                {
+                                                    return GM.IsValid() && !GM->IsAiTrainingBusy()
+                                                        && (GM->AiTrainingDemoCount + GM->AiTrainingDaggerCount) >= 8;
+                                                }))
+                                            ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+                                            [
+                                                MakeAtelierButton(FText::FromString(TEXT("执照盲测")), false, [this]()
+                                                {
+                                                    if (GM.IsValid()) GM->SendSimpleCommand(TEXT("run_ai_license"));
+                                                    return FReply::Handled();
+                                                }, TEXT(""), 40.0f, TAttribute<bool>::CreateLambda([this]()
+                                                { return GM.IsValid() && GM->bBridgeConnected && !GM->IsAiTrainingBusy(); }))
+                                            ]
+                                            + SHorizontalBox::Slot().FillWidth(1.0f)
+                                            [
+                                                MakeAtelierButton(FText::FromString(TEXT("试验台报告")), false, [this]()
+                                                {
+                                                    if (GM.IsValid())
+                                                    {
+                                                        GM->SendJsonCommand(FString::Printf(
+                                                            TEXT("{\"op\":\"export_ai_lab_report\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+                                                            *AiScenarioId, *AiSurfaceId, AiScenarioSupportsTraffic() ? AiTrainingTraffic : 0));
+                                                    }
+                                                    return FReply::Handled();
+                                                }, TEXT(""), 40.0f, TAttribute<bool>::CreateLambda([this]()
+                                                { return GM.IsValid() && GM->bBridgeConnected && !GM->IsAiTrainingBusy(); }))
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ];
+        }
 
         TSharedRef<SWidget> MakeTopNavTab(const TCHAR* Label, bool bActive, TFunction<void()> OnClick)
         {
@@ -1742,6 +2879,8 @@ namespace
                                 [ MakeTopNavTab(TEXT("主页"), true, []() {}) ]
                                 + SHorizontalBox::Slot().AutoWidth().Padding(FMargin(20.0f, 0.0f, 0.0f, 0.0f))
                                 [ MakeTopNavTab(TEXT("海岸车库"), false, [this]() { if (GM.IsValid()) GM->OpenGarageFrom(EAtelierScreen::Home); }) ]
+                                + SHorizontalBox::Slot().AutoWidth().Padding(FMargin(12.0f, 0.0f, 0.0f, 0.0f))
+                                [ MakeTopNavTab(TEXT("AI 训练"), false, [this]() { if (GM.IsValid()) GM->OpenAiTraining(); }) ]
                                 + SHorizontalBox::Slot().AutoWidth().Padding(FMargin(20.0f, 0.0f, 0.0f, 0.0f))
                                 [ MakeTopNavTab(TEXT("系统设置"), false, [this]()
                                 {
@@ -3188,13 +4327,33 @@ namespace
                         ]
                         + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(FMargin(24.0f, 118.0f, 0.0f, 0.0f))
                         [
-                            SNew(SBox).WidthOverride(152.0f)
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot().AutoWidth().Padding(FMargin(0.0f, 0.0f, 8.0f, 0.0f))
                             [
-                                MakeAtelierButtonText(TEXT("↺  重置视角"), false, [this]()
-                                {
-                                    if (GM.IsValid()) GM->ResetGarageCamera();
-                                    return FReply::Handled();
-                                }, TEXT(""), 40.0f)
+                                SNew(SBox).WidthOverride(152.0f)
+                                [
+                                    MakeAtelierButtonText(TEXT("↺  重置视角"), false, [this]()
+                                    {
+                                        if (GM.IsValid()) GM->ResetGarageCamera();
+                                        return FReply::Handled();
+                                    }, TEXT(""), 40.0f)
+                                ]
+                            ]
+                            + SHorizontalBox::Slot().AutoWidth()
+                            [
+                                SNew(SBox).WidthOverride(152.0f)
+                                [
+                                    MakeAtelierButton(
+                                        FText::FromString(TEXT("重载工程车")), false, [this]()
+                                        {
+                                            if (GM.IsValid()) GM->SendSimpleCommand(TEXT("reload_workspace_vehicle"));
+                                            return FReply::Handled();
+                                        }, TEXT(""), 40.0f,
+                                        TAttribute<bool>::CreateLambda([this]()
+                                        {
+                                            return GM.IsValid() && !GM->bLaunchingRun && !GM->bLevelTransitioning;
+                                        }))
+                                ]
                             ]
                         ]
                         + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(FMargin(24.0f, 0.0f, 0.0f, 18.0f))
@@ -5317,8 +6476,82 @@ namespace
                 AddToggleSettingRow(TEXT("速度显示单位"), TEXT("仪表盘与 HUD 车速单位"),
                     [this]() { return (GM.IsValid() && GM->bUseMph) ? TEXT("mph（英里/时）") : TEXT("km/h（公里/时）"); },
                     TEXT("切换右下角速度表的显示单位。"),
-                    TEXT("默认：km/h  ·  立即生效"),
+                    TEXT("默认：km/h  |  立即生效"),
                     [this]() { if (GM.IsValid()) { GM->bUseMph = !GM->bUseMph; GM->SendSimpleCommand(TEXT("toggle_unit")); } });
+            }
+
+            // 11. AI 车手名册动态重建（仅名册或激活车手变更时刷新）
+            if (AiRosterBox.IsValid())
+            {
+                FString RosterKey = GM->AiTrainingDriverId + TEXT("|");
+                for (const FAiDriverItem& D : GM->AiRoster)
+                {
+                    RosterKey += FString::Printf(TEXT("%s:%d:%.0f:%s;"), *D.DriverId, D.Generation, D.BestDistanceM, *D.LicenseTier);
+                }
+                if (RosterKey != CachedAiRosterKey)
+                {
+                    CachedAiRosterKey = RosterKey;
+                    AiRosterBox->ClearChildren();
+                    for (const FAiDriverItem& D : GM->AiRoster)
+                    {
+                        const FString Did = D.DriverId;
+                        const bool bActive = (Did == GM->AiTrainingDriverId);
+                        AiRosterBox->AddSlot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                        [
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot().FillWidth(1.0f)
+                            [
+                                SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy(); })
+                                .OnClicked_Lambda([this, Did]()
+                                {
+                                    if (GM.IsValid())
+                                    {
+                                        GM->SendJsonCommand(FString::Printf(TEXT("{\"op\":\"select_ai_driver\",\"driver_id\":\"%s\"}"), *Did));
+                                    }
+                                    return FReply::Handled();
+                                })
+                                [
+                                    SNew(SBorder)
+                                    .BorderImage(bActive ? &Surfaces().CardActive : &Surfaces().CardIdle)
+                                    .Padding(FMargin(10.0f, 6.0f))
+                                    [
+                                        SNew(SHorizontalBox)
+                                        + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                                        [
+                                            SNew(STextBlock)
+                                            .Text(FText::FromString(FString::Printf(TEXT("%s  Gen %d  [%s]"), *D.Name, D.Generation, *D.LicenseTier)))
+                                            .Font(FontBold(12.5f)).ColorAndOpacity(bActive ? Amber : White)
+                                        ]
+                                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                                        [
+                                            SNew(STextBlock)
+                                            .Text(FText::FromString(FString::Printf(TEXT("%.0fm"), D.BestDistanceM)))
+                                            .Font(FontRegular(12.0f)).ColorAndOpacity(Soft)
+                                        ]
+                                    ]
+                                ]
+                            ]
+                            + SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f, 0.0f, 0.0f)
+                            [
+                                SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(FMargin(0.0f))
+                                .IsEnabled_Lambda([this]() { return GM.IsValid() && !GM->IsAiTrainingBusy() && GM->AiRoster.Num() > 1; })
+                                .OnClicked_Lambda([this, Did]()
+                                {
+                                    if (GM.IsValid())
+                                    {
+                                        GM->SendJsonCommand(FString::Printf(TEXT("{\"op\":\"delete_ai_driver\",\"driver_id\":\"%s\"}"), *Did));
+                                    }
+                                    return FReply::Handled();
+                                })
+                                [
+                                    SNew(SBorder).BorderImage(&Surfaces().Ghost).VAlign(VAlign_Center).Padding(FMargin(8.0f, 6.0f))
+                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("删"))).Font(FontRegular(12.0f)).ColorAndOpacity(DarkSub) ]
+                                ]
+                            ]
+                        ];
+                    }
+                }
             }
         }
     };

@@ -135,19 +135,23 @@ class Session:
 
         self.controller_profile = validate_controller_profile(profile)
 
-    def _create_simulation(self, seed, *, track, road_shape, traffic_count=None, traffic_span=540):
+    def _create_simulation(self, seed, *, track, road_shape, traffic_count=None, traffic_span=540,
+                           asphalt_mu=1.0, wind=(0.0, 0.0, 0.0), traffic_scenario=0, traffic_intensity=0.0):
         if self.physics_backend == "fast_cpp":
             from game_fast_backend import FastGameSimulation
 
             return FastGameSimulation(
-                seed, track=track, traffic_count=traffic_count,
+                seed, track=track, wind=wind, traffic_count=traffic_count,
                 road_shape=road_shape, traffic_span=traffic_span,
                 config=self.vehicle_config, input_config=self.driving_mode.input_config,
                 physics_workers=0,
                 controller_profile=self.controller_profile,
+                asphalt_mu=asphalt_mu,
+                traffic_scenario=traffic_scenario,
+                traffic_intensity=traffic_intensity,
             )
         return Simulation(
-            seed, track=track, traffic_count=traffic_count,
+            seed, track=track, wind=wind, traffic_count=traffic_count,
             road_shape=road_shape, traffic_span=traffic_span,
             config=self.vehicle_config, input_config=self.driving_mode.input_config,
             physics_workers=self.physics_worker_count(),
@@ -216,7 +220,8 @@ class Session:
             self.abs_enabled, self.tcs_enabled, enabled, base_config=self.base_vehicle_config)
 
     def start(self, seed=None, *, countdown=True, mode=None, track=None, settle_initial=False, career_event_id=None,
-              challenge_spec=None, build=None, sector_chase=False, practice_sector=None, traffic_count=None):
+              challenge_spec=None, build=None, sector_chase=False, practice_sector=None, traffic_count=None,
+              asphalt_mu=1.0, wind=(0.0, 0.0, 0.0), traffic_scenario=0, traffic_intensity=0.0):
         self.stop_clock()
         chosen_track = get_track(track) if track is not None else self.track
         chosen_mode = self.mode if mode is None else mode
@@ -305,12 +310,19 @@ class Session:
             self.simulation = self._create_simulation(
                 self.seed, track=track, traffic_count=traffic_count,
                 road_shape=self.road_shape, traffic_span=density.spawn_span,
+                asphalt_mu=asphalt_mu, wind=wind,
+                traffic_scenario=traffic_scenario, traffic_intensity=traffic_intensity,
             )
             self.track = get_track(track)
         else:
             self.simulation.road_shape = self.road_shape
             self.simulation.traffic_count = traffic_count
             self.simulation.traffic_span = density.spawn_span
+            if self.physics_backend == "fast_cpp":
+                self.simulation.asphalt_mu = max(0.25, min(1.3, float(asphalt_mu)))
+                self.simulation.wind = tuple(float(v) for v in wind)
+                self.simulation.traffic_scenario = int(traffic_scenario)
+                self.simulation.traffic_intensity = max(0.0, min(1.0, float(traffic_intensity)))
             self.simulation.reset(self.seed)
         if settle_initial:
             settled = self.simulation.settle_initial(loading_ticks=60 if countdown else None)

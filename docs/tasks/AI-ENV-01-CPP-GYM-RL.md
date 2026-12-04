@@ -1,5 +1,32 @@
 # AI-ENV-01-CPP-GYM-RL 纯 C++20 极速 Gymnasium 环境、RL 训练与 UE5 一键 AI 安全接管
 
+## 2026-12-04 驾驶策略与训练课程
+
+- 基线 `60c0c6d0`。本轮修改集中在规则驾驶、NumPy 训练与评估、UE5 宿主和遥测控制来源。当前为本地工作区改动，宿主已更新到 Shipping 独立版的 `Sim` 目录。
+- 游戏默认 `T` / 手柄 `X/□` 使用规则驾驶，按实际车型与辅助／直接输入配置换算转向。高速接管时继承当前车道，完成一轮变道后再判定下一次。滨海计时圈沿中线行驶，通过近端曲率限速为 S 弯留出转向余量。实验 PPO 可由宿主命令 `set_ai` 显式启用。
+- 遥测导出按 120 Hz 帧记录 `driver.control_segments`，每段包含起始 tick、结束 tick（开区间）及控制来源。混合驾驶记录标为 `mixed`，便于从实驾数据提取纯人工或纯 AI 片段。
+- 训练依次覆盖空路弯道、6 车跟车、12 车超车和 18 车坡道。规则示范、DAgger 在线纠偏和 PPO 共用同一物理底座。PPO 以原始采样动作计算概率，经环境执行动作裁剪。时间上限和采样批次结尾保留后继价值估计，优势递推在回合边界停止。[PPO 原论文](https://arxiv.org/abs/1707.06347) · [Gymnasium 时间上限说明](https://gymnasium.farama.org/tutorials/gymnasium_basics/handling_time_limits/)
+- 训练种子 0–99、留出验证 100–119、未见测试 200–249。训练中原子保存当前最佳验证权重，默认输出至日志目录。评估按场景给出完赛、碰撞、驶离路面与求解诊断，包含异车型测试和权重 SHA-256。 `--require-gate` 在任一测试关卡或车型未达到规则基线时返回状态码 2。
+
+### 运行
+
+```powershell
+.\.venv\Scripts\python.exe tools/ai/train_highway_rl.py --out logs/ai-training/new-run/policy.npz
+.\.venv\Scripts\python.exe tools/ai/eval_highway_ai.py --split unseen --count 10 --weights logs/ai-training/new-run/policy.npz --reference assets/game/ai/highway-ppo-v1.npz --require-gate --output logs/ai-training/new-run/unseen
+```
+
+已有权重可以用 `--warm-start` 开始下一轮训练。该入口读取策略与归一化参数，并重新初始化优化器。只做 PPO 微调可另加 `--bc-epochs 0 --dagger-rounds 0`。本轮使用纯 NumPy 训练，已移除原先没有实际调用 SB3 的命令行选项，SAC 待实现。
+
+### 证据
+
+- 未见种子 200–209，每关 5 km。规则策略四关均 10/10 完赛、各 0 碰撞。课程训练候选依次完成 10/10、6/10、7/10、2/10。旧权重继续微调的候选依次完成 10/10、8/10、8/10、3/10，12 车关比旧 PPO 多完赛 1 次，18 车关仍发生 3 次碰撞。两套候选均未达到规则基线门槛。权重与报告分别位于 `logs/ai-training/curriculum-2026-12-04/` 和 `logs/ai-training/warm-start-2026-12-04/`，游戏默认使用规则策略。
+- 滨海同一 S 弯复现 4 次护栏碰撞。修复后，Game Tuned、GR86 和 WRX STI 在两种输入模式共 6 次 C++20 完整圈均为 0 碰撞、0 紧急阻尼。Shipping 的 8 图隔离校验通过，包内在滨海计时圈及高速 18 车两种输入模式下回归了 42–45 秒连续驾驶与刹车接管，均为 0 碰撞、0 紧急阻尼，见 `logs/ai-training/packaged-runtime-2026-12-04/ai-final-smoke.json`。
+- 相关文件通过 Ruff。官方 T0 的全库 Ruff 有 8 项既有问题，按原入口停止。独立定向执行 AI、UE5 宿主与 C++ 游戏后端回归共 119 项通过，试验台遥测读回 2 项通过，0/17/23 三种子各 1,200 步启动通过。Windows 受限环境的 UDP 回环失败已在本机回环授权下复检通过。驾驶体验仍待用户在独立版确认。
+
+## 初版底座与验收记录
+
+2026-12-04 补充修复。滨海计时圈第一次启用 AI 时即关闭当局成绩写入，人工接管后继续保持该限制。新一局恢复人工成绩记录。生涯道路提供航向查询，Shipping 窗口已验证「沿海冲刺」可以开启 AI 并推进。历史人工成绩及分段文件保留原样，旧版本已混入的记录缺少可用于区分来源的标记。
+
 1. **状态**：`in_progress`（自动化环境、Rule/PPO 训练与未见评估、UE5 一键 AI 接管与独立版打包已全部通过验收；待用户实机体验签收）
 2. **基线 commit**：`9ce29d5c`（`BRIDGE-UE5-01` 收口基线）
 3. **所属阶段 / 前置**：V3 阶段 M2–M3；前置任务为 [BRIDGE-UE5-01-LAB-LOOP](BRIDGE-UE5-01-LAB-LOOP.md)（以便复用 M1 遥测回灌完成三方复盘）

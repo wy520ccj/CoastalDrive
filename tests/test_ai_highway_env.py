@@ -17,9 +17,66 @@ from ai import (
     extract_observation_from_snapshot,
     save_mlp_weights,
 )
+from ai.highway_env import action_to_control
+from ai.observation import extract_observation_from_raw
 from ai.policy_runtime import DEFAULT_AI_WEIGHTS_REL
+from ai.ppo_training import _advantages
+from game_fast_backend import FastGameSimulation
+from vehicle_designs import vehicle_design
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_rollout_advantages_bootstrap_truncation_without_crossing_episode_boundary():
+    rewards = np.array([1.0, 2.0, 3.0, 4.0])
+    values = np.array([0.0, 1.0, 2.0, 3.0])
+    next_values = np.array([1.0, 5.0, 0.0, 6.0])
+    # 第 2 步超时，第 3 步真正终止，最后一步只是采样批次结束。
+    ends = np.array([False, True, True, False])
+    advantage = _advantages(rewards, values, next_values, ends, gamma=0.9, lam=0.5)
+    assert advantage == pytest.approx([1.9 + 0.45 * 5.5, 5.5, 1.0, 6.4])
+
+
+def test_rule_takeover_holds_current_lane_when_road_is_clear():
+    env = CoastalHighwayEnv(mode="track")
+    try:
+        obs, _ = env.reset(seed=100)
+        obs[0] = 0.5
+        obs[12] = 4.2 / 6.75
+        obs[15:23] = 0.0
+        rule = RuleBaselinePolicy()
+        for _ in range(20):
+            action, _ = rule.predict(obs)
+            assert action[0] == pytest.approx(0.0, abs=1e-6)
+        centerline_rule = RuleBaselinePolicy(allow_lane_changes=False)
+        action, _ = centerline_rule.predict(obs)
+        assert action[0] < 0.0
+    finally:
+        env.close()
+
+
+def test_rule_drives_coastal_lap_without_guardrail_contact():
+    config = vehicle_design("gr86-2022-premium-6mt").config
+    sim = FastGameSimulation(seed=0, track="coastal", config=config, traffic_count=0)
+    rule = RuleBaselinePolicy(vehicle_config=config, allow_lane_changes=False)
+    try:
+        previous_s = sim._raw.road_s
+        progress = 0.0
+        for _ in range(1500):
+            obs = extract_observation_from_raw(sim._raw, sim.road)
+            action, _ = rule.predict(obs)
+            sim.step_fast_control(action_to_control(action), substeps=6)
+            state = sim._raw
+            progress += sim.road.delta(state.road_s, previous_s)
+            previous_s = state.road_s
+            assert state.collisions == 0
+            assert state.on_asphalt
+            if progress >= sim.road.length:
+                break
+        assert progress >= sim.road.length
+        assert sim.solver_diagnostics.emergency_damped_count == 0
+    finally:
+        sim.close()
 
 
 def test_gymnasium_api_compliance_and_observation_parity():

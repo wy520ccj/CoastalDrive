@@ -92,6 +92,9 @@ class CareerCourse:
             angle = math.radians(heading)
         return MapPoint(x+lateral*math.cos(angle), y+lateral*math.sin(angle), z, heading, grade)
 
+    def heading_at(self, distance):
+        return self.sample(distance).heading
+
     def project(self, position):
         x, y = position[:2]
         cell = math.floor(x/32), math.floor(y/32)

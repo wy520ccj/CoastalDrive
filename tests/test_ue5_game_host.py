@@ -7,7 +7,7 @@ import socket
 from contextlib import contextmanager
 from dataclasses import replace
 from threading import Thread
-from time import monotonic
+from time import monotonic, perf_counter, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -171,7 +171,7 @@ def test_snapshot_field_order_matches_ue5_reader(open_host):
             | 16 | (32 if p.stability_state.active else 0),
             *bridge.SKINS[host.paint_index].color,
             p.steering, snap.collisions, *p.velocity, 3 * FIXED_DT, p.speed,
-            p.steering * min(32, conf.steering_degrees), 0.25,
+            p.steering, 0.25,
             min(1, max(math.hypot(w.kappa or 0, math.sin(w.alpha or 0))
                        for w in p.wheel_dynamics if w.sample_support)),
             p.lateral_acceleration / 9.80665, p.acceleration / 9.80665,
@@ -828,10 +828,129 @@ def test_workspace_controller_profile_handoff_and_hot_reload(open_host):
             host._step_driving_ticks(bridge.FIXED_DT)
         assert host.session.current.solver_diagnostics.emergency_damped_count == 0
 
+        client.command("pause")
+        next_design = vehicle_design("subaru-wrx-sti")
+        WorkspaceVehicle(next_design.id, next_design.config).save(host.workspace_path)
+        active_config = host.session.vehicle_config
+        paused = client.command("reload_workspace_vehicle")
+        assert "返回车库" in paused["toast_text"]
+        assert host.vehicle.design_id == design.id
+        assert host.session.vehicle_config is active_config
 
-def test_live_telemetry_toggle_exports_valid_lab_record(open_host):
+        client.command("menu")
+        client.command("reload_workspace_vehicle")
+        assert host.vehicle.design_id == next_design.id
+        assert host.session.vehicle_config.mass == next_design.config.mass
+
+        host.workspace_path.write_text("{}", encoding="utf-8")
+        malformed = client.command("reload_workspace_vehicle")
+        assert "读取失败" in malformed["toast_text"]
+        assert host.vehicle.design_id == next_design.id
+
+
+@pytest.mark.parametrize("mode", ["keyboard", "analog", "ai"])
+def test_stale_frontend_control_releases_actuators_and_allows_fresh_input(open_host, mode):
+    with open_host() as (host, client):
+        client.command("start_free_drive", map_id="coast-club")
+        if mode == "analog":
+            client.send(b"CTRLA 0.8 0.0 0.25 0 0 0\n")
+            client.pump()
+        elif mode == "ai":
+            client.command("set_ai", enabled=True, policy="rule")
+            assert host._ai_enabled
+        else:
+            client.control(keys=1 | 8)
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.throttle > 0.
+
+        host.last_ctrl_time = perf_counter() - bridge.CONTROL_TIMEOUT_S
+        host._step_driving_ticks(FIXED_DT)
+        neutral = host.session.last_control
+        assert (neutral.throttle, neutral.brake, neutral.steering) == (0., 0., 0.)
+        assert not host._ai_enabled
+
+        client.control(keys=1)
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.throttle == 1.
+
+
+def test_small_physical_steering_angle_is_preserved_for_live_and_ghost_wheels(open_host):
+    with open_host() as (host, client):
+        client.command("start_time_trial", map_id="coastal-loop")
+        complete_countdown(host)
+        client.send(b"CTRLA 0.25 0.0 0.03 0 0 0\n")
+        client.pump()
+        for _ in range(36):
+            host._step_driving_ticks(FIXED_DT)
+        angle = host.session.current.player.steering
+        assert 0.1 < angle < 1.5
+        host._save_ghost_if_valid(host._current_ghost_time())
+        host._send_snapshot()
+        fields = snapshot_fields(client.receive(b"SNAP ", lambda p: float(snapshot_fields(p)[27]) > 0.))
+        assert float(fields[28]) == pytest.approx(angle, abs=.0051)
+        ghost = client.receive(b"GHOST 1 ").split()
+        assert float(ghost[8]) == pytest.approx(angle, abs=.0051)
+
+
+def test_restart_closes_old_telemetry_segment_and_continues_recording(open_host):
     from pathlib import Path
 
+    from lab_records import load_record
+
+    with open_host() as (host, client):
+        client.command("start_free_drive", map_id="coast-club")
+        client.command("toggle_telemetry")
+        for _ in range(40):
+            host._step_driving_ticks(FIXED_DT)
+        client.command("pause")
+        restarted = client.command("restart")
+        assert restarted["telemetry_recording"] is True
+        first = Path(restarted["last_telemetry_dir"])
+        assert len(load_record(first).samples) == 40
+
+        for _ in range(6):
+            host._step_driving_ticks(FIXED_DT)
+        stopped = client.command("toggle_telemetry")
+        second = Path(stopped["last_telemetry_dir"])
+        assert second != first
+        assert len(load_record(second).samples) == 6
+        assert first.is_dir()
+
+
+def test_coastal_ai_assistance_disables_scoring_until_restart(open_host):
+    with open_host() as (host, client):
+        client.command("start_time_trial", map_id="coastal-loop")
+        client.command("set_ai", enabled=True, policy="rule")
+        complete_countdown(host)
+        client.control(keys=4)
+        race = host.session.race
+        assert host._ai_assisted_run and not host._ai_enabled
+
+        def complete_lap():
+            race.begin()
+            for step in range(1, 1002):
+                point = race.circuit.point_at(race.circuit.length * step / 1000)
+                player = SimpleNamespace(position=(point.x, point.y, point.z + .42), speed=30.)
+                race.update(SimpleNamespace(player=player), .1)
+            assert race.snapshot.finished and not race.snapshot.invalidated
+
+        complete_lap()
+        host._handle_run_finished()
+        assert host.result_summary["ai_assisted"] is True
+        assert not race.snapshot.new_best
+        assert race.scores.get(GameMode.TIME_TRIAL, race.score_id) is None
+        assert not race.scores.path.exists()
+
+        client.command("restart")
+        complete_countdown(host)
+        complete_lap()
+        assert race.snapshot.new_best and race.scores.path.is_file()
+
+
+def test_live_telemetry_toggle_exports_valid_lab_record(open_host, monkeypatch):
+    from pathlib import Path
+
+    import ue5_telemetry
     from lab_records import load_record, recalculate
 
     with open_host() as (host, client):
@@ -843,8 +962,24 @@ def test_live_telemetry_toggle_exports_valid_lab_record(open_host):
         for _ in range(30):
             host._step_driving_ticks(bridge.FIXED_DT)
 
+        recorder = host._telemetry_recorder
+        with monkeypatch.context() as patch:
+            def fail_export(_record, folder):
+                folder.mkdir()
+                (folder / "experiment.json").write_text("{}", encoding="utf-8")
+                raise OSError("暂时无法写入")
+
+            patch.setattr(ue5_telemetry, "export_record", fail_export)
+            pending = client.command("toggle_telemetry")
+            assert pending["telemetry_recording"] is False
+            assert host._telemetry_recorder is recorder
+            assert pending["telemetry_frames"] >= 30
+            assert not pending["last_telemetry_dir"]
+            assert not list((host.data_root / "live-telemetry").iterdir())
+
         stopped = client.command("toggle_telemetry")
         assert stopped["telemetry_recording"] is False
+        assert host._telemetry_recorder is None
         exported_dir = Path(stopped["last_telemetry_dir"])
         assert exported_dir.is_dir()
         assert (exported_dir / "experiment.json").is_file()
@@ -863,6 +998,7 @@ def test_ai_toggle_and_one_frame_human_takeover(open_host):
         client.command("start_endless", map_id="expressway-amber", traffic_density="normal", challenge=False)
         enabled = client.command("toggle_ai")
         assert enabled["ai_enabled"] is True
+        assert enabled["ai_policy"] == "rule"
         assert enabled["ai_assisted_run"] is True
         assert host.session.controller is host._ai_controller
 
@@ -880,10 +1016,10 @@ def test_ai_toggle_and_one_frame_human_takeover(open_host):
         assert ctrl.brake == 1.0 and ctrl.throttle == 0.0
         assert "人工已接管驾驶" in host._toast_text
 
-        # 再次开启 AI（切换到 rule 策略），测试手柄大幅转向 (>0.25) 1 帧接管
-        enabled2 = client.command("set_ai", enabled=True, policy="rule")
+        # 显式开启实验策略后也可用手柄即时接管。
+        enabled2 = client.command("set_ai", enabled=True, policy="ppo")
         assert enabled2["ai_enabled"] is True
-        assert enabled2["ai_policy"] == "rule"
+        assert enabled2["ai_policy"] == "ppo"
         client.send(b"CTRLA 0.0 0.0 0.45 0 0 0\n")
         client.pump()
         assert host._ai_enabled is False
@@ -897,12 +1033,88 @@ def test_ai_missing_or_corrupt_weights_safe_refusal(open_host, tmp_path):
         client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=False)
         bad = tmp_path / "missing-model.npz"
         host._ai_weights_path = bad
-        state = client.command("toggle_ai")
+        state = client.command("set_ai", enabled=True, policy="ppo")
         assert state["ai_enabled"] is False
         assert host.session.controller is host.session.keyboard
         ctrl = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
         assert ctrl.throttle == 0.0 and ctrl.brake == 0.0
         assert "缺失或损坏" in state["toast_text"]
+        default = client.command("toggle_ai")
+        assert default["ai_enabled"] and default["ai_policy"] == "rule"
+
+
+def test_ai_takeover_keeps_control_source_segments_in_exported_telemetry(open_host):
+    from pathlib import Path
+
+    from lab_records import load_record
+
+    with open_host() as (host, client):
+        client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=False)
+        client.command("toggle_ai")
+        client.command("toggle_telemetry")
+        for _ in range(12):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        ai_last_tick = host.session.current.tick
+
+        client.send(b"CTRL 2 0 0\n")
+        client.pump()
+        for _ in range(12):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        stopped = client.command("toggle_telemetry")
+        record = load_record(Path(stopped["last_telemetry_dir"]))
+        assert record.metadata["drive_context"]["control_source"] == "mixed"
+        first, second = record.metadata["driver"]["control_segments"]
+        assert first["source"] == "ai_rule"
+        assert second["source"] == "human"
+        assert first["end_tick_exclusive"] == second["start_tick"] == ai_last_tick + 1
+        assert second["end_tick_exclusive"] - first["start_tick"] == len(record.samples)
+
+
+def test_player_can_train_stop_and_watch_live_ai_trial(open_host):
+    with open_host(map_id="expressway-amber") as (host, client):
+        rejected = client.command("start_ai_training", duration=3, traffic=6, rate=1)
+        assert rejected["ai_training"]["status"] == "idle"
+
+        started = client.command("start_ai_training", duration=30, traffic=0, rate=0)["ai_training"]
+        assert (started["status"], started["duration"], started["traffic"], started["rate_index"]) == (
+            "running", 30, 0, 0,
+        )
+        assert not client.command("trial_ai_training")["ai_enabled"]
+        deadline = monotonic() + 20.0
+        while monotonic() < deadline:
+            progress = client.command("sync_state")["ai_training"]
+            if progress["status"] != "running" or progress["updates"] >= 1:
+                break
+            sleep(0.15)
+        assert progress["updates"] >= 1
+        assert progress["points"][0] == progress["baseline_m"]
+        assert len(progress["points"]) >= 2
+        assert progress["best_m"] > 0.0
+
+        client.command("stop_ai_training")
+        deadline = monotonic() + 3.0
+        while monotonic() < deadline:
+            stopped = client.command("sync_state")["ai_training"]
+            if stopped["status"] == "stopped":
+                break
+            sleep(0.05)
+        assert stopped["status"] == "stopped"
+        assert stopped["elapsed"] < 30
+
+        trial = client.command("trial_ai_training")
+        assert trial["ai_training_trial"] and trial["ai_enabled"]
+        assert trial["ai_policy"] == "trained"
+        assert host.session.simulation.traffic_count == 0
+        for tick in range(round(30 / FIXED_DT)):
+            if tick % 60 == 0:
+                client.control()
+            host._step_driving_ticks(FIXED_DT)
+            if host.session.phase == Phase.MENU:
+                break
+        state = client.command("sync_state")
+        assert host.session.phase == Phase.MENU
+        assert not state["ai_enabled"]
+        assert "试跑" in state["ai_training_result"]["notice"]
 
 
 def test_ai_assisted_run_isolates_score_and_ghost(open_host):

@@ -29,26 +29,30 @@ class RuleBaselinePolicy:
         cruise_speed_mps: float = 35.0,
         max_lateral_accel: float = 5.0,
         lane_change_cooldown_s: float = 1.6,
+        vehicle_config=CAR,
+        input_config=GAME_INPUT,
+        allow_lane_changes: bool = True,
     ) -> None:
         self.cruise_speed_mps = float(cruise_speed_mps)
         self.max_lateral_accel = float(max_lateral_accel)
         self.lane_change_cooldown_s = float(lane_change_cooldown_s)
-        self._target_lane = 1
-        self._preview_lat = 0.0
-        self._cooldown_s = 0.0
-        self._prev_steer = 0.0
+        self.vehicle_config = vehicle_config
+        self.input_config = input_config
+        self.allow_lane_changes = allow_lane_changes
+        self.reset()
 
     def reset(self) -> None:
-        self._target_lane = 1
+        self._target_lane: int | None = None
         self._preview_lat = 0.0
         self._cooldown_s = 0.0
-        self._prev_steer = 0.0
 
     def predict(self, obs: np.ndarray, dt: float = 0.05) -> tuple[np.ndarray, str]:
         """输入 48 维观测，返回 (action[2], 中文状态标签)。"""
         speed = max(0.0, float(obs[0]) * 50.0)
         road_lat = float(obs[12]) * ASPHALT_HALF_WIDTH
         heading_err = float(obs[13]) * 0.5  # rad (ego - road)
+        ahead_15 = float(obs[15]) * 0.5
+        ahead_35 = float(obs[16]) * 0.5
 
         # 1. 前瞻曲率限速
         curv_near = float(obs[20]) / 50.0
@@ -58,6 +62,15 @@ class RuleBaselinePolicy:
         curve_speed = self.cruise_speed_mps
         if max_curv > 1e-4:
             curve_speed = min(curve_speed, math.sqrt(self.max_lateral_accel / max_curv))
+        if not self.allow_lane_changes:
+            # 滨海 S 弯的两个弯心可能都落在高速的曲率测点之间。
+            # 用近端航向增量补充限速，并给车辆转向包络预留跟踪余量。
+            lateral_budget = min(self.max_lateral_accel, 0.7 * self.input_config.assisted_lateral_acceleration)
+            entry_curvature = max(1e-4, abs(ahead_15) / 15.0)
+            next_curvature = max(1e-4, abs(ahead_35 - ahead_15) / 20.0)
+            entry_speed = math.sqrt(lateral_budget / entry_curvature)
+            approach_speed = math.sqrt(lateral_budget / next_curvature + 2.0 * 2.5 * 10.0)
+            curve_speed = min(curve_speed, entry_speed, approach_speed)
 
         # 2. 解析三车道前后车槽位
         front_gap = [0.0, 0.0, 0.0]
@@ -80,6 +93,9 @@ class RuleBaselinePolicy:
             cur_lane = 2
         else:
             cur_lane = 1
+        if self._target_lane is None:
+            self._target_lane = cur_lane if self.allow_lane_changes else 1
+            self._preview_lat = max(-4.2, min(4.2, road_lat))
 
         # 3. MOBIL 风格变道决策
         self._cooldown_s = max(0.0, self._cooldown_s - dt)
@@ -88,7 +104,8 @@ class RuleBaselinePolicy:
         blocked = cur_gap < 75.0 and (cur_other_v < curve_speed - 2.5 or cur_gap < 38.0)
 
         label = "AI巡航"
-        if blocked and self._cooldown_s <= 0.0 and speed > 8.0 and abs(curv_near) < 0.008:
+        settled = abs(road_lat - LANE_CENTERS[self._target_lane]) < 0.85
+        if self.allow_lane_changes and settled and blocked and self._cooldown_s <= 0.0 and speed > 8.0 and abs(curv_near) < 0.008:
             best_lane = self._target_lane
             best_score = cur_gap
             for cand in (cur_lane - 1, cur_lane + 1):
@@ -116,7 +133,7 @@ class RuleBaselinePolicy:
             eff_gap = min(eff_gap, front_gap[cur_lane])
             eff_rel_v = min(eff_rel_v, front_rel_v[cur_lane])
 
-        v_target = max(12.0, curve_speed)
+        v_target = max(12.0, curve_speed) if self.allow_lane_changes else curve_speed
         if curve_speed < self.cruise_speed_mps - 3.0 and label == "AI巡航":
             label = "AI弯道减速"
 
@@ -149,8 +166,6 @@ class RuleBaselinePolicy:
         target_lat = max(-4.2, min(4.2, self._preview_lat))
         lat_err = target_lat - road_lat
         yaw_rate = float(obs[3]) * 1.5  # rad/s, CCW 正
-        ahead_15 = float(obs[15]) * 0.5
-        ahead_35 = float(obs[16]) * 0.5
 
         lookahead = 5.0 + speed * 0.65
         if lookahead <= 15.0:
@@ -167,13 +182,13 @@ class RuleBaselinePolicy:
         # error: 车头朝向到前瞻目标的 CCW 夹角（rad）
         error = -math.atan2(lateral_target, lookahead) - heading_err
         nominal_yaw_rate = 2.0 * speed * math.sin(error) / max(distance_to_target, 1.0)
-        tracking_error = error + (2.0 / CAR.steering_response) * (nominal_yaw_rate - yaw_rate)
+        config = self.vehicle_config
+        tracking_error = error + (2.0 / config.steering_response) * (nominal_yaw_rate - yaw_rate)
         angle_deg = math.degrees(
-            math.atan2(2.0 * CAR.wheelbase * math.sin(tracking_error), max(distance_to_target, 1.0))
+            math.atan2(2.0 * config.wheelbase * math.sin(tracking_error), max(distance_to_target, 1.0))
         )
-        limit_deg = max(1.0, steering_limit(speed, CAR, GAME_INPUT))
+        limit_deg = max(1.0, steering_limit(speed, config, self.input_config))
         steer = max(-1.0, min(1.0, -angle_deg / limit_deg))
-        self._prev_steer = steer
 
         if abs(target_lat - road_lat) > 1.2 and label == "AI巡航":
             label = "AI变道超车"
