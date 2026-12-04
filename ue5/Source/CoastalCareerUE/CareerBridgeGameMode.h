@@ -305,6 +305,12 @@ public:
     bool bDriverCam = false;
     int32 CameraModeIdx = 0; // 0=标准追车, 1=远景追车, 2=宽广远景, 3=驾驶舱视角
     double CameraToastExpireTime = -10.0;
+    int32 LastToastSeq = 0;
+    FString HudToastText;
+    double HudToastExpireTime = -10.0;
+    double GamepadDeadzone = 0.10;
+    double GamepadSteerExponent = 1.50;
+    bool bGamepadActive = false;
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;
@@ -463,7 +469,11 @@ public:
     void ToggleDynamicFov();
     void CycleCameraMode(int32 Delta = 1);
     FString GetCameraModeLabel() const;
+    void AdjustGamepadDeadzone(int32 Delta);
+    void AdjustGamepadSteerExponent(int32 Delta);
     bool IsCameraToastVisible() const { return Elapsed < CameraToastExpireTime; }
+    bool IsHudToastVisible() const { return !HudToastText.IsEmpty() && Elapsed < HudToastExpireTime; }
+    FString GetHudToastText() const { return HudToastText; }
     bool IsHighwayHud() const { return RunMode == TEXT("endless") || RunMode == TEXT("distance_challenge"); }
     double GetHudTime() const { return Elapsed; }
     FVector GetHudCarWorldPosition() const { return CarPosCm + FVector(CellShiftCm, 0.0, 0.0); }
@@ -797,6 +807,29 @@ private:
 
     double TrafficSnapshotReceivedSec = -1.0;
 
+    // 只读最佳圈幽灵车渲染槽（无碰撞、零物理参与）
+    bool bGhostVisible = false;
+    bool bGhostPoseValid = false;
+    FVector GhostTargetWorldPosCm = FVector::ZeroVector;
+    FQuat GhostTargetQuat = FQuat::Identity;
+    FVector GhostSmoothedWorldPosCm = FVector::ZeroVector;
+    FQuat GhostSmoothedQuat = FQuat::Identity;
+    double GhostSteerDeg = 0.0;
+    double GhostSpeedMps = 0.0;
+    double GhostWheelSpinDeg = 0.0;
+    double GhostWheelRadiusM = 0.315;
+    FString GhostDesignId;
+    FString LoadedGhostDesignId;
+
+    UPROPERTY()
+    TObjectPtr<AStaticMeshActor> GhostBodyActor;
+
+    UPROPERTY()
+    TObjectPtr<UStaticMeshComponent> GhostWheelComps[4];
+
+    UPROPERTY()
+    TObjectPtr<UMaterialInstanceDynamic> GhostTranslucentMid;
+
     void UpdateHudHints(float DeltaSeconds);
 
     void InitializeDefaultMapCatalog();
@@ -809,6 +842,9 @@ private:
     void SetTileInstanceHidden(FEndlessTileInstance& Tile, bool bHide, bool bForce);
     void UpdateEndlessTileWindow(int64 NewBaseCell, bool bForce = false);
     void ParseTrafficPacket(const TCHAR* Fields);
+    void ParseGhostPacket(const TCHAR* Fields);
+    void EnsureGhostVisual(const FString& DesignId);
+    void UpdateGhostVisual(float DeltaSeconds);
     void PrewarmTrafficPool();
     void EnsureTrafficSlotModel(FTrafficCarActorSlot& Slot, int32 ModelIdx);
     void UpdateTrafficVisuals(float DeltaSeconds);
@@ -818,6 +854,7 @@ private:
     void LaunchEmbeddedSimBackend();
     void ShutdownEmbeddedSimBackend();
     void SendControlPacket(int32 KeysMask, int32 ActionFlag);
+    void SendAnalogControlPacket(double Throttle, double Brake, double Steer, int32 ActionFlag, int32 KeysMask);
     bool PollHostPackets();
     void ParseStateJson(const FString& JsonText);
     void UpdateCamera(float DeltaSeconds);

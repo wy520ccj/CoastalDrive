@@ -617,3 +617,178 @@ def test_first_career_win_is_saved_and_reloaded(open_host):
         assert state["event"]["best_stars"] == 3
         assert state["event"]["best_seconds"] == 25
         assert state["career"]["credits"] == result["credits_earned"]
+
+
+def test_analog_control_packet_drives_and_switches_cleanly_with_keyboard(open_host):
+    with open_host() as (host, client):
+        client.command("start_free_drive", map_id="coast-club")
+        client.send(b"CTRLA 0.75 0.0 -0.45 0 0 0\n")
+        client.pump()
+        assert host.session.controller is host._analog_controller
+        assert host._analog_controller.throttle == pytest.approx(0.75)
+        assert host._analog_controller.steering == pytest.approx(-0.45)
+        for _ in range(90):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        assert host.session.current.player.speed > 1.0
+        assert host.session.current.player.steering < -0.05
+
+        client.control(keys=1)
+        assert host.session.controller is host.session.keyboard
+        assert host._analog_controller.throttle == 0.0
+        assert host._analog_controller.steering == 0.0
+        assert host.session.keyboard.pressed == {"w"}
+
+        client.send(b"CTRLA 0.0 0.5 0.3 0 0 16\n")
+        client.pump()
+        assert host.session.controller is host._analog_controller
+        assert not host.session.keyboard.pressed
+        assert host._analog_controller.direction == -1
+        assert host._analog_controller.brake == pytest.approx(0.5)
+
+
+def test_analog_control_clamps_range_and_rejects_malformed_or_nan(open_host):
+    with open_host() as (host, client):
+        client.command("start_free_drive", map_id="coast-club")
+        client.send(b"CTRLA 2.5 -0.4 3.2 0 0\n")
+        client.pump()
+        assert host._analog_controller.throttle == pytest.approx(1.0)
+        assert host._analog_controller.brake == pytest.approx(0.0)
+        assert host._analog_controller.steering == pytest.approx(1.0)
+
+        for bad in (
+            b"CTRLA nan 0.0 0.0 0 0\n",
+            b"CTRLA 0.5 inf 0.0 0 0\n",
+            b"CTRLA 0.5 0.0 -inf 0 0\n",
+            b"CTRLA 0.5 0.0\n",
+            b"CTRLA bad 0.0 0.0 0 0\n",
+        ):
+            client.send(bad)
+            client.pump()
+        assert host._analog_controller.throttle == pytest.approx(1.0)
+        assert host._analog_controller.steering == pytest.approx(1.0)
+
+
+def test_recover_emits_toast_seq_for_success_and_blocked(open_host, monkeypatch):
+    with open_host() as (host, client):
+        client.command("start_free_drive", map_id="coast-club")
+        base_seq = client.command("sync_state")["toast_seq"]
+        client.send(b"CTRLA 0.0 0.0 0.0 3 1 0\n")
+        client.pump()
+        state = client.command("sync_state")
+        assert state["toast_seq"] == base_seq + 1
+        assert "复位" in state["toast_text"]
+
+        def fake_blocked_reset():
+            current = host.session.current
+            host.session.current = bridge.replace(current, events=("reset_blocked",))
+
+        monkeypatch.setattr(host.session, "reset_player", fake_blocked_reset)
+        client.send(b"CTRLA 0.0 0.0 0.0 3 2 0\n")
+        client.pump()
+        blocked_state = client.command("sync_state")
+        assert blocked_state["toast_seq"] == base_seq + 2
+        assert "空位" in blocked_state["toast_text"]
+
+
+def test_ue5_ghost_store_round_trip_version_isolation_and_corruption_guard(tmp_path):
+    from ue5_ghost import UE5GhostRecorder, UE5GhostStore
+
+    store = UE5GhostStore(tmp_path / "ghosts")
+    key = store.ghost_key("coast-club", "career", "coast-sprint")
+    rec = UE5GhostRecorder()
+    rec.append(0.0, 0.0, 0.0, 0.5, 355.0, 0.0, 0.0, 0.0, 10.0)
+    rec.append(0.5, 0.0, 10.0, 0.5, 5.0, 1.0, -1.0, 4.0, 20.0)
+    rec.append(1.0, 2.0, 25.0, 0.6, 15.0, 0.5, 0.0, 2.0, 25.0)
+    lap = rec.build(
+        key=key,
+        map_id="coast-club",
+        run_mode="career",
+        event_id="coast-sprint",
+        design_id="gr86-2022-premium-6mt",
+        physics_version="phys-v1",
+        seconds=1.0,
+    )
+    assert lap is not None
+    saved = store.save(lap)
+    assert saved.is_file()
+
+    loaded = store.load(
+        key,
+        map_id="coast-club",
+        run_mode="career",
+        event_id="coast-sprint",
+        physics_version="phys-v1",
+    )
+    assert loaded is not None
+    pose = loaded.pose_at(0.25)
+    assert pose is not None
+    assert pose.y == pytest.approx(5.0)
+    assert pose.heading % 360.0 == pytest.approx(0.0, abs=1e-6)
+    assert loaded.pose_at(5.0) is None
+
+    assert (
+        store.load(
+            key,
+            map_id="coast-club",
+            run_mode="career",
+            event_id="coast-sprint",
+            physics_version="phys-v2",
+        )
+        is None
+    )
+
+    saved.write_bytes(b"corrupted-ghost-bytes")
+    assert (
+        store.load(
+            key,
+            map_id="coast-club",
+            run_mode="career",
+            event_id="coast-sprint",
+            physics_version="phys-v1",
+        )
+        is None
+    )
+
+
+def test_career_best_saves_ghost_and_streams_udp_ghost_packet_next_run(open_host):
+    with open_host() as (host, client):
+        client.command("start_career", event_id="first-drive")
+        complete_countdown(host)
+        client.send(b"CTRLA 0.8 0.0 0.0 0 0 0\n")
+        client.pump()
+        for _ in range(25):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        result = finish_from_progress(host, client, 25)
+        assert result["succeeded"]
+        assert host._active_ghost is not None
+        assert host._active_ghost.frames >= 25
+
+        client.command("start_career", event_id="first-drive")
+        complete_countdown(host)
+        host._send_snapshot()
+        ghost_pkt = client.receive(b"GHOST ")
+        parts = ghost_pkt.decode("ascii").strip().split()
+        assert parts[0] == "GHOST"
+        assert parts[1] == "1"
+        assert len(parts) == 11
+        assert all(math.isfinite(float(v)) for v in parts[2:10])
+        assert parts[10] == host.vehicle.design_id
+
+        client.command("menu")
+        host._send_snapshot()
+        hide_pkt = client.receive(b"GHOST ")
+        assert hide_pkt == b"GHOST 0\n"
+
+
+def test_recovered_run_invalidates_ghost_recording(open_host):
+    with open_host() as (host, client):
+        client.command("start_career", event_id="first-drive")
+        complete_countdown(host)
+        for _ in range(10):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        client.send(b"CTRLA 0.0 0.0 0.0 3 1 0\n")
+        client.pump()
+        assert host._ghost_recorder is not None
+        assert host._ghost_recorder.invalidated
+        assert host.session.phase == Phase.RESULTS
+        assert host._active_ghost is None

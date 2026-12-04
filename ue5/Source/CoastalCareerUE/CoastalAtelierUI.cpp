@@ -1213,13 +1213,13 @@ namespace
                     ]
                 ]
 
-                // 3b) 顶部居中：仅在按 C 切换视角时显示
+                // 3b) 顶部居中：切换视角与原地复位/受阻即时提示
                 + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(FMargin(0.0f, 30.0f, 0.0f, 0.0f))
                 [
                     SNew(SBorder)
                     .Visibility_Lambda([this]()
                     {
-                        return GM.IsValid() && GM->IsCameraToastVisible()
+                        return GM.IsValid() && GM->IsHudToastVisible()
                             ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
                     })
                     .BorderImage(&Surfaces().HudPill)
@@ -1229,7 +1229,7 @@ namespace
                         .Text_Lambda([this]()
                         {
                             if (!GM.IsValid()) return FText::GetEmpty();
-                            return FText::FromString(FString::Printf(TEXT("视角已切换 · %s"), *GM->GetCameraModeLabel()));
+                            return FText::FromString(GM->GetHudToastText());
                         })
                         .Font(FReg16)
                         .ColorAndOpacity(White)
@@ -3639,7 +3639,7 @@ namespace
                                         SNew(SBorder).BorderImage(WhiteBox()).BorderBackgroundColor(CarbonCard).Padding(FMargin(14.0f, 10.0f))
                                         [
                                             SNew(STextBlock)
-                                            .Text(FText::FromString(TEXT("驾驶快捷键\nW/S 油门与刹车   A/D 转向   Q/E 倒/进挡\nC 切换视角   按住 V 后视   R 复位 / 重赛\nH 提示   N 切电台   M 静音   Esc 暂停")))
+                                            .Text(FText::FromString(TEXT("驾驶快捷键\nW/S 油门与刹车   A/D 转向   Q/E 倒/进挡   支持标准手柄\nC 切换视角   按住 V 后视   R 原地复位   Shift+R 重开\nH 提示   N 切电台   M 静音   Esc 暂停")))
                                             .Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub).AutoWrapText(true)
                                         ]
                                     ]
@@ -5225,6 +5225,26 @@ namespace
                     TEXT("当车辆出现明显转向过度或不足时自动施加差动制动，协助稳住车身姿态。"),
                     TEXT("默认：开启  ·  下次发车生效"),
                     [this]() { if (GM.IsValid()) { GM->bEscEnabled = !GM->bEscEnabled; GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"esc\"}")); } });
+
+                AddStepperSettingRow(TEXT("手柄转向死区"), TEXT("过滤左摇杆中心微小漂移"),
+                    [this]() { return FString::Printf(TEXT("%d%%"), GM.IsValid() ? FMath::RoundToInt(GM->GamepadDeadzone * 100.0) : 10); },
+                    TEXT("调节标准手柄左摇杆中心死区（0%–30%），过滤摇杆轻微回中误差，确保直道不跑偏。"),
+                    TEXT("默认：10%  ·  立即生效"),
+                    [this]() { if (GM.IsValid()) GM->AdjustGamepadDeadzone(-1); },
+                    [this]() { if (GM.IsValid()) GM->AdjustGamepadDeadzone(1); },
+                    [this]() { return float(GM.IsValid() ? GM->GamepadDeadzone : 0.10) / 0.30f; },
+                    TAttribute<bool>::CreateLambda([this]() { return !GM.IsValid() || GM->GamepadDeadzone > 0.005; }),
+                    TAttribute<bool>::CreateLambda([this]() { return !GM.IsValid() || GM->GamepadDeadzone < 0.295; }));
+
+                AddStepperSettingRow(TEXT("手柄转向线性度"), TEXT("平衡中心区微调精度与大角转向速率"),
+                    [this]() { return FString::Printf(TEXT("%.1f"), GM.IsValid() ? GM->GamepadSteerExponent : 1.5); },
+                    TEXT("调节手柄转向响应曲线指数（1.0 为纯线性，1.5 中心更细腻，2.5 高速微调更稳）。"),
+                    TEXT("默认：1.5  ·  立即生效"),
+                    [this]() { if (GM.IsValid()) GM->AdjustGamepadSteerExponent(-1); },
+                    [this]() { if (GM.IsValid()) GM->AdjustGamepadSteerExponent(1); },
+                    [this]() { return float((GM.IsValid() ? GM->GamepadSteerExponent : 1.5) - 1.0) / 1.5f; },
+                    TAttribute<bool>::CreateLambda([this]() { return !GM.IsValid() || GM->GamepadSteerExponent > 1.05; }),
+                    TAttribute<bool>::CreateLambda([this]() { return !GM.IsValid() || GM->GamepadSteerExponent < 2.45; }));
             }
             else
             {

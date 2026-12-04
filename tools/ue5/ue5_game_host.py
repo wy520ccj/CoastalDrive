@@ -62,6 +62,7 @@ from career_tuning import is_installed as is_part_installed
 from coastal_map import MAP_POINTS as COASTAL_MAP_POINTS
 from coastal_map import map_length as coastal_map_length
 from coastal_map import project as coastal_project
+from controls import AnalogController
 from driving_modes import DrivingMode
 from garage_setup import (
     BY_KEY as SETUP_BY_KEY,
@@ -96,6 +97,7 @@ from tire_tuning import install as install_front_tire
 from tire_tuning import install_brakes as install_brake_balance
 from tire_tuning import previous_path as tuning_previous_path
 from tire_tuning import restore as restore_tuning
+from ue5_ghost import UE5GhostLap, UE5GhostRecorder, UE5GhostStore, compute_physics_version
 from vehicle_designs import vehicle_design
 from vehicle_workspace import WorkspaceVehicle, workspace_vehicle_path
 
@@ -477,6 +479,8 @@ class UE5GameHost:
         self.ue_connected = False
         self.muted = False
         self.status_notice = ""
+        self._toast_seq = 0
+        self._toast_text = ""
         self.result_summary: dict | None = None
         self._result_recorded = False
         self._last_collisions = 0
@@ -490,6 +494,7 @@ class UE5GameHost:
         self.workspace_path = workspace_vehicle_path()
         self.career = CareerProgress(self.data_root / "career.json")
         self.distance_challenge = DistanceChallengeStore(self.data_root / "distance-challenge-best.json")
+        self.ghost_store = UE5GhostStore(self.data_root / "ghosts")
         self.mode_store = DrivingModeStore(self.data_root / "driving-mode.json")
         self.audio_store = AudioSettingsStore(self.data_root / "audio.json")
         self.settings_store = GameSettingsStore(self.data_root / "game-settings.json")
@@ -500,6 +505,10 @@ class UE5GameHost:
 
         self.vehicle = self._load_initial_vehicle()
         self.paint_index = saved_paint(self.garage_dir, self.vehicle.design_id)
+        self._analog_controller = AnalogController()
+        self._active_ghost: UE5GhostLap | None = None
+        self._ghost_recorder: UE5GhostRecorder | None = None
+        self._ghost_was_visible = False
 
         self.session = self._create_menu_session()
 
@@ -924,6 +933,8 @@ class UE5GameHost:
             },
             "result": self.result_summary,
             "notice": self.status_notice,
+            "toast_seq": self._toast_seq,
+            "toast_text": self._toast_text,
         }
 
     def _send_state(self) -> None:
@@ -1074,7 +1085,78 @@ class UE5GameHost:
         )
         self._send_bytes(msg.encode("ascii"))
         self._send_traffic()
+        self._send_ghost()
         self._last_snap_t = now
+
+    def _emit_toast(self, text: str) -> None:
+        self._toast_seq += 1
+        self._toast_text = text
+        self.status_notice = text
+        self._state_dirty = True
+
+    def _ghost_physics_version(self) -> str:
+        dll_path = SRC_DIR.parent / "native" / "fast_solver" / "fast_game_engine.dll"
+        if not dll_path.is_file():
+            dll_path = Path(__file__).resolve().parent / "native" / "fast_solver" / "fast_game_engine.dll"
+        return compute_physics_version(
+            dll_path if dll_path.is_file() else None,
+            self.vehicle.design_id,
+            self.session.vehicle_config,
+        )
+
+    def _current_ghost_event_id(self) -> str:
+        return self.event.id if self.run_mode == "career" else ""
+
+    def _current_ghost_time(self) -> float:
+        if self.active_map.track == "coastal" and self.run_mode == "time_trial":
+            return float(self.session.race.snapshot.elapsed)
+        hw = self.session.highway.snapshot
+        if hw.career is not None:
+            return float(hw.career.elapsed)
+        return float(hw.elapsed)
+
+    def _record_ghost_step(self) -> None:
+        if self._ghost_recorder is None or self.session.phase != Phase.DRIVING:
+            return
+        snap = self.session.current
+        p = snap.player
+        wx = float(p.position[0])
+        wy = float(p.position[1]) + float(snap.origin_y)
+        wheel_r = float(self.session.vehicle_config.wheel_radius)
+        if p.wheels:
+            wz = (sum(float(w.position[2]) for w in p.wheels) / len(p.wheels)) - wheel_r
+        else:
+            wz = float(p.position[2]) - float(self.session.vehicle_config.center_of_mass_height)
+        steer_val = float(p.steering)
+        max_steer_deg = min(32.0, float(self.session.vehicle_config.steering_degrees))
+        steer_deg = steer_val if abs(steer_val) > 1.5 else steer_val * max_steer_deg
+        self._ghost_recorder.append(
+            self._current_ghost_time(),
+            wx,
+            wy,
+            wz,
+            float(p.heading),
+            float(p.pitch),
+            float(p.roll),
+            steer_deg,
+            float(p.speed),
+        )
+
+    def _send_ghost(self) -> None:
+        if self._active_ghost is not None and self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
+            sim_t = 0.0 if self.session.phase == Phase.COUNTDOWN else self._current_ghost_time()
+            pose = self._active_ghost.pose_at(sim_t)
+            if pose is not None:
+                payload = (
+                    f"GHOST 1 {pose.x:.3f} {pose.y:.3f} {pose.z:.3f} "
+                    f"{pose.heading:.2f} {pose.pitch:.2f} {pose.roll:.2f} "
+                    f"{pose.steer_deg:.2f} {pose.speed_mps:.2f} {self._active_ghost.design_id}\n"
+                )
+                if self._send_bytes(payload.encode("ascii")):
+                    self._ghost_was_visible = True
+                return
+        if self._ghost_was_visible and self._send_bytes(b"GHOST 0\n"):
+            self._ghost_was_visible = False
 
     def _send_traffic(self) -> None:
         """与 SNAP 同频发送交通车位姿、转向灯、双闪与刹车灯状态。"""
@@ -1189,11 +1271,28 @@ class UE5GameHost:
         self._accum = 0.0
         self._sim_tick_count = 0
         self._impact_intensity = 0.0
+        self._analog_controller.clear()
+        self.session.controller = self.session.keyboard
+        if self.run_mode in ("career", "time_trial"):
+            ev_id = self._current_ghost_event_id()
+            gkey = self.ghost_store.ghost_key(self.active_map.id, self.run_mode, ev_id)
+            self._active_ghost = self.ghost_store.load(
+                gkey,
+                map_id=self.active_map.id,
+                run_mode=self.run_mode,
+                event_id=ev_id,
+                physics_version=self._ghost_physics_version(),
+            )
+            self._ghost_recorder = UE5GhostRecorder()
+        else:
+            self._active_ghost = None
+            self._ghost_recorder = None
         self._last_tick_t = time.perf_counter()
         self._play_cue("confirm")
         self._state_dirty = True
 
     def _pause(self) -> None:
+        self._analog_controller.clear()
         self.session.pause()
         self._accum = 0.0
         self._play_cue("select")
@@ -1208,9 +1307,19 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _recover(self) -> None:
+        before_epoch = self.session.current.contact_epoch
         self.session.reset_player()
+        snap = self.session.current
+        blocked = "reset_blocked" in snap.events or (
+            snap.contact_epoch == before_epoch and "player_reset" not in snap.events
+        )
         self._impact_intensity = 0.0
-        self.status_notice = self.session.notice or "已复位至当前路段中心"
+        if blocked:
+            self._emit_toast(self.session.notice or "附近暂时没有安全空位，请稍后再试")
+        else:
+            if self._ghost_recorder is not None:
+                self._ghost_recorder.invalidate()
+            self._emit_toast(self.session.notice or "已复位至当前路段中心")
         if self.session.phase == Phase.RESULTS:
             self._handle_run_finished()
         self._send_snapshot()
@@ -1218,6 +1327,10 @@ class UE5GameHost:
 
     def _return_to_menu(self) -> None:
         self.session.keyboard.clear()
+        self._analog_controller.clear()
+        self.session.controller = self.session.keyboard
+        self._active_ghost = None
+        self._ghost_recorder = None
         self._accum = 0.0
         self.session.phase = Phase.MENU
         self.music_preview = False
@@ -1252,17 +1365,43 @@ class UE5GameHost:
         saved = self.career.save(records, set(self.career.owned), self.career.credits + reward)
         return {"credits": reward if saved else 0, "unlocked": (), "vehicles": (), "saved": saved}
 
+    def _save_ghost_if_valid(self, elapsed: float) -> None:
+        if self._ghost_recorder is None:
+            return
+        ev_id = self._current_ghost_event_id()
+        gkey = self.ghost_store.ghost_key(self.active_map.id, self.run_mode, ev_id)
+        lap = self._ghost_recorder.build(
+            key=gkey,
+            map_id=self.active_map.id,
+            run_mode=self.run_mode,
+            event_id=ev_id,
+            design_id=self.vehicle.design_id,
+            physics_version=self._ghost_physics_version(),
+            seconds=elapsed,
+        )
+        if lap is None:
+            return
+        try:
+            self.ghost_store.save(lap)
+            self._active_ghost = lap
+        except (OSError, ValueError):
+            pass
+
     def _handle_run_finished(self) -> None:
         if self._result_recorded:
             return
         self._result_recorded = True
         self.session.keyboard.clear()
+        self._analog_controller.clear()
+        self.session.controller = self.session.keyboard
         self._accum = 0.0
 
         if self.active_map.track == "coastal" and self.run_mode == "time_trial":
             race = self.session.race.snapshot
             succeeded = bool(race.finished and not race.invalidated)
             elapsed = float(race.last_lap if race.last_lap is not None else race.elapsed)
+            if succeeded and (race.new_best or self._active_ghost is None):
+                self._save_ghost_if_valid(elapsed)
             best_lap = None if race.best_lap is None else round(float(race.best_lap), 2)
             self._play_cue("success" if succeeded else "failure")
             self.result_summary = {
@@ -1310,8 +1449,15 @@ class UE5GameHost:
         if c is None:
             return
         reward_info = {"credits": 0, "unlocked": (), "vehicles": (), "saved": True}
+        old_rec = self.career.course_record(self.event)
         if c.succeeded:
+            is_new_best = old_rec is None or (int(c.stars), -float(c.elapsed)) > (
+                int(old_rec["stars"]),
+                -float(old_rec["seconds"]),
+            )
             reward_info = self._record_career_result(c)
+            if is_new_best or self._active_ghost is None:
+                self._save_ghost_if_valid(float(c.elapsed))
             self._play_cue("success" if c.stars >= 2 else "finish")
         else:
             self._play_cue("failure")
@@ -1660,15 +1806,8 @@ class UE5GameHost:
         self.status_notice = "已静音" if self.muted else "已恢复声音"
         self._state_dirty = True
 
-    def _apply_control(self, keys_mask: int, action_flag: int, action_seq: int) -> None:
-        self.last_ctrl_time = time.perf_counter()
-        self.ue_connected = True
-
-        if keys_mask & 64:
-            self._cycle_radio(1)
-        if keys_mask & 128:
-            self._toggle_mute()
-
+    def _handle_action_flag(self, action_flag: int, action_seq: int) -> bool:
+        """处理暂停/重开/原地安全复位；若执行了原地复位则返回 True 以便立即返回。"""
         if action_flag != 0 and action_seq != self.last_action_seq:
             self.last_action_seq = action_seq
             if action_flag == 1:
@@ -1682,9 +1821,25 @@ class UE5GameHost:
                 self._start_run(self.run_mode)
             elif action_flag == 3 and self.session.phase == Phase.DRIVING:
                 self._recover()
-                return
+                return True
+        return False
+
+    def _apply_control(self, keys_mask: int, action_flag: int, action_seq: int) -> None:
+        self.last_ctrl_time = time.perf_counter()
+        self.ue_connected = True
+
+        if keys_mask & 64:
+            self._cycle_radio(1)
+        if keys_mask & 128:
+            self._toggle_mute()
+
+        if self._handle_action_flag(action_flag, action_seq):
+            return
 
         if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
+            if self.session.controller is not self.session.keyboard:
+                self._analog_controller.clear()
+                self.session.controller = self.session.keyboard
             kb = self.session.keyboard
             for bit, key in KEY_BITS:
                 if keys_mask & bit:
@@ -1695,6 +1850,35 @@ class UE5GameHost:
                 kb.direction = -1
             if keys_mask & 32:
                 kb.direction = 1
+
+    def _apply_analog_control(
+        self,
+        throttle: float,
+        brake: float,
+        steer: float,
+        action_flag: int,
+        action_seq: int,
+        keys_mask: int = 0,
+    ) -> None:
+        self.last_ctrl_time = time.perf_counter()
+        self.ue_connected = True
+
+        if keys_mask & 64:
+            self._cycle_radio(1)
+        if keys_mask & 128:
+            self._toggle_mute()
+
+        if self._handle_action_flag(action_flag, action_seq):
+            return
+
+        if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
+            if self.session.controller is not self._analog_controller:
+                direction = self.session.keyboard.direction
+                self.session.keyboard.clear()
+                self._analog_controller.direction = direction
+                self.session.controller = self._analog_controller
+            direction_override = -1 if (keys_mask & 16) else (1 if (keys_mask & 32) else None)
+            self._analog_controller.set_analog(throttle, brake, steer, direction=direction_override)
 
     def _poll_packets(self) -> None:
         while True:
@@ -1708,17 +1892,30 @@ class UE5GameHost:
                 continue
             try:
                 text = data.decode("utf-8").strip()
+                packet_kind = ""
                 if text.startswith("CTRL "):
                     parts = text.split()
                     if len(parts) < 4:
                         continue
                     keys_mask, action_flag, action_seq = map(int, parts[1:4])
+                    packet_kind = "CTRL"
+                elif text.startswith("CTRLA "):
+                    parts = text.split()
+                    if len(parts) < 6:
+                        continue
+                    throttle, brake, steer = map(float, parts[1:4])
+                    if not (math.isfinite(throttle) and math.isfinite(brake) and math.isfinite(steer)):
+                        continue
+                    action_flag, action_seq = map(int, parts[4:6])
+                    keys_mask = int(parts[6]) if len(parts) >= 7 else 0
+                    packet_kind = "CTRLA"
                 elif text.startswith("CMD "):
                     _, seq_text, body = text.split(" ", 2)
                     seq = int(seq_text)
                     cmd = json.loads(body)
                     if not isinstance(cmd, dict):
                         continue
+                    packet_kind = "CMD"
                 else:
                     continue
             except (ValueError, RecursionError):
@@ -1726,8 +1923,10 @@ class UE5GameHost:
 
             self.ue_connected = True
             self.ue_addr = addr
-            if text.startswith("CTRL "):
+            if packet_kind == "CTRL":
                 self._apply_control(keys_mask, action_flag, action_seq)
+            elif packet_kind == "CTRLA":
+                self._apply_analog_control(throttle, brake, steer, action_flag, action_seq, keys_mask)
             else:
                 self._apply_command(seq, cmd)
                 if not self.running:
@@ -1751,6 +1950,7 @@ class UE5GameHost:
                 impact_peak = 0.0
             if snap.tick > before_tick:
                 impacts.extend(snap.impacts)
+                self._record_ghost_step()
             if "player_reset" in snap.events:
                 self._impact_intensity = impact_peak = 0.0
             elif snap.tick > before_tick and snap.impacts:

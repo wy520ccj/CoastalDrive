@@ -1618,6 +1618,30 @@ FString ACareerBridgeGameMode::GetCameraModeLabel() const
     return FString(Labels[FMath::Clamp(CameraModeIdx, 0, 3)]);
 }
 
+void ACareerBridgeGameMode::AdjustGamepadDeadzone(int32 Delta)
+{
+    GamepadDeadzone = FMath::Clamp(FMath::RoundToDouble((GamepadDeadzone + Delta * 0.02) * 100.0) / 100.0, 0.0, 0.30);
+    if (GConfig)
+    {
+        GConfig->SetDouble(TEXT("/Script/CoastalCareerUE.CoastalSettings"), TEXT("GamepadDeadzone"), GamepadDeadzone, GGameUserSettingsIni);
+        GConfig->Flush(false, GGameUserSettingsIni);
+    }
+    SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"select\"}"));
+    ++StateRevision;
+}
+
+void ACareerBridgeGameMode::AdjustGamepadSteerExponent(int32 Delta)
+{
+    GamepadSteerExponent = FMath::Clamp(FMath::RoundToDouble((GamepadSteerExponent + Delta * 0.1) * 10.0) / 10.0, 1.0, 2.5);
+    if (GConfig)
+    {
+        GConfig->SetDouble(TEXT("/Script/CoastalCareerUE.CoastalSettings"), TEXT("GamepadSteerExponent"), GamepadSteerExponent, GGameUserSettingsIni);
+        GConfig->Flush(false, GGameUserSettingsIni);
+    }
+    SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"select\"}"));
+    ++StateRevision;
+}
+
 void ACareerBridgeGameMode::LoadSplineFallback()
 {
     SplinePts.Reset();
@@ -2586,6 +2610,28 @@ void ACareerBridgeGameMode::SendControlPacket(int32 KeysMask, int32 ActionFlag)
     UdpSocket->SendTo(reinterpret_cast<const uint8*>(Msg), Length, Sent, *PythonAddr);
 }
 
+void ACareerBridgeGameMode::SendAnalogControlPacket(double Throttle, double Brake, double Steer, int32 ActionFlag, int32 KeysMask)
+{
+    if (!UdpSocket || !PythonAddr.IsValid())
+    {
+        return;
+    }
+    if (ActionFlag != 0)
+    {
+        ++ActionSeq;
+    }
+    const double ClampedThrottle = FMath::Clamp(Throttle, 0.0, 1.0);
+    const double ClampedBrake = FMath::Clamp(Brake, 0.0, 1.0);
+    const double ClampedSteer = FMath::Clamp(Steer, -1.0, 1.0);
+    ANSICHAR Msg[96];
+    const int32 Length = FCStringAnsi::Snprintf(
+        Msg, UE_ARRAY_COUNT(Msg),
+        "CTRLA %.4f %.4f %.4f %d %d %d\n",
+        ClampedThrottle, ClampedBrake, ClampedSteer, ActionFlag, ActionSeq, KeysMask);
+    int32 Sent = 0;
+    UdpSocket->SendTo(reinterpret_cast<const uint8*>(Msg), Length, Sent, *PythonAddr);
+}
+
 void ACareerBridgeGameMode::HandleWindowCommand(const FString& Cmd)
 {
     if (Cmd == TEXT("QUIT"))
@@ -2633,6 +2679,18 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
 
     Root->TryGetStringField(TEXT("run_mode"), RunMode);
     Root->TryGetStringField(TEXT("notice"), StatusNotice);
+    int32 IncomingToastSeq = 0;
+    FString IncomingToastText;
+    if (Root->TryGetNumberField(TEXT("toast_seq"), IncomingToastSeq) && IncomingToastSeq > LastToastSeq)
+    {
+        Root->TryGetStringField(TEXT("toast_text"), IncomingToastText);
+        if (bInitialStateReceived && !IncomingToastText.IsEmpty())
+        {
+            HudToastText = IncomingToastText;
+            HudToastExpireTime = Elapsed + 2.4;
+        }
+        LastToastSeq = IncomingToastSeq;
+    }
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
     Root->TryGetStringField(TEXT("active_ue_level"), ActiveUeLevel);
     Root->TryGetStringField(TEXT("active_spline_name"), ActiveSplineName);
@@ -3026,7 +3084,8 @@ bool ACareerBridgeGameMode::PollHostPackets()
 
         const bool bSnapshot = FCStringAnsi::Strnicmp(Packet, "SNAP ", 5) == 0;
         const bool bTraffic = FCStringAnsi::Strnicmp(Packet, "TRAF ", 5) == 0;
-        if (!bSnapshot && !bTraffic)
+        const bool bGhost = FCStringAnsi::Strnicmp(Packet, "GHOST ", 6) == 0;
+        if (!bSnapshot && !bTraffic && !bGhost)
         {
             const FString Line = FString(UTF8_TO_TCHAR(Packet)).TrimStartAndEnd();
             if (Line.StartsWith(TEXT("HELLO ")))
@@ -3060,6 +3119,11 @@ bool ACareerBridgeGameMode::PollHostPackets()
             *Text++ = static_cast<TCHAR>(*Byte);
         }
         *Text = 0;
+        if (bGhost)
+        {
+            ParseGhostPacket(UdpNumericText.GetData() + 6);
+            continue;
+        }
         const TCHAR* Cursor = UdpNumericText.GetData() + 5;
         if (bTraffic)
         {
@@ -3611,6 +3675,201 @@ void ACareerBridgeGameMode::PrewarmTrafficPool()
     for (int32 i = 0; i < MAX_TRAFFIC_CARS; ++i)
     {
         EnsureTrafficSlotModel(TrafficPool[i], i % 6);
+    }
+}
+
+void ACareerBridgeGameMode::ParseGhostPacket(const TCHAR* Fields)
+{
+    const TCHAR* Parts[12];
+    int32 NumParts = 0;
+    const TCHAR* Cursor = Fields;
+    while (*Cursor && NumParts < UE_ARRAY_COUNT(Parts))
+    {
+        while (*Cursor && FChar::IsWhitespace(*Cursor))
+        {
+            ++Cursor;
+        }
+        if (!*Cursor)
+        {
+            break;
+        }
+        Parts[NumParts++] = Cursor;
+        while (*Cursor && !FChar::IsWhitespace(*Cursor))
+        {
+            ++Cursor;
+        }
+    }
+    if (NumParts < 1 || FCString::Atoi(Parts[0]) == 0)
+    {
+        bGhostVisible = false;
+        bGhostPoseValid = false;
+        return;
+    }
+    if (NumParts < 10)
+    {
+        return;
+    }
+    const double Wx = FCString::Atod(Parts[1]);
+    const double Wy = FCString::Atod(Parts[2]);
+    const double Wz = FCString::Atod(Parts[3]);
+    const double Heading = FCString::Atod(Parts[4]);
+    const double Pitch = FCString::Atod(Parts[5]);
+    const double Roll = FCString::Atod(Parts[6]);
+    const double SteerDeg = FCString::Atod(Parts[7]);
+    const double SpeedMps = FCString::Atod(Parts[8]);
+    FString DesignToken(Parts[9]);
+    DesignToken.TrimStartAndEndInline();
+    if (!FMath::IsFinite(Wx) || !FMath::IsFinite(Wy) || !FMath::IsFinite(Wz))
+    {
+        return;
+    }
+    GhostTargetWorldPosCm = CdToUeLocation(Wx, Wy, Wz);
+    GhostTargetQuat = FRotator(Pitch, CdHeadingToUeYaw(Heading), Roll).Quaternion();
+    GhostSteerDeg = FMath::IsFinite(SteerDeg) ? SteerDeg : 0.0;
+    GhostSpeedMps = FMath::IsFinite(SpeedMps) ? SpeedMps : 0.0;
+    GhostDesignId = DesignToken;
+    bGhostVisible = true;
+}
+
+void ACareerBridgeGameMode::EnsureGhostVisual(const FString& DesignId)
+{
+    const FString TargetId = DesignId.IsEmpty() ? TEXT("gr86-2022-premium-6mt") : DesignId;
+    if (GhostBodyActor && LoadedGhostDesignId == TargetId)
+    {
+        return;
+    }
+    const FVehicleVisualAsset* Spec = VehicleCatalog.Find(TargetId);
+    if (!Spec)
+    {
+        Spec = VehicleCatalog.Find(TEXT("gr86-2022-premium-6mt"));
+    }
+    if (!Spec)
+    {
+        return;
+    }
+    UStaticMesh* BodyMesh = LoadCachedMesh(Spec->BodyMeshPath);
+    if (!BodyMesh)
+    {
+        return;
+    }
+    if (!GhostTranslucentMid)
+    {
+        if (UMaterialInterface* GlassBase = LoadObject<UMaterialInterface>(
+                nullptr, TEXT("/Game/CoastSprint/Vehicles/Materials/M_CarGlass_Clear.M_CarGlass_Clear")))
+        {
+            GhostTranslucentMid = UMaterialInstanceDynamic::Create(GlassBase, this);
+            if (GhostTranslucentMid)
+            {
+                GhostTranslucentMid->SetVectorParameterValue(TEXT("TintColor"), FLinearColor(0.28f, 0.85f, 1.0f, 1.0f));
+                GhostTranslucentMid->SetVectorParameterValue(TEXT("BaseColor"), FLinearColor(0.28f, 0.85f, 1.0f, 1.0f));
+                GhostTranslucentMid->SetScalarParameterValue(TEXT("Opacity"), 0.36f);
+            }
+        }
+    }
+    if (!GhostBodyActor)
+    {
+        FActorSpawnParameters Params;
+        Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+        GhostBodyActor = GetWorld()->SpawnActor<AStaticMeshActor>(
+            AStaticMeshActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+        if (!GhostBodyActor)
+        {
+            return;
+        }
+        GhostBodyActor->SetActorHiddenInGame(true);
+    }
+    UStaticMeshComponent* BodyComp = GhostBodyActor->GetStaticMeshComponent();
+    BodyComp->SetMobility(EComponentMobility::Movable);
+    BodyComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    BodyComp->SetGenerateOverlapEvents(false);
+    BodyComp->SetCastShadow(false);
+    BodyComp->SetStaticMesh(BodyMesh);
+    if (GhostTranslucentMid)
+    {
+        const int32 NumMats = BodyComp->GetNumMaterials();
+        for (int32 i = 0; i < NumMats; ++i)
+        {
+            BodyComp->SetMaterial(i, GhostTranslucentMid);
+        }
+    }
+    static const TCHAR* GhostWheelNames[4] = {
+        TEXT("GhostWheelFL"), TEXT("GhostWheelFR"), TEXT("GhostWheelRL"), TEXT("GhostWheelRR")
+    };
+    GhostWheelRadiusM = FMath::Max(0.15, Spec->WheelRadiusM);
+    for (int32 w = 0; w < 4; ++w)
+    {
+        if (!GhostWheelComps[w])
+        {
+            UStaticMeshComponent* Wheel = NewObject<UStaticMeshComponent>(GhostBodyActor, GhostWheelNames[w]);
+            Wheel->SetMobility(EComponentMobility::Movable);
+            Wheel->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Wheel->SetGenerateOverlapEvents(false);
+            Wheel->SetCastShadow(false);
+            Wheel->SetupAttachment(GhostBodyActor->GetRootComponent());
+            Wheel->RegisterComponent();
+            GhostWheelComps[w] = Wheel;
+        }
+        UStaticMesh* WheelMesh = LoadCachedMesh(Spec->WheelMeshPaths[w]);
+        GhostWheelComps[w]->SetStaticMesh(WheelMesh);
+        GhostWheelComps[w]->SetRelativeLocation(Spec->WheelHubsCm[w]);
+        if (GhostTranslucentMid)
+        {
+            const int32 NumMats = GhostWheelComps[w]->GetNumMaterials();
+            for (int32 i = 0; i < NumMats; ++i)
+            {
+                GhostWheelComps[w]->SetMaterial(i, GhostTranslucentMid);
+            }
+        }
+    }
+    LoadedGhostDesignId = TargetId;
+}
+
+void ACareerBridgeGameMode::UpdateGhostVisual(float DeltaSeconds)
+{
+    const bool bShouldShow = bGhostVisible && (RacePhaseCode == 1 || RacePhaseCode == 2 || RacePhaseCode == 3);
+    if (!bShouldShow)
+    {
+        if (GhostBodyActor && !GhostBodyActor->IsHidden())
+        {
+            GhostBodyActor->SetActorHiddenInGame(true);
+        }
+        return;
+    }
+    EnsureGhostVisual(GhostDesignId);
+    if (!GhostBodyActor)
+    {
+        return;
+    }
+    const double Dt = FMath::Clamp(double(DeltaSeconds), 0.0005, 0.05);
+    if (!bGhostPoseValid || FVector::DistSquared(GhostSmoothedWorldPosCm, GhostTargetWorldPosCm) > 2500.0 * 2500.0)
+    {
+        GhostSmoothedWorldPosCm = GhostTargetWorldPosCm;
+        GhostSmoothedQuat = GhostTargetQuat;
+        bGhostPoseValid = true;
+    }
+    else if (RacePhaseCode != 3)
+    {
+        const double Alpha = 1.0 - FMath::Exp(-Dt / 0.030);
+        GhostSmoothedWorldPosCm = FMath::Lerp(GhostSmoothedWorldPosCm, GhostTargetWorldPosCm, Alpha);
+        GhostSmoothedQuat = FQuat::Slerp(GhostSmoothedQuat, GhostTargetQuat, Alpha).GetNormalized();
+    }
+    const FVector RenderPosCm = GhostSmoothedWorldPosCm - FVector(CellShiftCm, 0.0, 0.0);
+    GhostBodyActor->SetActorLocationAndRotation(RenderPosCm, GhostSmoothedQuat.Rotator(), false, nullptr, ETeleportType::None);
+    if (GhostBodyActor->IsHidden())
+    {
+        GhostBodyActor->SetActorHiddenInGame(false);
+    }
+    if (RacePhaseCode != 3)
+    {
+        GhostWheelSpinDeg = FMath::Fmod(GhostWheelSpinDeg - (GhostSpeedMps / GhostWheelRadiusM) * (180.0 / PI) * Dt, 360.0);
+    }
+    for (int32 w = 0; w < 4; ++w)
+    {
+        if (GhostWheelComps[w])
+        {
+            const double Steer = (w < 2) ? GhostSteerDeg : 0.0;
+            GhostWheelComps[w]->SetRelativeRotation(FRotator(GhostWheelSpinDeg, Steer, 0.0));
+        }
     }
 }
 
@@ -5869,6 +6128,16 @@ void ACareerBridgeGameMode::BeginPlay()
         CameraModeIdx = FMath::Clamp(SavedCamMode, 0, 3);
         bDriverCam = (CameraModeIdx == 3);
     }
+    double SavedDeadzone = 0.10;
+    if (GConfig && GConfig->GetDouble(TEXT("/Script/CoastalCareerUE.CoastalSettings"), TEXT("GamepadDeadzone"), SavedDeadzone, GGameUserSettingsIni))
+    {
+        GamepadDeadzone = FMath::Clamp(SavedDeadzone, 0.0, 0.30);
+    }
+    double SavedExponent = 1.50;
+    if (GConfig && GConfig->GetDouble(TEXT("/Script/CoastalCareerUE.CoastalSettings"), TEXT("GamepadSteerExponent"), SavedExponent, GGameUserSettingsIni))
+    {
+        GamepadSteerExponent = FMath::Clamp(SavedExponent, 1.0, 2.5);
+    }
     if (FParse::Param(CmdLine, TEXT("DriverCam")))
     {
         bDriverCam = true;
@@ -6785,10 +7054,16 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
 
     int32 KeysMask = 0;
     int32 ActionFlag = 0;
+    double AnalogThrottle = 0.0;
+    double AnalogBrake = 0.0;
+    double AnalogSteer = 0.0;
+    bool bUseAnalogPacket = false;
     bRearViewHeld = false;
     if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
     {
-        if (PC->WasInputKeyJustPressed(EKeys::Escape))
+        const bool bEscPressed = PC->WasInputKeyJustPressed(EKeys::Escape)
+            || PC->WasInputKeyJustPressed(EKeys::Gamepad_Special_Right);
+        if (bEscPressed)
         {
             if (RacePhaseCode == 0 && CurrentScreen != EAtelierScreen::Home)
             {
@@ -6820,14 +7095,23 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
                 ActionFlag = 1;
             }
         }
-        if (PC->WasInputKeyJustPressed(EKeys::C) && (RacePhaseCode == 1 || RacePhaseCode == 2))
+        const bool bCamToggle = PC->WasInputKeyJustPressed(EKeys::C)
+            || PC->WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Top);
+        if (bCamToggle && (RacePhaseCode == 1 || RacePhaseCode == 2))
         {
             CycleCameraMode(1);
             CameraToastExpireTime = Elapsed + 2.2;
+            HudToastText = FString::Printf(TEXT("视角已切换 · %s"), *GetCameraModeLabel());
+            HudToastExpireTime = Elapsed + 2.2;
         }
+        const bool bShiftDown = PC->IsInputKeyDown(EKeys::LeftShift) || PC->IsInputKeyDown(EKeys::RightShift);
         if (PC->WasInputKeyJustPressed(EKeys::R) && RacePhaseCode != 0 && !(RacePhaseCode == 3 && bSettingsFromPause))
         {
-            ActionFlag = 2;
+            ActionFlag = (RacePhaseCode == 2 && !bShiftDown) ? 3 : 2;
+        }
+        if (PC->WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Right) && RacePhaseCode == 2)
+        {
+            ActionFlag = 3;
         }
         if (RacePhaseCode == 1 || RacePhaseCode == 2)
         {
@@ -6836,16 +7120,43 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
                 bHudHintsManualOverride = true;
                 bHudHintsVisible = !bHudHintsVisible;
             }
-            bRearViewHeld = RacePhaseCode == 2 && PC->IsInputKeyDown(EKeys::V);
+            bRearViewHeld = RacePhaseCode == 2
+                && (PC->IsInputKeyDown(EKeys::V) || PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder));
             if (PC->IsInputKeyDown(EKeys::W) || PC->IsInputKeyDown(EKeys::Up)) KeysMask |= 1;
             if (PC->IsInputKeyDown(EKeys::S) || PC->IsInputKeyDown(EKeys::Down)) KeysMask |= 2;
             if (PC->IsInputKeyDown(EKeys::A) || PC->IsInputKeyDown(EKeys::Left)) KeysMask |= 4;
             if (PC->IsInputKeyDown(EKeys::D) || PC->IsInputKeyDown(EKeys::Right)) KeysMask |= 8;
-            if (PC->WasInputKeyJustPressed(EKeys::Q)) KeysMask |= 16;
-            if (PC->WasInputKeyJustPressed(EKeys::E)) KeysMask |= 32;
+            if (PC->WasInputKeyJustPressed(EKeys::Q) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Down)) KeysMask |= 16;
+            if (PC->WasInputKeyJustPressed(EKeys::E) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Up)) KeysMask |= 32;
+
+            const double RawSteer = double(PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftX));
+            const double RawThrottle = double(PC->GetInputAnalogKeyState(EKeys::Gamepad_RightTriggerAxis));
+            const double RawBrake = double(PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftTriggerAxis));
+            const double Dz = FMath::Clamp(GamepadDeadzone, 0.0, 0.30);
+            const double AbsSteer = FMath::Abs(RawSteer);
+            if (AbsSteer > Dz && Dz < 0.99)
+            {
+                const double Norm = FMath::Clamp((AbsSteer - Dz) / (1.0 - Dz), 0.0, 1.0);
+                AnalogSteer = (RawSteer >= 0.0 ? 1.0 : -1.0) * FMath::Pow(Norm, FMath::Clamp(GamepadSteerExponent, 1.0, 2.5));
+            }
+            AnalogThrottle = RawThrottle > 0.04 ? FMath::Clamp((RawThrottle - 0.04) / 0.96, 0.0, 1.0) : 0.0;
+            AnalogBrake = RawBrake > 0.04 ? FMath::Clamp((RawBrake - 0.04) / 0.96, 0.0, 1.0) : 0.0;
+
+            const bool bKeyboardDriving = (KeysMask & 15) != 0;
+            const bool bGamepadInputNow = (FMath::Abs(AnalogSteer) > 0.0) || (AnalogThrottle > 0.0) || (AnalogBrake > 0.0);
+            if (bKeyboardDriving)
+            {
+                bGamepadActive = false;
+            }
+            else if (bGamepadInputNow)
+            {
+                bGamepadActive = true;
+            }
+            bUseAnalogPacket = bGamepadActive && !bKeyboardDriving;
         }
         else
         {
+            bGamepadActive = false;
             HandleMenuKeyboard(PC);
             if (RacePhaseCode == 0 && CurrentScreen == EAtelierScreen::Garage)
             {
@@ -6868,8 +7179,8 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
                 GarageHoldOrbitDir = 0;
             }
         }
-        if (PC->WasInputKeyJustPressed(EKeys::N)) KeysMask |= 64;
-        if (PC->WasInputKeyJustPressed(EKeys::M)) KeysMask |= 128;
+        if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right)) KeysMask |= 64;
+        if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) KeysMask |= 128;
     }
 
     if (bPerfBench && bBridgeConnected)
@@ -6944,7 +7255,14 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
 
     if (bBridgeConnected || bLiveGameHost)
     {
-        SendControlPacket(KeysMask, ActionFlag);
+        if (bUseAnalogPacket && !bPerfBench && DriveShotElapsed < 0.0)
+        {
+            SendAnalogControlPacket(AnalogThrottle, AnalogBrake, AnalogSteer, ActionFlag, KeysMask);
+        }
+        else
+        {
+            SendControlPacket(KeysMask, ActionFlag);
+        }
     }
     PollHostPackets();
     UpdateHudHints(DeltaSeconds);
@@ -6959,6 +7277,7 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
     UpdateWheelVisuals(DeltaSeconds);
     UpdateCockpitVisuals(DeltaSeconds);
     UpdateTrafficVisuals(DeltaSeconds);
+    UpdateGhostVisual(DeltaSeconds);
     UpdateCamera(DeltaSeconds);
     ApplyPendingCameraCut();
     UpdateCareerMarkers();

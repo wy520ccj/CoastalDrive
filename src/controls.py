@@ -76,3 +76,29 @@ class ConstantController:
 
     def sample(self, state, dt):
         return self.control
+
+
+class AnalogController:
+    """模拟量控制器（手柄/方向盘）；直接输出归一化连续控制量，不经过键盘速率裁剪。"""
+
+    def __init__(self):
+        self.steering = 0.0
+        self.throttle = 0.0
+        self.brake = 0.0
+        self.direction = 1
+
+    def set_analog(self, throttle: float, brake: float, steering: float, *, direction: int | None = None) -> None:
+        self.throttle = max(0.0, min(1.0, float(throttle)))
+        self.brake = max(0.0, min(1.0, float(brake)))
+        self.steering = max(-1.0, min(1.0, float(steering)))
+        if direction in (-1, 1):
+            self.direction = int(direction)
+
+    def clear(self) -> None:
+        self.steering = 0.0
+        self.throttle = 0.0
+        self.brake = 0.0
+        self.direction = 1
+
+    def sample(self, state, dt):
+        return Control(self.steering, self.throttle, self.brake, self.direction)

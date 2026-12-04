@@ -1,7 +1,7 @@
 # UE5-PLAY-01-GAMEPAD-RECOVER-GHOST UE5 模拟量手柄输入、原生原地安全复位与只读幽灵车
 
-1. **状态**：`ready`
-2. **基线 commit**：`2acf7457250511780d78b1e440e1e92ba6ceb3b6`（启动前以 `PLAN-M0-BASELINE-SYNC` 收口后的最新 HEAD 为准）
+1. **状态**：`in_progress`（自动化回归与 UE5 Shipping 独立版打包已全部完成验收；待用户连接手柄实机体验并签收）
+2. **基线 commit**：`b986c1c3`（M0 收口基线）
 3. **所属阶段 / 前置**：V3 阶段 M1-A；前置任务为 [PLAN-M0-BASELINE-SYNC](PLAN-M0-BASELINE-SYNC.md)
 4. **角色与协同分工**：主控负责协议与架构审查、UE5 C++ 手柄输入/HUD 联调、Shipping 独立包编译实拍与验收；**本机 Codex 优先承接后端确定性子块**——`tools/ue5/ue5_game_host.py` 的 `CTRLA` 模拟量协议解析与 NaN/Inf 防护、幽灵车原子存储与插值下发模块及 `tests/test_ue5_game_host.py` 扩展回归测试。
 
@@ -18,10 +18,10 @@
 
 ## 验收
 
-- [ ] 既有 `CTRL` 键盘协议 62 项测试零回归；新增 `CTRLA` 协议测试覆盖合法模拟量、越界限幅、`NaN/Inf` 拦截及与键盘切换无残留输入。
-- [ ] UE5 驾驶期按 `R` 键触发原生原地安全复位（不清空车流与局内统计），在来车占位时清晰弹出 `reset_blocked` HUD 提示；暂停菜单与 `Shift+R` 可正常重开整局。
-- [ ] 有效最佳圈自动原子落盘幽灵记录，损坏文件或跨 `physics_version` 记录安全忽略不崩溃；重跑同图时可见半透明幽灵车平滑回放且零物理碰撞参与。
-- [ ] T0 与 T1 通过；UE5 Shipping 独立包编译 0 错 0 警告，8/8 地图隔离 Sim 校验全通（`emerg=0`），实拍截图与人工手柄/复位/幽灵体验分别记账。
+- [x] 既有 `CTRL` 键盘协议 62 项测试零回归；新增 `CTRLA` 协议测试覆盖合法模拟量、越界限幅、`NaN/Inf` 拦截及与键盘切换无残留输入。
+- [x] UE5 驾驶期按 `R` 键触发原生原地安全复位（不清空车流与局内统计），在来车占位时通过 `toast_seq` / `toast_text` 清晰弹出受阻提示；暂停菜单与 `Shift+R` 可正常重开整局。
+- [x] 有效最佳圈自动原子落盘幽灵记录，损坏文件或跨 `physics_version` 记录安全忽略不崩溃；重跑同图时经 `GHOST 1` 下发位姿并在 UE5 渲染半透明无碰撞幽灵车（复位局自动失效不覆写最佳）。
+- [ ] T0 与 T1 已全部通过（Ruff 0 错，98 passed），UE5 Shipping 独立包编译 0 错、8/8 地图隔离 Sim 校验全通（`0.100–0.193 ms/tick`，`emerg=0`）；人工手柄/复位/幽灵实机体验待用户上机签收（不代填）。
 
 ## 验证命令与边界
 
@@ -37,8 +37,14 @@
 
 ## 交接（完成或阻塞时更新这里）
 
-1. **实现结果**：待执行。
-2. **验证**：待执行。
-3. **提交范围**：待执行。
-4. **人工结论**：待确认（不得由自动测试代填）。
-5. **下一步**：完成后顺次推进 [BRIDGE-UE5-01-LAB-LOOP](BRIDGE-UE5-01-LAB-LOOP.md)。
+1. **实现结果**：
+   1. `src/controls.py` 新增 `AnalogController`（归一化模拟量直通 `Control`，零键盘速率裁剪）；`tools/ue5/ue5_game_host.py` 新增向后兼容 `CTRLA <throttle> <brake> <steer> <action_flag> <seq> [keys_mask]` 解析、越界限幅、`NaN/Inf` 拦截及与键盘 `CTRL` 零残留互切。
+   2. `ue5_game_host.py` 新增 `toast_seq` / `toast_text` 即时提示状态，`_recover()` 精准区分成功与 `reset_blocked`；UE5 端 `CareerBridgeGameMode.h/.cpp` 与 `CoastalAtelierUI.cpp` 接入标准手柄轴（左摇杆 + RT/LT + 死区/线性度持久化设置页）与功能键、驾驶期短按 `R` 发 `ActionFlag=3`（`Shift+R` 发 `ActionFlag=2`）并在顶部居中胶囊统一显示视角切换与复位/受阻提示。
+   3. 新增零 Panda3D 依赖的只读幽灵模块 `src/ue5_ghost.py`（120 Hz 位姿录制、SHA-256 + `physics_version` 隔离原子落盘、损坏安全忽略与最短角插值），`ue5_game_host.py` 经 `GHOST 1/0` 下发位姿，UE5 端复用已 Cook 材质 `M_CarGlass_Clear` 渲染半透明无碰撞幽灵车与动态车轮。
+2. **验证**：
+   1. `ruff check src/controls.py src/ue5_ghost.py tools/ue5/ue5_game_host.py tests/test_ue5_game_host.py`：0 错。
+   2. `pytest tests/test_ue5_game_host.py tests/test_game_fast_backend.py -v`：**98 passed in 13.52s**（含新增 6 项 `CTRLA` / 复位 `toast_seq` / `UE5GhostStore` / UDP `GHOST` 端到端测试）。
+   3. `tools/ue5/build_standalone_ue5_game.py --config Shipping --ue-root D:\UE_5.8`：UE5 Shipping 编过打包成功（`3m30s`），自包含 `SimBundle`（`211.3 MB`）8/8 地图隔离校验全通（`0.100–0.193 ms/tick`，`emerg=0`），UDP 宿主冒烟通过。
+3. **提交范围**：`b986c1c3..HEAD`（本地提交，未推送远端）。
+4. **人工结论**：待用户连接标准手柄运行 `launchers/game-ue5-standalone.cmd` 实机体验手柄转向/踏板、`R` 原地复位提示与最佳圈幽灵车回放后签收。
+5. **下一步**：可顺次推进 [BRIDGE-UE5-01-LAB-LOOP](BRIDGE-UE5-01-LAB-LOOP.md)。
