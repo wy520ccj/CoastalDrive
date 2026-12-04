@@ -86,22 +86,34 @@ def control_mode_label(options):
     return base + suffix
 
 
+class _LabShowBase(ShowBase):
+    """独立试验台窗口宿主，向工坊与车辆预览提供显式默认属性。"""
+
+    skin_index = 0
+    budget_origin = None
+
+    def challenge_presets(self, _spec):
+        return ()
+
+
 class VehicleLab(DirectObject):
     def __init__(self, *, offscreen=False, output=None, render_size=(1280, 720), workspace_vehicle=None, lab_workspace=None, engine=None, on_back=None, activate=True, scheme_root=None, workspace_path=None):
         self.owns_window = engine is None
+        self.offscreen = bool(offscreen)
         self.on_back = on_back
         if self.owns_window:
+            # 独立试验台采用单线程同步渲染，避免 Windows WGL /Draw 管线与动态 UI/FBO 并发引起视窗闪烁。
             loadPrcFileData("vehicle-lab", "\n".join(("window-title CoastalDrive · Vehicle Dynamics Lab",
-            f"win-size {render_size[0]} {render_size[1]}", "sync-video 1", "threading-model /Draw",
+            f"win-size {render_size[0]} {render_size[1]}", "sync-video 1",
             "window-type offscreen" if offscreen else "window-type onscreen", "audio-library-name null")))
-        self.engine = ShowBase() if engine is None else engine
+        self.engine = _LabShowBase() if engine is None else engine
         if self.owns_window:
             self.engine.finalizeExit = self.engine.taskMgr.stop
         self.engine.disableMouse()
         self.engine.setBackgroundColor(*LAB_BG)
         self.pipeline = (ScenePipeline(enable_shadows=True, max_lights=1, msaa_samples=4, shadow_bias=.0007)
                          if self.owns_window else engine.pipeline)
-        self.engine.camLens.setNearFar(.1, 1500)
+        self.engine.camLens.setNearFar(.4, 1200)
         self.font = theme.load_font("fonts/SourceHanSansSC-Bold.otf")
         # 同步按 64 ppu 等比缩放图集与几何留边，保持与 160 ppu 标题一致的视觉基线，避免小字下沉。
         self.font.setPixelsPerUnit(64)
@@ -132,6 +144,8 @@ class VehicleLab(DirectObject):
         self.last_report = None
         self._closed = False
         self._seeking = False
+        self._last_viewport_size = None
+        self._presented_run_state = None
         self.pointer_pressed = False
         self.entries = {}
         self.field_labels = {}
@@ -179,7 +193,7 @@ class VehicleLab(DirectObject):
         self.accept("wheel_up", self.scroll_parameter_help, [-1])
         self.accept("wheel_down", self.scroll_parameter_help, [1])
         self.accept("mouse1-up", self.set_pointer, [False])
-        for key in ('arrow_up', 'arrow_down', 'arrow_left', 'arrow_right', 'enter'):
+        for key in ('arrow_up', 'arrow_down', 'arrow_left', 'arrow_right', 'enter', 'control-a'):
             self.accept(key, self.workshop.key, [key])
         self.engine.taskMgr.add(self.update, "lab-update")
         self.resize()
@@ -259,12 +273,15 @@ class VehicleLab(DirectObject):
             entry["focus"] = 0
 
     def cycle_entry(self, direction):
-        if any(not panel.isHidden() for panel in (self.parameter_help.root, self.engineering_panel.root,
+        if any(not panel.isHidden() for panel in (self.details_panel, self.record_menu,
+                                                  self.parameter_help.root, self.engineering_panel.root,
                                                   self.design_loop.root, self.workshop.root, self.schemes.root,
                                                   self.road_retest.root)):
             return
         entries = [entry for entry in (*self.entries.values(), *self.manual_entries.values())
                    if not entry.isHidden() and entry.guiItem.getActive()]
+        if not entries:
+            return
         focused = next((i for i, entry in enumerate(entries) if entry.guiItem.getFocus()), None)
         index = (focused+direction)%len(entries) if focused is not None else (0 if direction > 0 else -1)
         self.blur_entries()
@@ -287,8 +304,17 @@ class VehicleLab(DirectObject):
             bar["value"] = min(1., max(0., bar["value"]+direction*.12))
 
     def close_option_menus(self):
+        closed = False
+        alive = []
         for menu in self._option_menus:
-            menu.hidePopupMenu()
+            if menu.isEmpty():
+                continue
+            alive.append(menu)
+            if menu.is_popup_open():
+                menu.hidePopupMenu()
+                closed = True
+        self._option_menus = alive
+        return closed
 
     def _prepare_popup(self):
         self.blur_entries()
@@ -430,14 +456,19 @@ class VehicleLab(DirectObject):
         self.notice.error(message)
 
     def choose_vehicle(self, label):
+        design = DESIGN_VEHICLES[self.vehicle_menu.selectedIndex]
         imported = self.engineered_config is not None
-        if imported and DESIGN_VEHICLES[self.vehicle_menu.selectedIndex].id == self.engineered_vehicle_id:
+        if imported and design.id == self.engineered_vehicle_id:
             self.refresh_configuration_note()
             return
         self.engineered_config = None
         self.engineered_vehicle_id = None
         self.parameter_metadata = None
         self.refresh_configuration_note()
+        if self.record is None and self.run_state is None:
+            self.scene.set_vehicle(design, design.config)
+            self.scene.frame_vehicle()
+            self.model_note.setText(f"{design.name} · 车型默认")
         self.notice.setText("车型已切换，原导入工程配置已解除；凸起试验需重新导入独立轮心工程模型"
                             if imported else "已选择车型；凸起试验需导入独立轮心工程模型")
 
@@ -458,6 +489,7 @@ class VehicleLab(DirectObject):
         if self.run_state is not None:
             self.run_state.paused = True
         self.playing = False
+        self.sync_transport_buttons()
         self.blur_entries()
         self.vehicle_menu.set(next(i for i, item in enumerate(DESIGN_VEHICLES) if item.id == design.id), fCommand=0)
         self.engineered_config = vehicle.config
@@ -582,7 +614,7 @@ class VehicleLab(DirectObject):
         self.entries["tire_load"].enterText("" if options.tire_reference_load is None else str(options.tire_reference_load))
         self.refresh_parameter_availability()
 
-    def start_experiment(self):
+    def start_experiment(self, *, backend=None):
         try:
             options = self.read_options()
             config = self.engineered_config or vehicle_design(options.vehicle_id).config
@@ -599,16 +631,20 @@ class VehicleLab(DirectObject):
             self.run_state = None
         self.record = None
         self.playing = False
+        self.pointer_pressed = False
+        self._presented_run_state = None
+        self.sync_transport_buttons()
         self.blur_entries()
         self.advanced_panel.hide()
         self.manual_panel.hide()
         self.details_panel.hide()
         self.record_menu.hide()
         self.clear_current_result()
+        resolved_backend = getattr(self, "solver_backend", "auto") if backend is None else backend
         try:
             self.run_state = LabExperiment(options, config=self.engineered_config,
                                            parameter_metadata=self.parameter_metadata,
-                                           backend=getattr(self, "solver_backend", "auto"))
+                                           backend=resolved_backend)
         except (ArithmeticError, ValueError, RuntimeError, OSError) as error:
             self.status.setText("初始化失败")
             self.show_error("试验初始化失败；工程模型入口：记录 → 导入工程模型"
@@ -616,7 +652,7 @@ class VehicleLab(DirectObject):
                                 and not (self.engineered_config or vehicle_design(options.vehicle_id).config).unsprung_enabled
                                 else "试验初始化失败", error)
             return
-        self.run_state.paused = False
+        self.run_state.paused = self.run_state.done
         self.scene.set_vehicle(self.run_state.design, self.run_state.config)
         self.scene.set_trial(options, self.run_state.snapshots[0].player)
         basis = "工程先验" if options.vehicle_id.startswith("gr86") else "设计模型"
@@ -670,6 +706,8 @@ class VehicleLab(DirectObject):
             return replace(options, speed_kph=30., duration=3., onset=.6)
         if mode == "cornering_braking":
             return replace(options, speed_kph=85., friction=.85, radius_m=80., onset=2., duration=10.)
+        if mode == "steady_cornering_braking":
+            return replace(options, speed_kph=75., friction=.85, radius_m=80., duration=14.)
         if mode == "mu_jump_cornering_braking":
             return replace(options, speed_kph=80., friction=.85, right_friction=.35,
                            radius_m=80., onset=2., duration=12.)
@@ -705,26 +743,39 @@ class VehicleLab(DirectObject):
         else:
             self.set_plot_group("转向响应")
 
+    def sync_transport_buttons(self):
+        if hasattr(self, "pause_button"):
+            paused_run = self.run_state is not None and not self.run_state.done and self.run_state.paused
+            self.pause_button["text"] = "继续" if paused_run else "暂停"
+        if hasattr(self, "playback_button"):
+            self.playback_button["text"] = "停放" if self.playing else "回放"
+
     def toggle_pause(self):
         if self.playing:
             self.playing = False
+            self.sync_transport_buttons()
             return
         if self.run_state is not None and not self.run_state.done:
             self.run_state.paused = not self.run_state.paused
             self.playing = False
             if not self.run_state.paused:
                 self.record = None
+            self.sync_transport_buttons()
+            return
+        active = self.record if self.record is not None else self.run_state
+        if active is not None:
+            self.toggle_playback()
 
     def single_step(self):
-        if self.run_state is None:
-            if self.record is not None:
+        if self.run_state is None or self.run_state.done:
+            active = self.record if self.record is not None else self.run_state
+            if active is not None:
                 self.playing = False
                 self.show_sample(self.view_index+1)
-                self.playhead = self.record.samples[self.view_index]["time"]
+                self.playhead = active.samples[self.view_index]["time"]
+                self.sync_transport_buttons()
             else:
                 self.show_error("尚无试验数据，请先开始试验。")
-            return
-        if self.run_state.done:
             return
         self.run_state.paused = True
         self.playing = False
@@ -735,6 +786,7 @@ class VehicleLab(DirectObject):
             self.show_error("物理求解失败，已保留完成部分", error)
         self.refresh_plots()
         self.show_sample(len(self.run_state.samples)-1)
+        self.sync_transport_buttons()
 
     def apply_manual(self):
         if tuple(MANEUVERS)[self.maneuver_menu.selectedIndex] != "manual":
@@ -770,6 +822,12 @@ class VehicleLab(DirectObject):
                               gear=int(values["gear"]) if config.finite_drivetrain else None,
                               clutch=values["clutch"]/100 if config.finite_drivetrain else None)
 
+    def hide_manual(self):
+        self.blur_entries()
+        if self.hovered_parameter is not None and self.hovered_parameter.startswith("manual."):
+            self.hovered_parameter = None
+        self.manual_panel.hide()
+
     def show_manual(self):
         if tuple(MANEUVERS)[self.maneuver_menu.selectedIndex] == "manual":
             self.blur_entries()
@@ -785,7 +843,11 @@ class VehicleLab(DirectObject):
         self.manual_panel.hide()
         self.details_panel.hide()
         self.record_menu.hide()
-        self.advanced_panel.show() if self.advanced_panel.isHidden() else self.advanced_panel.hide()
+        if self.advanced_panel.isHidden():
+            self.advanced_panel.show()
+        else:
+            self.hovered_parameter = None
+            self.advanced_panel.hide()
 
     def toggle_details(self):
         self.blur_entries()
@@ -823,7 +885,9 @@ class VehicleLab(DirectObject):
             action()
 
     def escape(self):
-        self.close_option_menus()
+        self.pointer_pressed = False
+        if self.close_option_menus():
+            return
         if not self.notice.root.isHidden():
             self.notice.dismiss()
             return
@@ -848,6 +912,7 @@ class VehicleLab(DirectObject):
             return
         for panel in (self.manual_panel, self.details_panel, self.advanced_panel, self.record_menu):
             if not panel.isHidden():
+                self.hovered_parameter = None
                 panel.hide()
                 return
         self.back_to_game()
@@ -896,7 +961,7 @@ class VehicleLab(DirectObject):
         if active is not None:
             duration = active.samples[-1]["time"]
             self.timeline["range"] = (0, max(duration, 1/120))
-            self.timeline["pageSize"] = max(duration, 1/120)
+            self.timeline["pageSize"] = max(duration / 20, 1/120)
             snapshots = active.snapshots
             base_snaps = None if self.baseline is None else self.baseline.snapshots
             self.scene.trajectory(snapshots, base_snaps)
@@ -1000,14 +1065,34 @@ class VehicleLab(DirectObject):
         # PGSlider的程序写值也会延迟发ADJUST；只有实际拖动才是分析输入。
         if self._seeking or not self.pointer_pressed:
             return
+        if self.run_state is None and self.record is None:
+            self._seeking = True
+            self.timeline["value"] = 0
+            self._seeking = False
+            return
         self.playing = False
         if self.run_state is not None and not self.run_state.paused:
             self.run_state.paused = True
         self.playhead = self.timeline.getValue()
         self.show_sample(round(self.playhead*120))
+        if hasattr(self, "sync_transport_buttons"):
+            self.sync_transport_buttons()
 
-    def set_pointer(self, pressed, event=None):
+    def set_pointer(self, pressed, event=None, *, track=False):
         # DirectGUI会屏蔽全局mouse1；按下从滑块自身进入，释放前消费最后位置。
+        if pressed and track and self.engine.mouseWatcherNode.hasMouse():
+            active = self.record if self.record is not None else self.run_state
+            if active is not None:
+                mouse = self.engine.mouseWatcherNode.getMouse()
+                left_x = self.timeline.getRelativePoint(self.engine.render2d, (mouse.x, 0, mouse.y)).x
+                low_x, high_x = self.timeline["frameSize"][0], self.timeline["frameSize"][1]
+                if high_x > low_x:
+                    ratio = max(0., min(1., (left_x - low_x) / (high_x - low_x)))
+                    lo, hi = self.timeline["range"]
+                    self.pointer_pressed = True
+                    self.timeline.guiItem.setValue(lo + ratio * (hi - lo))
+                    self.seek()
+                    return
         if not pressed:
             self.seek()
         self.pointer_pressed = pressed
@@ -1020,9 +1105,12 @@ class VehicleLab(DirectObject):
         if self.run_state is not None:
             self.run_state.paused = True
         self.playing = not self.playing
+        self.pointer_pressed = False
         self.playhead = active.samples[self.view_index]["time"]
-        if self.playhead >= active.samples[-1]["time"]:
+        if self.playing and self.playhead >= active.samples[-1]["time"]:
             self.playhead = 0.
+            self.show_sample(0)
+        self.sync_transport_buttons()
 
     def set_play_speed(self, selection):
         self.play_speed = {"1×": 1., "0.25×": .25, "0.5×": .5, "2×": 2.}[selection]
@@ -1107,6 +1195,9 @@ class VehicleLab(DirectObject):
             self.run_state = None
         self.record = record
         self.playing = False
+        self.pointer_pressed = False
+        self._presented_run_state = None
+        self.sync_transport_buttons()
         self.blur_entries()
         self.advanced_panel.hide()
         self.details_panel.hide()
@@ -1183,6 +1274,8 @@ class VehicleLab(DirectObject):
         from ui.lab_workbench import VIEWPORT
 
         aspect = self.engine.getAspectRatio()
+        win = self.engine.win
+        self._last_viewport_size = (win.getXSize(), win.getYSize()) if win is not None else aspect
         scale = min(1., aspect/(16/9))
         self.root.setScale(scale)
         view = self.engine.cam.node().getDisplayRegion(0)
@@ -1193,7 +1286,7 @@ class VehicleLab(DirectObject):
         self.scene.frame_vehicle()
 
     def present_summary(self, summary):
-        distance = summary["stopping_distance_m"]
+        distance = summary.get("stopping_distance_m")
         value = distance if distance is not None else summary["distance_m"]
         self.metric_label.setText("停车距离" if distance is not None else "行驶距离")
         self.metric.setText(f"{value:.2f} m")
@@ -1208,7 +1301,7 @@ class VehicleLab(DirectObject):
         self.result.setFg(MUTED)
         if self.baseline is not None:
             old_summary = self.baseline.metadata["summary"]
-            old = old_summary["stopping_distance_m"]
+            old = old_summary.get("stopping_distance_m")
             old_value = old if old is not None else old_summary["distance_m"]
             a_tag = control_mode_label(old_summary["options"])
             a_label = f"A · {a_tag}" if a_tag else "对照 A"
@@ -1229,7 +1322,10 @@ class VehicleLab(DirectObject):
         self.timing.setText(f"仿真 {summary['simulation_seconds']:.2f} s · 计算 {summary['compute_seconds']:.2f} s")
 
     def update(self, task):
-        self.resize()
+        win = self.engine.win
+        viewport_size = (win.getXSize(), win.getYSize()) if win is not None else self.engine.getAspectRatio()
+        if self._last_viewport_size != viewport_size:
+            self.resize()
         self.road_retest.update()
         self.design_loop.update()
         self.schemes.virtual_driver.update()
@@ -1241,34 +1337,52 @@ class VehicleLab(DirectObject):
                 except (ArithmeticError, ValueError, RuntimeError) as error:
                     self.show_error("物理求解失败，已停止并保留记录", error)
                 self.show_sample(len(run.samples)-1)
-            labels = {"stopped": "制动完成", "time_limit": "时长完成", "collision": "碰撞终止",
-                      "reset": "复位终止", "failed": "求解失败", "corridor_finished": "已驶出走廊"}
-            summary = run.summary()
-            status_text = labels[run.reason] if run.done else "已暂停" if run.paused else "离线计算中"
-            if run.done and run.options.maneuver == "iso_3888_2" and "iso_3888_2_report" in summary:
-                rep = summary["iso_3888_2_report"]
-                status_text = "走廊通过 (0 桩)" if rep["passed"] else f"走廊碰桩 {rep['hit_count']} 个"
-            elif run.done and run.options.maneuver == "fishhook" and "fishhook_report" in summary:
-                rep = summary["fishhook_report"]
-                status_text = "鱼钩双轮离地" if rep.get("two_wheel_lift") else "鱼钩无离地"
-            self.status.setText(status_text)
-            self.present_summary(summary)
+            run_token = (id(run), len(run.samples), run.paused, run.done, run.reason, self.baseline is not None)
+            if run_token != self._presented_run_state or (run.done and self.record is None):
+                labels = {"stopped": "制动完成", "time_limit": "时长完成", "collision": "碰撞终止",
+                          "reset": "复位终止", "failed": "求解失败", "corridor_finished": "已驶出走廊",
+                          "infeasible_precheck": "预检不可行", "steady_state_not_reached": "未达稳态"}
+                summary = run.summary()
+                status_text = labels.get(run.reason, run.reason or "试验完成") if run.done else "已暂停" if run.paused else "离线计算中"
+                if run.reason in ("corridor_finished", "time_limit") and run.options.maneuver == "iso_3888_2":
+                    rep = summary["iso_3888_2_report"]
+                    if not rep["completed_corridor"]:
+                        status_text = "走廊未完成" + (f" · 碰桩 {rep['hit_count']} 个" if rep["hit_count"] else "")
+                    else:
+                        status_text = "走廊通过 (0 桩)" if rep["passed"] else f"走廊碰桩 {rep['hit_count']} 个"
+                elif run.reason == "time_limit" and run.options.maneuver == "fishhook":
+                    rep = summary["fishhook_report"]
+                    status_text = "鱼钩试验未完成"
+                    if rep["two_wheel_lift"]:
+                        status_text = "鱼钩双轮离地"
+                    elif rep["completed"]:
+                        status_text = "鱼钩无离地"
+                self.status.setText(status_text)
+                self.present_summary(summary)
+                self._presented_run_state = run_token
             if run.done and self.record is None:
                 self.record = LabRecord.from_run(run)
                 if self.baseline is not None:
                     changes = changed_conditions(self.baseline, self.record)
                     self.notice.setText(f"B 已完成；与 A 的条件差异 {len(changes)} 项，可导出核对")
                 self.refresh_plots()
+                self.sync_transport_buttons()
         if perf_counter()-self.last_plot >= .1:
-            if run is not None and not run.paused:
+            if run is not None and not run.paused and not run.done:
                 self.refresh_plots()
             self.last_plot = perf_counter()
         if self.playing:
             active = self.record if self.record is not None else run
-            self.playhead += self.engine.clock.getDt()*self.play_speed
-            self.show_sample(round(self.playhead*120))
-            if self.playhead >= active.samples[-1]["time"]:
+            if active is None or not active.samples:
                 self.playing = False
+                self.sync_transport_buttons()
+            else:
+                dt = min(self.engine.clock.getDt(), .1)
+                self.playhead += dt*self.play_speed
+                self.show_sample(round(self.playhead*120))
+                if self.playhead >= active.samples[-1]["time"]:
+                    self.playing = False
+                    self.sync_transport_buttons()
         self.workshop.update()
         return task.cont
 
@@ -1289,6 +1403,9 @@ class VehicleLab(DirectObject):
 
     def userExit(self):
         self.engine.taskMgr.stop()
+
+    def close(self):
+        self.close_game()
 
     def close_game(self):
         if self._closed:

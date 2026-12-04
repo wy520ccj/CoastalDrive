@@ -48,3 +48,9 @@
 3. **提交范围**：`b986c1c3..HEAD`（本地提交，未推送远端）。
 4. **人工结论**：待用户连接标准手柄运行 `launchers/game-ue5-standalone.cmd` 实机体验手柄转向/踏板、`R` 原地复位提示与最佳圈幽灵车回放后签收。
 5. **下一步**：可顺次推进 [BRIDGE-UE5-01-LAB-LOOP](BRIDGE-UE5-01-LAB-LOOP.md)。
+
+## 2026-12-04 游戏缺陷修复
+
+- 250 ms 未收到 `CTRL` 或 `CTRLA` 即释放人工控制，正在运行的 AI 退出。新独立版用实际 UDP 发包复测，断包后油门归零，新输入可正常恢复。实时车轮与幽灵记录使用同一物理角度单位，旧格式幽灵文件保留，重跑后生成新格式。
+- `test_ue5_game_host.py`、`test_game_fast_backend.py`、`test_ai_highway_env.py` 及赛道、生涯、圈速与会话相关用例共 202 项通过。改动 Python 文件 Ruff 通过，0/17/23 三种子各 1,200 步无头通过。Shipping 编译打包与内嵌 Sim 的 8 图隔离校验通过。窗口验收覆盖车库重载、车辆试跑和生涯道路开启 AI，标准手柄与长时间驾驶待用户体验。
+- 当前基线 `60c0c6d0`，源码未提交。录制跨局和车库重载见 [BRIDGE-UE5-01](BRIDGE-UE5-01-LAB-LOOP.md#2026-12-04-遥测修复)，计时圈隔离见 [AI-ENV-01](AI-ENV-01-CPP-GYM-RL.md)。

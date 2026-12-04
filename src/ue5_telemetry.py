@@ -10,7 +10,9 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from lab_inputs import FIELDS
 from lab_maneuvers import path_error
 from lab_records import SCHEMA, LabRecord, export_record, model_fingerprint
 from lab_runtime import runtime_fingerprint
@@ -46,10 +48,11 @@ class UE5TelemetryRecorder:
         self.vehicle_config = vehicle_config
         self.map_id = str(map_id)
         self.run_mode = str(run_mode)
-        self.control_source = str(control_source)
+        self._default_control_source = str(control_source)
         self.controller_profile = None if controller_profile is None else dict(controller_profile)
         self._snapshots: list = []
         self._commands: list[VehicleCommand] = []
+        self._control_starts: list[tuple[int, str]] = []
         self._contact_epoch: int | None = None
         self.truncated = False
         self._source_start = model_fingerprint()
@@ -59,7 +62,14 @@ class UE5TelemetryRecorder:
     def frames(self) -> int:
         return len(self._snapshots)
 
-    def append(self, snapshot, command: VehicleCommand | None) -> None:
+    @property
+    def control_source(self) -> str:
+        sources = {source for _, source in self._control_starts}
+        if len(sources) > 1:
+            return "mixed"
+        return next(iter(sources), self._default_control_source)
+
+    def append(self, snapshot, command: VehicleCommand | None, *, control_source: str | None = None) -> None:
         if self.truncated:
             return
         cmd = VehicleCommand() if command is None else command
@@ -70,10 +80,14 @@ class UE5TelemetryRecorder:
             if snapshot.contact_epoch != self._contact_epoch or snapshot.tick != prev.tick + 1:
                 self._snapshots.clear()
                 self._commands.clear()
+                self._control_starts.clear()
         if len(self._snapshots) >= MAX_LIVE_TELEMETRY_TICKS:
             self.truncated = True
             return
         self._contact_epoch = snapshot.contact_epoch
+        source = self._default_control_source if control_source is None else control_source
+        if not self._control_starts or self._control_starts[-1][1] != source:
+            self._control_starts.append((snapshot.tick, source))
         self._snapshots.append(snapshot)
         self._commands.append(cmd)
 
@@ -88,7 +102,7 @@ class UE5TelemetryRecorder:
         start_time = float(snapshots[0].time)
         ticks = len(snapshots) - 1
         duration_s = ticks * FIXED_DT
-        start_speed_kph = max(0.0, min(320.0, abs(float(snapshots[0].player.speed)) * 3.6))
+        start_speed_kph = abs(float(snapshots[0].player.speed)) * 3.6
         ctrl_mode = "native"
         ctrl_ver = "v4.0"
         ctrl_fb = "truth"
@@ -100,11 +114,12 @@ class UE5TelemetryRecorder:
         options = LabOptions(
             vehicle_id=self.vehicle_design_id,
             maneuver="manual",
-            speed_kph=round(start_speed_kph, 3),
+            # 可编辑的试验参数使用试验台范围，实驾初速和时长由原始信号与汇总保存。
+            speed_kph=min(FIELDS["speed"][3], round(start_speed_kph, 3)),
             friction=float(self.vehicle_config.road_friction),
             abs_enabled=bool(self.vehicle_config.braking.abs_enabled),
             esc_enabled=bool(self.vehicle_config.stability.esc_enabled),
-            duration=max(0.5, round(duration_s, 4)),
+            duration=min(FIELDS["duration"][3], max(0.5, round(duration_s, 4))),
             controller_mode=ctrl_mode,
             controller_version=ctrl_ver,
             feedback_source=ctrl_fb,
@@ -133,6 +148,7 @@ class UE5TelemetryRecorder:
             "simulation_seconds": duration_s,
             "compute_seconds": 0.0,
             "reason": "stopped",
+            "stopping_distance_m": None,
             "distance_m": distance_m,
             "final_speed_kph": float(samples_tuple[-1]["speed"] or 0.0),
             "peak_ay_mps2": _peak_abs("ay"),
@@ -140,6 +156,11 @@ class UE5TelemetryRecorder:
             "peak_beta_deg": _peak_abs("beta"),
             "peak_roll_deg": _peak_abs("roll"),
         }
+        segment_ends = [tick for tick, _ in self._control_starts[1:]] + [snapshots[-1].tick + 1]
+        control_segments = [
+            {"start_tick": start, "end_tick_exclusive": end, "source": source}
+            for (start, source), end in zip(self._control_starts, segment_ends, strict=True)
+        ]
         metadata = {
             "schema": SCHEMA,
             "physics_hz": 120,
@@ -155,6 +176,7 @@ class UE5TelemetryRecorder:
             "driver": {
                 "kind": "ue5_live_drive",
                 "control_source": self.control_source,
+                "control_segments": control_segments,
                 "controller_profile": self.controller_profile,
             },
             "drive_context": {
@@ -181,5 +203,9 @@ class UE5TelemetryRecorder:
         safe_map = _SAFE_SEGMENT_RE.sub("_", self.map_id)
         safe_src = _SAFE_SEGMENT_RE.sub("_", self.control_source)
         folder = root / f"{stamp}-ue5-{safe_map}-{safe_src}"
-        export_record(record, folder)
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".telemetry-", dir=root) as staging:
+            pending = Path(staging) / folder.name
+            export_record(record, pending)
+            pending.rename(folder)
         return folder

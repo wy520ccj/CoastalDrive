@@ -135,7 +135,7 @@ def test_one_invalid_saved_draft_remains_visible_after_the_other_topic_loads_suc
     spec = REFERENCE_CHALLENGES[0]
     plans.save(spec, BuildDraft(brakes=1.1))
     data = json.loads(plans.path.read_text(encoding='utf-8'))
-    data['plans'][plans._key(spec)]['brakes'] = 2.
+    data['plans'][plans._key(spec, spec.version)]['brakes'] = 2.
     plans.path.write_text(json.dumps(data), encoding='utf-8')
     before = plans.path.read_bytes()
     app = VehicleLab(offscreen=True, output=tmp_path/'reports')

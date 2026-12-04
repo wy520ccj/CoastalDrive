@@ -593,3 +593,362 @@ def test_stage3_ui_play_speed_tire_observer_cones_and_standard_panel(workbench):
     app.run_state = None
     app.record = None
     app.set_options(LabOptions())
+
+
+def test_lab_close_alias_and_offscreen_attribute(workbench):
+    calls = []
+    fake = SimpleNamespace(close_game=lambda: calls.append("closed"))
+    VehicleLab.close(fake)
+    assert calls == ["closed"]
+    assert workbench.offscreen is True
+
+
+def test_escape_closes_open_popup_menu_without_exiting_or_closing_modal(workbench, monkeypatch):
+    app = workbench
+    exits = []
+    monkeypatch.setattr(app, "userExit", lambda: exits.append("exit"))
+    app.maneuver_menu.showPopupMenu()
+    assert app.maneuver_menu.is_popup_open()
+    app.escape()
+    assert not app.maneuver_menu.is_popup_open()
+    assert exits == []
+
+    app.toggle_advanced()
+    assert not app.advanced_panel.isHidden()
+    app.feedback_menu.showPopupMenu()
+    assert app.feedback_menu.is_popup_open()
+    app.escape()
+    assert not app.feedback_menu.is_popup_open()
+    assert not app.advanced_panel.isHidden()
+    app.escape()
+    assert app.advanced_panel.isHidden()
+    assert exits == []
+
+
+def test_disabled_option_menu_cannot_open_popup_and_hide_clears_highlight(workbench):
+    app = workbench
+    app.set_options(LabOptions(controller_mode="coord_abs_dyc"))
+    app.abs_menu.showPopupMenu()
+    assert not app.abs_menu.is_popup_open()
+    app.set_options(LabOptions())
+
+    app.esc_menu.showPopupMenu()
+    item = app.esc_menu.component("item1")
+    normal_color = item["frameColor"]
+    app.esc_menu._highlightItem(item, 1)
+    assert app.esc_menu.highlightedIndex == 1
+    app.esc_menu.hidePopupMenu()
+    assert app.esc_menu.highlightedIndex is None
+    assert item["frameColor"] == normal_color
+
+
+def test_schemes_refresh_does_not_leak_destroyed_option_menus(workbench):
+    app = workbench
+    app.schemes.show()
+    app.schemes.refresh()
+    app.schemes.refresh()
+    assert app.close_option_menus() is False
+    assert all(not menu.isEmpty() for menu in app._option_menus)
+    app.schemes.hide()
+
+
+def test_f1_help_covers_tire_model_and_all_standard_maneuver_metrics(workbench):
+    app = workbench
+    app.set_options(LabOptions(
+        maneuver="full_throttle_accel", speed_kph=0, duration=0.1,
+        controller_mode="coord_abs_dyc", tire_model="pacejka52",
+    ))
+    app.start_experiment()
+    while not app.run_state.done:
+        app.run_state.step()
+
+    app.parameter_help.show("tire_model")
+    assert "Pacejka 5.2" in app.parameter_help.details.getText()
+    app.parameter_help.show("abs")
+    assert "ABS 由协调控制" in app.parameter_help.details.getText()
+    app.parameter_help.show("metric.std.accel_0_60")
+    assert "0–60 km/h" in app.parameter_help.title.getText()
+    # 跨工况指标查询不应抛出 StopIteration
+    app.parameter_help.show("metric.std.moose_hit_count")
+    assert "碰桩总数" in app.parameter_help.title.getText()
+    app.parameter_help.hide()
+    app.run_state.close()
+    app.run_state = None
+    app.record = None
+    app.set_options(LabOptions())
+
+
+def test_single_step_and_transport_buttons_work_after_run_done(workbench):
+    app = workbench
+    app.set_options(LabOptions(maneuver="braking", speed_kph=20, duration=0.05))
+    app.start_experiment()
+    while not app.run_state.done:
+        app.run_state.step()
+    app.show_sample(0)
+    app.single_step()
+    assert app.view_index == 1
+    assert app.playhead == app.run_state.samples[1]["time"]
+
+    app.show_sample(len(app.run_state.samples) - 1)
+    app.toggle_playback()
+    assert app.playing and app.view_index == 0 and app.playback_button["text"] == "停放"
+    app.toggle_pause()
+    assert not app.playing and app.playback_button["text"] == "回放"
+    app.run_state.close()
+    app.run_state = None
+    app.record = None
+
+
+@pytest.mark.parametrize(("maneuver", "speed", "duration", "onset", "status"), [
+    ("iso_3888_2", 15., .3, .1, "走廊未完成"),
+    ("fishhook", 60., .6, .5, "鱼钩试验未完成"),
+])
+def test_incomplete_maneuver_retains_its_own_status(workbench, maneuver, speed, duration, onset, status):
+    from lab_metrics import standard_maneuver_analysis
+
+    app = workbench
+    app.set_options(LabOptions(maneuver=maneuver, speed_kph=speed, duration=duration, onset=onset))
+    app.start_experiment()
+    run = app.run_state
+    while not run.done:
+        run.step()
+    app.update(SimpleNamespace(cont=None))
+    assert app.status.getText() == status
+    if maneuver == "fishhook":
+        result = standard_maneuver_analysis(run.samples, run.snapshots, app.record.metadata["summary"]["options"],
+                                           run.reason, run.config)
+        assert result["verdict"] == "INCOMPLETE"
+        assert next(item for item in result["metrics"] if item["key"] == "std.fishhook_wheel_lift")["value"] is None
+
+
+def test_record_missing_distance_keeps_current_trial(workbench, tmp_path):
+    import json
+
+    from lab_records import export_record
+
+    app = workbench
+    app.set_options(LabOptions(speed_kph=20., duration=.05))
+    app.start_experiment()
+    run = app.run_state
+    while not run.done:
+        run.step()
+    app.update(SimpleNamespace(cont=None))
+    previous = app.record
+    folder = tmp_path / "damaged-record"
+    export_record(previous, folder)
+    path = folder / "experiment.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    del document["summary"]["distance_m"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert app.import_record(folder) is False
+    assert app.run_state is run and not run.closed
+    assert app.record is previous
+    assert not app.notice.root.isHidden()
+
+
+def test_ue5_live_telemetry_import_and_steady_cornering_status_labels(workbench, tmp_path):
+    from lab_records import export_record
+    from ue5_telemetry import UE5TelemetryRecorder
+    from vehicle_designs import vehicle_design
+
+    app = workbench
+    app.set_options(LabOptions(maneuver="braking", speed_kph=30, duration=0.05))
+    app.start_experiment()
+    while not app.run_state.done:
+        app.run_state.step()
+    design = vehicle_design("reference-rwd")
+    rec = UE5TelemetryRecorder(
+        vehicle_design_id=design.id,
+        vehicle_name=design.name,
+        vehicle_config=design.config,
+        map_id="coast-club",
+        run_mode="free_drive",
+    )
+    for snap in app.run_state.snapshots[:4]:
+        rec.append(snap, None)
+    live_dir = tmp_path / "ue5-live"
+    export_record(rec.build_record(), live_dir)
+    assert app.import_record(live_dir) is True
+    assert app.status.getText() == "实驾复盘"
+
+    # 稳态定圆弯道制动预检不可行时 update 不应因缺少状态文案而 KeyError
+    app.set_options(LabOptions(maneuver="steady_cornering_braking", speed_kph=90, radius_m=40, friction=0.3, duration=2.0))
+    app.start_experiment()
+    assert app.run_state.done and app.run_state.reason == "infeasible_precheck"
+    app.update(SimpleNamespace(cont=None))
+    assert app.status.getText() == "预检不可行"
+    app.run_state.close()
+    app.run_state = None
+    app.record = None
+    app.set_options(LabOptions())
+
+
+def test_lab_plot_dual_channel_titles_readout_and_nan_safety(workbench):
+    app = workbench
+    sample_row = {
+        "time": 0.0,
+        "fx_fl": 100.0, "fy_fl": -50.0,
+        "omega_fl": 42.0, "omega_rl": 40.0,
+        "speed": float("nan"), "est_speed": 10.0,
+    }
+    rec = SimpleNamespace(samples=(sample_row, {**sample_row, "time": 1 / 120}))
+    app.plots[0].keys = ("fx_fl", "fy_fl")
+    app.plots[0].update((None, rec))
+    assert "前轮" not in app.plots[0].title.getText()
+    assert "/" in app.plots[0].title.getText()
+    app.plots[0].seek(0.0)
+    assert "100 / -50" in app.plots[0].readout.getText()
+
+    app.plots[1].keys = ("speed", "est_speed")
+    app.plots[1].update((None, rec))
+    app.plots[1].seek(0.0)
+    assert "— / 10" in app.plots[1].readout.getText()
+    app.set_plot_group("制动响应")
+
+
+def test_lab_workspace_preserves_tire_model_and_play_speed_and_design_loop_drive(workbench, tmp_path, monkeypatch):
+    app = workbench
+    app.set_options(LabOptions(maneuver="braking", speed_kph=20, duration=0.05, tire_model="isotropic_circle"))
+    app.set_play_speed("2×")
+    ws = app.capture_workspace()
+    app.set_options(LabOptions(tire_model=None))
+    app.set_play_speed("1×")
+    ws.restore(app)
+    assert app.tire_model_menu.selectedIndex == 2
+    assert app.play_speed == 2.0 and app.play_speed_button["text"] == "2×"
+
+    # 无试验状态下切车应同步刷新车型提示
+    app.record = None
+    app.run_state = None
+    app.vehicle_menu.set(4)
+    assert "GR86" in app.model_note.getText()
+
+    # DesignLoopPanel.drive() 在离屏模式下不应触发 AttributeError: offscreen
+    app.set_options(LabOptions(maneuver="braking", speed_kph=20, duration=0.05))
+    app.start_experiment()
+    while not app.run_state.done:
+        app.run_state.step()
+    app.workspace_path = tmp_path / "ws-vehicle.json"
+    monkeypatch.setattr(app, "userExit", lambda: None)
+    app.design_loop.show()
+    app.design_loop.drive()
+    assert app.next_drive is True and app.workspace_vehicle is not None
+    assert app.driving_car_button["state"] == "normal"
+    app.design_loop.hide()
+    app.run_state.close()
+    app.run_state = None
+    app.record = None
+    app.set_play_speed("1×")
+    app.set_options(LabOptions())
+
+
+def test_workshop_mouse_focus_entry_responds_to_keyboard_keys(workbench):
+    app = workbench
+    panel = app.workshop
+    panel.show()
+    panel.action("challenge-tab", 2)
+    entry = panel.editor.challenge_entries["brake_share"]
+    before = float(entry.get())
+    # 模拟鼠标点击聚焦：仅设置 PGEntry 实际焦点，不改 DirectEntry["focus"]
+    entry.guiItem.setFocus(True)
+    assert entry["focus"] == 0 and entry.guiItem.getFocus()
+    panel.key("arrow_up")
+    assert float(entry.get()) > before
+    panel.key("escape")
+    assert not entry.guiItem.getFocus()
+    assert not panel.root.isHidden()
+    panel.hide()
+
+
+def test_tall_option_menu_opens_beside_trigger_and_does_not_close_on_opening_release(workbench):
+    from direct.gui import DirectGuiGlobals as DGG
+
+    app = workbench
+    screen = app.engine.render2d
+    for menu in (app.maneuver_menu, app.plot_menu):
+        btn_pos = menu.getPos(screen)
+        btn_scale = menu.getScale(screen)
+        b = menu["frameSize"]
+        assert menu.maxWidth == pytest.approx(b[1] - b[0])
+        assert menu.maxHeight == pytest.approx(b[3] - b[2])
+        assert menu.component("item0")["frameSize"] == b
+        btn_x0, btn_x1 = btn_pos.x + b[0] * btn_scale.x, btn_pos.x + b[1] * btn_scale.x
+        btn_z0, btn_z1 = btn_pos.z + b[2] * btn_scale.z, btn_pos.z + b[3] * btn_scale.z
+
+        initial = menu.get()
+        menu.showPopupMenu()
+        assert menu.is_popup_open()
+        popup = menu.popupMenu
+        p_pos = popup.getPos(screen)
+        p_scale = popup.getScale(screen)
+        pb = popup["frameSize"]
+        p_x0, p_x1 = p_pos.x + pb[0] * p_scale.x, p_pos.x + pb[1] * p_scale.x
+        p_z0, p_z1 = p_pos.z + pb[2] * p_scale.z, p_pos.z + pb[3] * p_scale.z
+        assert -1.0 <= p_x0 < p_x1 <= 1.0
+        assert -1.0 <= p_z0 < p_z1 <= 1.0
+        overlaps = not (p_x1 < btn_x0 or p_x0 > btn_x1 or p_z1 < btn_z0 or p_z0 > btn_z1)
+        assert not overlaps
+
+        # 模拟打开点击在松开瞬间触发悬停与 B1RELEASE：弹窗不得被立即关闭或误选
+        item = menu.component("item5")
+        menu._highlightItem(item, 5)
+        menu.selectHighlightedIndex()
+        app.engine.messenger.send(DGG.B1RELEASE + item.guiId, [None])
+        assert menu.is_popup_open()
+        assert menu.get() == initial
+
+        # 真正点击条目（按下+松开同一项）后选中并收起
+        menu._select_item(1)
+        assert not menu.is_popup_open()
+        assert menu.selectedIndex == 1
+    for menu in (app.vehicle_menu, app.esc_menu):
+        b = menu["frameSize"]
+        assert menu.maxWidth == pytest.approx(b[1] - b[0])
+        assert menu.maxHeight == pytest.approx(b[3] - b[2])
+        assert menu.component("item0")["frameSize"] == b
+    app.set_options(LabOptions())
+
+
+def test_post_experiment_idle_and_same_size_window_event_avoid_spurious_redraws(workbench, monkeypatch):
+    app = workbench
+    app.set_options(LabOptions(maneuver="braking", speed_kph=40, duration=0.1))
+    app.start_experiment()
+    while not app.run_state.done:
+        app.run_state.step()
+    app.update(SimpleNamespace(cont=None))
+
+    summary_calls = 0
+    plot_calls = 0
+    orig_summary = app.present_summary
+    orig_plots = app.refresh_plots
+    monkeypatch.setattr(app, "present_summary", lambda s: (orig_summary(s), summary_calls.__add__(0)))
+
+    def count_summary(summary):
+        nonlocal summary_calls
+        summary_calls += 1
+        return orig_summary(summary)
+
+    def count_plots():
+        nonlocal plot_calls
+        plot_calls += 1
+        return orig_plots()
+
+    monkeypatch.setattr(app, "present_summary", count_summary)
+    monkeypatch.setattr(app, "refresh_plots", count_plots)
+    app.last_plot = 0.0
+    for _ in range(10):
+        app.update(SimpleNamespace(cont=None))
+    assert summary_calls == 0
+    assert plot_calls == 0
+
+    # 同尺寸 window-event（例如 closeIme / 窗口聚焦切换）不应触发 FBO 重建
+    fm = app.pipeline._filtermgr
+    buf_sizes = [(b.getXSize(), b.getYSize()) for b in fm.buffers]
+    fm.windowEvent(app.engine.win)
+    assert [(b.getXSize(), b.getYSize()) for b in fm.buffers] == buf_sizes
+
+    app.run_state.close()
+    app.run_state = None
+    app.record = None
+    app.set_options(LabOptions())

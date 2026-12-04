@@ -136,18 +136,19 @@ def build_workbench(app):
     app.model_note.textNode.setWordwrap(38)
     app.cursor_label = app.text("t = 0.000 s", .88, .012, .033, LAB_TEXT, align=TextNode.ARight)
 
-    app.button("暂停", -.79, -.066, .21, app.toggle_pause)
+    app.pause_button = app.button("暂停", -.79, -.066, .21, app.toggle_pause)
     app.button("单步", -.56, -.066, .21, app.single_step)
-    app.button("回放", -.33, -.066, .21, app.toggle_playback)
+    app.playback_button = app.button("回放", -.33, -.066, .21, app.toggle_playback)
     app.play_speed_button = app.button("1×", -.11, -.066, .18, app.cycle_play_speed)
-    app.timeline = DirectSlider(parent=root, range=(0, 1), value=0, pageSize=1, scrollSize=0,
+    app.timeline = DirectSlider(parent=root, range=(0, 1), value=0, pageSize=.05, scrollSize=0,
         frameSize=(-.38, .38, -.032, .032), frameVisibleScale=(1, .14), frameColor=LAB_TRACK,
         thumb_frameColor=LAB_ACCENT_B, thumb_frameSize=(-.014, .014, -.024, .024),
         thumb_relief=DGG.FLAT, borderWidth=(0, 0), relief=DGG.FLAT,
         pos=(.47, 0, -.066), command=app.seek)
-    for control in (app.timeline, app.timeline.thumb):
-        control.bind(DGG.B1PRESS, app.set_pointer, [True])
-        control.bind(DGG.B1RELEASE, app.set_pointer, [False])
+    app.timeline.bind(DGG.B1PRESS, lambda event: app.set_pointer(True, event, track=True))
+    app.timeline.bind(DGG.B1RELEASE, app.set_pointer, [False])
+    app.timeline.thumb.bind(DGG.B1PRESS, app.set_pointer, [True])
+    app.timeline.thumb.bind(DGG.B1RELEASE, app.set_pointer, [False])
     app.text("时间轴 · 点击或拖动分析任意时刻", -.88, -.144, .028, MUTED)
     app.text("A 海岸蓝   ·   B 赛道橙", .88, -.144, .028, MUTED, align=TextNode.ARight)
 
@@ -272,7 +273,7 @@ def build_workbench(app):
     _card(app.manual_panel, "manual-card", (-.88, .88, -.16, .54), .026)
     DirectFrame(parent=app.manual_panel, frameColor=LAB_ACCENT_B, frameSize=(-.79, -.78, .408, .464))
     app.text("执行器输入", -.75, .422, .044, LAB_TEXT, parent=app.manual_panel, font=app.heading_font)
-    app.button("关闭 · Esc", .61, .436, .30, app.manual_panel.hide, parent=app.manual_panel)
+    app.button("关闭 · Esc", .61, .436, .30, app.hide_manual, parent=app.manual_panel)
     app.manual_entries = {}
     for i, (key, label, value) in enumerate((("throttle", "油门 %", 0), ("brake", "制动 %", 0),
                                              ("gear", "挡位", 1), ("clutch", "离合 %", 100))):

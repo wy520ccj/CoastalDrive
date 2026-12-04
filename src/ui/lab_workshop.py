@@ -56,7 +56,10 @@ class WorkshopPanel:
     def show(self):
         app = self.app
         app.blur_entries()
+        app.close_option_menus()
         app.design_loop.hide()
+        app.schemes.hide()
+        app.road_retest.hide()
         for panel in (app.advanced_panel, app.manual_panel, app.details_panel, app.record_menu,
                       app.parameter_help.root, app.engineering_panel.root):
             panel.hide()
@@ -161,7 +164,8 @@ class WorkshopPanel:
         app.engineered_config, app.engineered_vehicle_id = config, self.spec.design_id
         app.parameter_metadata = {'basis': self.spec.name+' · 固定原车A/B · 参考积分条件'}
         app.refresh_configuration_note()
-        app.start_experiment()
+        # 固定参考工坊奖牌与预算门槛在 reference 后端标定，保持与 BASE_CONFIG 一致。
+        app.start_experiment(backend="reference")
         if app.run_state is None:
             raise RuntimeError('工坊试验初始化失败')
 
@@ -198,8 +202,11 @@ class WorkshopPanel:
         self.editor.resize(self.app.engine.getAspectRatio())
         if self.phase is None:
             return
-        self.set_running(True)
         run = self.app.run_state
+        if run is None:
+            self.cancel()
+            return
+        self.set_running(True)
         self.editor.challenge_readouts['notice'].setText(f'{self.phase} · {run.elapsed:.1f} / {self.spec.options.duration:g} s')
         if not run.done:
             return
@@ -256,6 +263,7 @@ class WorkshopPanel:
             self.show_error('挑战车辆未保存，结果保留', error)
             return
         self.app.workspace_vehicle = vehicle
+        self.app.driving_car_button["state"] = DGG.NORMAL
         self.app.next_drive = True
         self.app.back_to_game()
 

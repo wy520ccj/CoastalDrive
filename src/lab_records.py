@@ -375,6 +375,14 @@ def load_record(folder):
     if not len(samples) == len(snapshots) == len(commands) or not samples:
         raise ValueError("信号、快照与输入记录长度不一致")
     summary = document["summary"]
+    if not isinstance(document["vehicle_name"], str):
+        raise TypeError("记录车型名称须为字符串")
+    for key, value in (("distance_m", summary["distance_m"]), ("compute_seconds", summary["compute_seconds"]),
+                       ("stopping_distance_m", summary.get("stopping_distance_m"))):
+        if key == "stopping_distance_m" and value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0.:
+            raise ValueError(f"试验汇总的 {key} 须为非负有限数")
     if (summary["ticks"] != len(samples)-1
             or not math.isclose(summary["simulation_seconds"], (len(samples)-1)/120, abs_tol=1e-9)):
         raise ValueError("试验汇总的拍数或时长与实际记录不一致")

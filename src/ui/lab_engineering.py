@@ -52,6 +52,9 @@ class EngineeringPanel:
         self.root.hide()
 
     def hide(self):
+        self.group_menu.hidePopupMenu()
+        if self.app.hovered_parameter is not None and self.app.hovered_parameter.startswith("metric."):
+            self.app.hovered_parameter = None
         self.root.hide()
 
     def show(self, *, group=None):

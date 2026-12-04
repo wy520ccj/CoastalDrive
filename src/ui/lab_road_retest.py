@@ -82,7 +82,13 @@ class RoadRetestPanel:
             self.app.show_error('请先从道路A/B页带入两套保存硬件。')
             return
         self.app.blur_entries()
-        self.app.record_menu.hide()
+        self.app.close_option_menus()
+        self.app.design_loop.hide()
+        self.app.workshop.hide()
+        self.app.schemes.hide()
+        for panel in (self.app.advanced_panel, self.app.manual_panel, self.app.details_panel,
+                      self.app.record_menu, self.app.parameter_help.root, self.app.engineering_panel.root):
+            panel.hide()
         if self.app.run_state is not None:
             self.app.run_state.paused = True
         self.app.playing = False

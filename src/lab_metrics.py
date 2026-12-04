@@ -6,7 +6,7 @@ from itertools import pairwise
 from statistics import mean
 
 from iso_ride import rough_road_ride_analysis
-from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, evaluate_iso_3888_2_cones
+from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, evaluate_iso_3888_2_cones, fishhook_completed
 from theory_baselines import (
     braking_curves,
     constant_speed_fuel_curve,
@@ -993,8 +993,6 @@ def _analyze_chirp_steer(rows, options):
             below = np.flatnonzero((fb >= peak_freq) & (mag <= thresh))
             if below.size:
                 bw_3db = float(fb[below[0]])
-            elif fb.size:
-                bw_3db = float(fb[-1])
 
             if fb[0] <= 1.0 <= fb[-1]:
                 phase_1hz = float(np.interp(1.0, fb, phase_deg))
@@ -1021,12 +1019,12 @@ def _analyze_chirp_steer(rows, options):
                "有效扫频带内输入-输出互谱相干度均值（越近 1 线性度越高）"),
     ]
     verdict = "DONE" if (dc_gain is not None and mean_coh is not None and mean_coh >= 0.75) else "PARTIAL"
-    notes = (
-        f"ISO 7401 扫频频响辨识完成：低频增益={dc_gain:.2f} 1/s，峰值={peak_gain:.2f}@{peak_freq:.2f} Hz，"
-        f"−3 dB 带宽={bw_3db:.2f} Hz，平均相干度 γ²={mean_coh:.3f}。"
-        if dc_gain is not None and peak_gain is not None and peak_freq is not None and bw_3db is not None and mean_coh is not None
-        else "扫频有效激励点不足，未能完整辨识频响曲线。"
-    )
+    notes = "扫频有效激励点不足，未能完整辨识频响曲线。"
+    if dc_gain is not None:
+        cutoff = (f"−3 dB 带宽={bw_3db:.2f} Hz" if bw_3db is not None
+                  else f"截至 {bode_data['freq_hz'][-1]:.2f} Hz 未测得 −3 dB 截止频率")
+        notes = (f"ISO 7401 扫频：低频增益={dc_gain:.2f} 1/s，峰值={peak_gain:.2f}@{peak_freq:.2f} Hz，"
+                 f"{cutoff}，平均相干度 γ²={mean_coh:.3f}。")
     return {"metrics": items, "verdict": verdict, "notes": notes, "bode": bode_data}
 
 
@@ -1053,7 +1051,11 @@ def _analyze_fishhook(rows, snapshots):
         if (loads[0] <= 1e-6 and loads[2] <= 1e-6) or (loads[1] <= 1e-6 and loads[3] <= 1e-6):
             two_wheel_lift = True
 
-    verdict = "LIFT" if two_wheel_lift else "PASS"
+    verdict = "INCOMPLETE"
+    if two_wheel_lift:
+        verdict = "LIFT"
+    elif fishhook_completed(rows):
+        verdict = "PASS"
     items = [
         metric("std.fishhook_counter_time", "反打触发时刻", "s", _finite(counter_time),
                "首峰转向后监测侧倾角速度过零触发反打的时刻"),
@@ -1063,11 +1065,13 @@ def _analyze_fishhook(rows, snapshots):
         metric("std.fishhook_min_side_load", "同侧双轮最小总轮荷", "N", _finite(min_side_load),
                "全程 min(Fz_FL+Fz_RL, Fz_FR+Fz_RR)，归零即发生双轮离地"),
         metric("std.fishhook_peak_ay", "峰值侧向加速度", "m/s²", _finite(peak_ay), "鱼钩全程侧向加速度绝对峰值"),
-        metric("std.fishhook_wheel_lift", "双轮同时离地判定", "1", 1.0 if two_wheel_lift else 0.0,
+        metric("std.fishhook_wheel_lift", "双轮同时离地判定", "1",
+               None if verdict == "INCOMPLETE" else float(two_wheel_lift),
                f"综合裁决：{verdict}（0=未双轮离地，1=发生双轮离地）"),
     ]
     notes = (
         f"NHTSA Fishhook 抗侧翻裁决：{verdict}；"
+        + ("反打与回正流程尚未完成，" if verdict == "INCOMPLETE" else "")
         + (f"反打时刻 {counter_time:.3f} s，" if counter_time is not None else "")
         + f"峰值侧倾 {peak_roll or 0:.2f}°，峰值 LTR={peak_ltr or 0:.3f}，同侧最小轮荷 {min_side_load or 0:.0f} N。"
     )

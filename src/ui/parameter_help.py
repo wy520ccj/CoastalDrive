@@ -43,7 +43,8 @@ BROWSER_LABELS = {"suspension_spring_rates":"轮心等效弹簧率",
 OPTION_FIELDS = {"speed": "speed_kph", "duration": "duration", "steer": "steering_deg",
                  "onset": "onset", "radius": "radius_m", "bump_height": "bump_height_m",
                  "bump_length": "bump_length_m", "bump_distance": "bump_distance_m",
-                 "sweep_end": "sweep_end_kph"}
+                 "sweep_end": "sweep_end_kph", "sine_freq": "sine_freq_hz",
+                 "chirp_end": "chirp_end_hz", "dwell": "dwell_s"}
 
 
 def display_value(value):
@@ -74,8 +75,8 @@ class ParameterHelp:
         self.buttons = [app.button("", -.98, .372 - i * .092, .76,
                                    lambda index=i: self.choose_item(index), parent=self.root)
                         for i in range(8)]
-        app.button("上一页", -1.21, -.438, .30, lambda: self.turn(-1), parent=self.root)
-        app.button("下一页", -.75, -.438, .30, lambda: self.turn(1), parent=self.root)
+        self.prev_button = app.button("上一页", -1.21, -.438, .30, lambda: self.turn(-1), parent=self.root)
+        self.next_button = app.button("下一页", -.75, -.438, .30, lambda: self.turn(1), parent=self.root)
         self.page_label = app.text("", -.98, -.532, .032, MUTED, parent=self.root, align=TextNode.ACenter)
         self.title = app.text("", -.47, .507, .043, parent=self.root, font=app.heading_font)
         self.content_scroll = DirectScrolledFrame(parent=self.root,
@@ -99,6 +100,7 @@ class ParameterHelp:
         self.root.hide()
 
     def hide(self):
+        self.groups.hidePopupMenu()
         self.root.hide()
 
     def choose_group(self, label):
@@ -117,7 +119,10 @@ class ParameterHelp:
                 button.show()
             else:
                 button.hide()
-        self.page_label.setText(f"{self.page + 1} / {(len(fields) + 7) // 8}")
+        total_pages = max(1, (len(fields) + 7) // 8)
+        self.page_label.setText(f"{self.page + 1} / {total_pages}")
+        self.prev_button["state"] = DGG.NORMAL if self.page > 0 else DGG.DISABLED
+        self.next_button["state"] = DGG.NORMAL if self.page + 1 < total_pages else DGG.DISABLED
 
     def turn(self, direction):
         last = (len(group_parameters(self.group)) - 1) // 8
@@ -160,9 +165,13 @@ class ParameterHelp:
             opts = summary["options"]
             cfg = config_from_document(record.metadata["vehicle_config"], vehicle_design(opts["vehicle_id"]).config)
             analysis = engineering_analysis(record.samples, record.snapshots, opts, summary["reason"], config=cfg)
-            item = next(item for item in (*analysis["metrics"], *analysis["ride"]["metrics"],
-                                          *analysis["iso_ride"]["metrics"], *analysis["theory"]["metrics"])
-                        if "metric."+item["key"] == key)
+            item = next((item for item in (
+                            *analysis["metrics"], *analysis["standard"]["metrics"],
+                            *analysis["ride"]["metrics"], *analysis["iso_ride"]["metrics"],
+                            *analysis["theory"]["metrics"])
+                        if "metric."+item["key"] == key), None)
+            if item is None:
+                return "当前试验工况未包含该统计指标", "当前指标：—"
             value = f"{item['value']:.5g}" if item["value"] is not None else "— 当前工况不适用"
             return "试验记录统计结果；"+item["note"], "当前指标："+value
         config,options,basis,design_id,parameter_metadata = self.configuration()
@@ -228,9 +237,12 @@ class ParameterHelp:
         if key.startswith("manual."):
             return basis, f"手动输入值：{app.manual_entries[key.split('.')[1]].get()}（点击确认输入后生效）"
         if key in EDITOR_INFO:
+            if key == "abs" and app.esc_menu.selectedIndex == 2:
+                return basis, f"当前选项：{app.abs_menu['text']}"
             menus = {"vehicle": app.vehicle_menu, "maneuver": app.maneuver_menu,
                      "abs": app.abs_menu, "esc": app.esc_menu, "plot": app.plot_menu,
-                     "road_class": app.road_class_menu, "feedback_source": app.feedback_menu}
+                     "road_class": app.road_class_menu, "feedback_source": app.feedback_menu,
+                     "tire_model": app.tire_model_menu}
             return basis, f"当前选项：{menus[key].get()}"
         value = current if len(current) <= 95 else current[:95] + "…（完整数值见工程 JSON）"
         return basis, f"配置值：{value}"
@@ -253,7 +265,8 @@ class ParameterHelp:
         for node in self.formula_nodes:
             node.removeNode()
         self.formula_nodes.clear()
-        bottom = self.details.getTightBounds(self.content)[0].z - .035
+        details_bounds = self.details.getTightBounds(self.content)
+        bottom = (details_bounds[0].z if details_bounds is not None else .34) - .035
         math_key = formula_key(key)
         if math_key=="suspension_spring_rates":
             config = self.configuration()[0]
@@ -305,7 +318,8 @@ class ParameterHelp:
             use="当前数值表示力速曲线在零速处的切线斜率；仿真阻尼力由完整分段力速表确定。"
         self.notes.setPos(-.47, bottom-.023)
         self.notes.setText(f"{algorithm}\n{use}\n\n数值来源\n{basis}\n\n对应源码\n{info.source}")
-        lower = min(-.58, self.notes.getTightBounds(self.content)[0].z-.04)
+        notes_bounds = self.notes.getTightBounds(self.content)
+        lower = min(-.58, (notes_bounds[0].z if notes_bounds is not None else -.58)-.04)
         self.content_scroll["canvasSize"] = (-.50, 1.35, lower, .46)
         self.content_scroll.verticalScroll["value"] = 0
         self.root.show()

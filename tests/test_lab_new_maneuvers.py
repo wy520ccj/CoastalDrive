@@ -325,3 +325,31 @@ def test_ue5_live_telemetry_recorder_round_trip_and_vv_compare(tmp_path):
     vv = compare_record_waveforms(loaded.samples, loaded.samples)
     assert vv["available"] is True
     assert vv["mean_iso_18571"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_live_telemetry_beyond_lab_duration_exports_the_complete_segment(tmp_path):
+    from game_fast_backend import FastGameSimulation
+    from simulation import Control
+    from ue5_telemetry import UE5TelemetryRecorder
+    from vehicle_designs import vehicle_design
+
+    design = vehicle_design("gr86-2022-premium-6mt")
+    recorder = UE5TelemetryRecorder(vehicle_design_id=design.id, vehicle_name=design.name, vehicle_config=design.config,
+                                    map_id="coast-club", run_mode="free_drive")
+    sim = FastGameSimulation(0, track="endless", road_shape="coast-club", traffic_count=0, config=design.config)
+    try:
+        control = Control(0., 0., 1., 1)
+        for _ in range(7202):
+            sim.step(control)
+            recorder.append(sim.snapshot(), sim.last_vehicle_command)
+        folder = recorder.export(tmp_path)
+    finally:
+        sim.close()
+
+    loaded = load_record(folder)
+    summary = loaded.metadata["summary"]
+    assert summary["options"]["duration"] == 60.
+    assert summary["simulation_seconds"] == pytest.approx(7201 / 120)
+    assert loaded.samples[-1]["time"] == pytest.approx(7201 / 120)
+    assert len(loaded.samples) == 7202
+    assert list(tmp_path.iterdir()) == [folder]

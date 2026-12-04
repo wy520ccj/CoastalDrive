@@ -27,6 +27,7 @@ from lab_fast_backend import (
 from lab_inputs import LabInputError, active_fields, validate_number
 from lab_maneuvers import (
     CIRCLE_BRAKING_MANEUVERS,
+    FISHHOOK_RECOVERY_S,
     ISO_3888_2_ENTRY_LEAD_M,
     PATH_MANEUVERS,
     SteadyStateCriteria,
@@ -35,6 +36,7 @@ from lab_maneuvers import (
     cruise_gear_for_speed,
     evaluate_iso_3888_2_cones,
     evaluate_steady_circle_window,
+    fishhook_completed,
     iso_3888_2_finish_distance,
     iso_3888_2_steering,
     path_command,
@@ -99,7 +101,6 @@ FISHHOOK_MAX_DWELL_S = .85
 FISHHOOK_ROLL_RATE_THRESHOLD_DEGPS = 1.5
 FISHHOOK_ROLL_RATE_FILTER_S = .05
 FISHHOOK_COUNTER_HOLD_S = 3.
-FISHHOOK_RECOVERY_S = .5
 
 MU_JUMP_DISTANCE_M = 10.
 GRAVITY_MPS2 = 9.81
@@ -855,7 +856,7 @@ class LabExperiment:
             summary["iso_3888_2_report"] = evaluate_iso_3888_2_cones(self.snapshots, self.config)
         if self.fishhook_report is not None:
             summary["phase"] = self.phase
-            summary["fishhook_report"] = dict(self.fishhook_report)
+            summary["fishhook_report"] = dict(self.fishhook_report, completed=fishhook_completed(self.samples))
         return summary
 
     def close(self):

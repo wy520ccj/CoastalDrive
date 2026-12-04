@@ -71,6 +71,7 @@ class LabScene:
         grid_node = self.root.attachNewNode(grid.create())
         grid_node.setShaderOff()
         grid_node.setLightOff()
+        grid_node.setDepthOffset(2)
         ambient = AmbientLight("lab-ambient")
         ambient.setColor((.015, .02, .025, 1))
         self.root.setLight(self.root.attachNewNode(ambient))
@@ -224,6 +225,9 @@ class LabScene:
                 side.setP(-90)
                 side.setZ(-.008)
                 side.setColor(*color)
+                side.setShaderOff()
+                side.setLightOff()
+                side.setDepthOffset(1)
         if options.maneuver == "iso_3888_2":
             self._build_iso_3888_2_cones(initial.position)
         elif options.maneuver in ("full_throttle_accel", "coastdown"):
@@ -244,6 +248,7 @@ class LabScene:
         border_node = self.surface_node.attachNewNode(border.create())
         border_node.setShaderOff()
         border_node.setLightOff()
+        border_node.setDepthOffset(3)
 
         # 用紧凑十字立牌与底部方座渲染全部橙白锥桶，零外部资产依赖。
         base_card = CardMaker("cone-base")
@@ -266,9 +271,8 @@ class LabScene:
                 fin.setColor(.96, .38, .08, 1)
                 band = holder.attachNewNode(stripe_card.generate())
                 band.setH(heading)
-                band.setY(.002 if heading == 0. else 0.)
-                band.setX(0. if heading == 0. else .002)
                 band.setTwoSided(True)
+                band.setDepthOffset(2)
                 band.setColor(.98, .98, .98, 1)
             holder.setShaderOff()
             holder.setLightOff()
@@ -282,6 +286,7 @@ class LabScene:
         gate_node = self.surface_node.attachNewNode(gate.create())
         gate_node.setShaderOff()
         gate_node.setLightOff()
+        gate_node.setDepthOffset(3)
 
     def _build_straight_markers(self, origin, maneuver):
         """直线加速 / 滑行工况的百米与 400 m 终点横线标尺。"""
@@ -297,6 +302,7 @@ class LabScene:
         node = self.surface_node.attachNewNode(lines.create())
         node.setShaderOff()
         node.setLightOff()
+        node.setDepthOffset(3)
 
     def close(self):
         # 共享窗口继续存在，随实验视图一并释放独立阴影缓冲。

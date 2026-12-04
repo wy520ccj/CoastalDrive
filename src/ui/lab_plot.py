@@ -46,7 +46,13 @@ class LabPlot:
         series = [rows for _, rows in indexed]
         self.labels = ["AB"[index] for index, _ in indexed]
         self.series = series
-        values = [row[key] for rows in series for row in rows for key in self.keys if row[key] is not None]
+        values = [
+            row[key]
+            for rows in series
+            for row in rows
+            for key in self.keys
+            if row[key] is not None and math.isfinite(row[key])
+        ]
         low, high = (min(values), max(values)) if values else (0., 1.)
         span = max(high-low, .1)
         power = 10**math.floor(math.log10(span/4))
@@ -87,7 +93,7 @@ class LabPlot:
                 connected = False
                 for index, row in enumerate(rows):
                     value = row[key]
-                    if value is None or (channel and index//6%2):
+                    if value is None or not math.isfinite(value) or (channel and index//6%2):
                         connected = False
                         continue
                     point = (x0+row["time"]/self.duration*(x1-x0), 0,
@@ -97,30 +103,44 @@ class LabPlot:
                 self.lines.attachNewNode(curve.create())
         signal = SIGNAL_BY_KEY[self.keys[0]]
         label = signal.label
+        unit = signal.unit
         if len(self.keys) == 2:
-            if self.keys[0].endswith("_fl"):
+            second = SIGNAL_BY_KEY[self.keys[1]]
+            if self.keys[0].endswith("_fl") and self.keys[1].endswith("_fr"):
                 label = label.replace(" FL", " · 前轮")
-            elif self.keys[0].endswith("_rl"):
+            elif self.keys[0].endswith("_rl") and self.keys[1].endswith("_rr"):
                 label = label.replace(" RL", " · 后轮")
-            elif self.keys[0] == "steering_request":
+            elif self.keys == ("steering_request", "steering"):
                 label = "转角请求 / 响应"
-        self.title.setText(f"{label}  /  {signal.unit}")
+            else:
+                label = f"{signal.label} / {second.label}"
+                if second.unit != signal.unit:
+                    unit = f"{signal.unit}, {second.unit}"
+        self.title.setText(f"{label}  /  {unit}")
 
     def seek(self, time):
         self.cursor.removeNode()
         self.cursor = self.root.attachNewNode("cursor")
         left, right, bottom, top = self.box
-        x = left+.145+min(1., time/self.duration)*(right-left-.205)
+        clamped = max(0., min(self.duration, time))
+        x = left+.145+(clamped/self.duration)*(right-left-.205)
         lines = LineSegs()
         lines.setColor(*LAB_TEXT)
         lines.moveTo(x, 0, bottom+.142)
         lines.drawTo(x, 0, top-.118)
         self.cursor.attachNewNode(lines.create())
         values = []
+        sample = round(clamped*120)
         for index, rows in enumerate(self.series):
-            sample = round(time*120)
-            value = rows[sample][self.keys[0]] if sample < len(rows) else None
             label = self.labels[index]
-            values.append(f"{label} {value:.4g}" if value is not None else f"{label} —")
+            if 0 <= sample < len(rows):
+                row = rows[sample]
+                formatted = [
+                    f"{row[key]:.4g}" if row[key] is not None and math.isfinite(row[key]) else "—"
+                    for key in self.keys
+                ]
+                values.append(f"{label} {' / '.join(formatted)}")
+            else:
+                values.append(f"{label} —")
         suffix = "  实线 / 虚线" if len(self.keys) > 1 else ""
-        self.readout.setText(f"t {time:.3f} s    {'   '.join(values)}{suffix}")
+        self.readout.setText(f"t {clamped:.3f} s    {'   '.join(values)}{suffix}")

@@ -237,15 +237,19 @@ class CareerPanel:
         self.reference_result_data = spec, draft, data, notice
         reference_result_page(self, spec, draft, data, notice)
 
+    @staticmethod
+    def _entry_focused(entry):
+        return bool(entry['focus'] or entry.guiItem.getFocus())
+
     def key(self, key):
         entries = tuple(self.challenge_entries.values())
-        if any(entry['focus'] for entry in entries):
+        if any(self._entry_focused(entry) for entry in entries):
             if key == 'control-a':
                 # DirectEntry不支持文字选择；数值框用此快捷键开始整值替换，Esc仍可还原。
-                next(entry for entry in entries if entry['focus']).enterText('')
+                next(entry for entry in entries if self._entry_focused(entry)).enterText('')
                 return
             if self.page == 'challenge' and key in ('arrow_up', 'arrow_down'):
-                name = next(name for name, entry in self.challenge_entries.items() if entry['focus'])
+                name = next(name for name, entry in self.challenge_entries.items() if self._entry_focused(entry))
                 self.action('challenge-step', (name, 1 if key == 'arrow_up' else -1))
                 return
             if key == 'enter' and not self.action('challenge-commit'):
@@ -315,7 +319,7 @@ class CareerPanel:
                 self.show_pause(self.page_progress, self.pause_event)
             elif self.page == 'challenge':
                 pending = {key: entry.get() for key, entry in self.challenge_entries.items()}
-                focused = next((key for key, entry in self.challenge_entries.items() if entry['focus']), None)
+                focused = next((key for key, entry in self.challenge_entries.items() if self._entry_focused(entry)), None)
                 self.show_challenge(self.page_progress, *self.challenge_data)
                 for key, raw in pending.items():
                     self.challenge_entries[key].enterText(raw)

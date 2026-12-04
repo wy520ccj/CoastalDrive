@@ -83,6 +83,10 @@ class DesignLoopPanel:
     def show(self):
         app = self.app
         app.blur_entries()
+        app.close_option_menus()
+        app.workshop.hide()
+        app.schemes.hide()
+        app.road_retest.hide()
         for panel in (app.advanced_panel, app.manual_panel, app.details_panel, app.record_menu,
                       app.parameter_help.root, app.engineering_panel.root):
             panel.hide()
@@ -150,7 +154,7 @@ class DesignLoopPanel:
             comparison.advance()
             self.progress.setText(f"游戏对照 {comparison.run.elapsed:.2f} s / "
                                   f"参考 {self.record.samples[-1]['time']:.2f} s")
-            duration = self.record.samples[-1]['time']
+            duration = max(self.record.samples[-1]['time'], 1e-6)
             self.progress_bar['frameSize'] = (0., 3.04*min(.98, comparison.run.elapsed/duration), -.60, -.58)
             if not comparison.done:
                 return
@@ -251,6 +255,7 @@ class DesignLoopPanel:
             self.app.show_error("车辆未应用，当前试验保留", error)
             return
         self.app.workspace_vehicle = vehicle
+        self.app.driving_car_button["state"] = DGG.NORMAL
         self.app.next_drive = True
         if not self.app.offscreen and self.app.on_back is None:
             try:

@@ -15,7 +15,7 @@ from vehicle_workspace import WorkspaceVehicle
 
 def reference_vehicle(record):
     """只有正常完成的参考试验可以作为已试验车辆。"""
-    if record.metadata["summary"]["reason"] not in ("stopped", "time_limit"):
+    if record.metadata["summary"]["reason"] not in ("stopped", "time_limit", "corridor_finished"):
         raise ValueError("请先完成一次正常结束的试验，再应用车辆或运行游戏对照。")
     if record.metadata.get("runtime_profile", "reference") != "reference":
         raise ValueError("请选择参考实验记录，游戏对照记录不能代替参考试验。")

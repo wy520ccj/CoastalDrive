@@ -32,6 +32,7 @@ class LabWorkspace:
     retest_state: dict | None = None
     road_class_index: int = 2
     feedback_index: int = 0
+    tire_model_index: int = 0
 
     @classmethod
     def capture(cls, app):
@@ -43,7 +44,8 @@ class LabWorkspace:
                    app.engineered_config, app.parameter_metadata, app.active_record(), app.baseline,
                    app.view_index, app.scene.camera_mode, app.play_speed, app.last_report,
                    app.workshop.capture(), app.schemes.virtual_driver.capture(), app.road_retest.capture(),
-                   app.road_class_menu.selectedIndex, app.feedback_menu.selectedIndex)
+                   app.road_class_menu.selectedIndex, app.feedback_menu.selectedIndex,
+                   app.tire_model_menu.selectedIndex)
 
     def restore(self, app):
         app.set_options(LabOptions(vehicle_id=self.vehicle_id, maneuver=self.maneuver))
@@ -59,10 +61,17 @@ class LabWorkspace:
         app.esc_menu.set(self.esc_index)
         app.road_class_menu.set(self.road_class_index, fCommand=0)
         app.feedback_menu.set(self.feedback_index, fCommand=0)
+        app.tire_model_menu.set(self.tire_model_index, fCommand=0)
         app.refresh_configuration_note()
         app.record, app.baseline = self.record, self.baseline
         app.last_report = self.last_report
-        app.scene.camera_mode, app.play_speed = self.camera_mode, self.play_speed
+        app.scene.camera_mode = self.camera_mode
+        speed_label = next(
+            (label for label, factor in (("0.25×", .25), ("0.5×", .5), ("1×", 1.), ("2×", 2.))
+             if abs(self.play_speed - factor) < 1e-6),
+            "1×",
+        )
+        app.set_play_speed(speed_label)
         if self.record is not None:
             options = LabOptions(**self.record.metadata["summary"]["options"])
             design = vehicle_design(options.vehicle_id)

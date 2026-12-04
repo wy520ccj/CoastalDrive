@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -17,7 +18,8 @@ import lab_batch
 
 from lab_experiment import ENGINEERING_PRESETS, LabExperiment, LabOptions
 from lab_fast_backend import fast_backend_available
-from lab_metrics import engineering_analysis
+from lab_game_comparison import reference_vehicle
+from lab_metrics import engineering_analysis, standard_maneuver_analysis
 from lab_records import LabRecord, export_record
 
 pytestmark = pytest.mark.skipif(not fast_backend_available(), reason="fast_engine.dll not built")
@@ -68,11 +70,13 @@ def test_standard_metrics_swd_moose_chirp_fishhook():
     assert m_swd["std.swd_yaw_ratio_175"] is not None
     assert m_swd["std.swd_lat_disp_107"] is not None
 
-    _, moose_an = _run_analysis("iso_3888_2", speed_kph=60.0)
+    moose, moose_an = _run_analysis("iso_3888_2", speed_kph=60.0)
     m_moose = _metric_map(moose_an)
     assert moose_an["standard"]["verdict"] == "PASS"
     assert m_moose["std.moose_hit_count"] == 0.0
     assert m_moose["std.moose_min_clearance"] > 0.0
+    assert moose.metadata["summary"]["reason"] == "corridor_finished"
+    assert reference_vehicle(moose).design_id == "reference-rwd"
 
     _, chirp_an = _run_analysis("chirp_steer", duration=10.0)
     m_ch = _metric_map(chirp_an)
@@ -88,6 +92,24 @@ def test_standard_metrics_swd_moose_chirp_fishhook():
     assert m_fh["std.fishhook_peak_roll"] > 1.0
     assert 0.0 < m_fh["std.fishhook_peak_ltr"] <= 1.0
     assert m_fh["std.fishhook_wheel_lift"] == 0.0
+
+
+def test_chirp_above_cutoff_throughout_band_has_no_measured_bandwidth():
+    f0, f1, duration = .1, 3.5, 14
+    rows = []
+    for tick in range(120 * duration + 1):
+        time = tick / 120
+        phase = math.tau * (f0 * time + .5 * (f1 - f0) * time**2 / duration)
+        steer_deg = 3. * math.sin(phase)
+        rows.append({"time": time, "steering": steer_deg, "yaw": -2. * math.radians(steer_deg)})
+    analysis = standard_maneuver_analysis(
+        rows, (), {"maneuver": "chirp_steer", "onset": 0., "sine_freq_hz": f0, "chirp_end_hz": f1},
+        "time_limit", None,
+    )
+    metrics = _metric_map({"standard": analysis})
+    assert metrics["std.chirp_dc_yaw_gain"] == pytest.approx(2.)
+    assert metrics["std.chirp_bw_3db_hz"] is None
+    assert "未测得 −3 dB 截止频率" in analysis["notes"]
 
 
 def test_export_record_writes_waveform_vv_and_standard_report(tmp_path):

@@ -3,6 +3,7 @@
 import math
 from functools import lru_cache
 
+from direct.gui import DirectGuiGlobals as DGG
 from direct.gui.DirectOptionMenu import DirectOptionMenu
 from direct.showbase import ShowBaseGlobal
 from panda3d.core import (
@@ -50,17 +51,51 @@ class LabOptionMenu(DirectOptionMenu):
     def __init__(self, parent=None, *, before_popup=None, **options):
         self.before_popup = before_popup
         self._fixed_frame_size = options.get("frameSize")
+        self._fixed_item_frame_size = options.get("item_frameSize")
         super().__init__(parent, **options)
         self.initialiseoptions(LabOptionMenu)
         self._apply_fixed_frame()
+        self._configure_popup_items()
 
     def _apply_fixed_frame(self):
         if self._fixed_frame_size is not None:
             self["frameSize"] = self._fixed_frame_size
 
+    def _configure_popup_items(self):
+        if self.popupMenu is None or self.popupMenu.isEmpty():
+            return
+        bounds = self._fixed_item_frame_size or self._fixed_frame_size
+        width = (bounds[1] - bounds[0]) if bounds is not None else self.maxWidth
+        row_h = (bounds[3] - bounds[2]) if bounds is not None else self.maxHeight
+        item_min_x = bounds[0] if bounds is not None else self.minX
+        item_max_x = bounds[1] if bounds is not None else self.maxX
+        item_min_z = bounds[2] if bounds is not None else self.minZ
+        item_max_z = bounds[3] if bounds is not None else self.maxZ
+        self.minX, self.maxX, self.minZ, self.maxZ = item_min_x, item_max_x, item_min_z, item_max_z
+        self.maxWidth, self.maxHeight = width, row_h
+        for index in range(len(self["items"])):
+            item = self.component(f"item{index}")
+            if item is not None:
+                item["frameSize"] = (item_min_x, item_max_x, item_min_z, item_max_z)
+                item.setPos(-item_min_x, 0, -item_max_z - index * row_h)
+                # 解除裸 B1RELEASE 关窗，改为仅在同条目完成按下+释放时选中并收起，
+                # 避免点击按钮展开时鼠标松开瞬间把弹窗误关。
+                item.unbind(DGG.B1RELEASE)
+                item["command"] = self._select_item
+                item["extraArgs"] = [index]
+        self.popupMenu["frameSize"] = (-.003, width + .003, -row_h * len(self["items"]) - .003, .003)
+
     def set(self, index, fCommand=1):
         super().set(index, fCommand=fCommand)
         self._apply_fixed_frame()
+
+    def _select_item(self, index):
+        self.set(index)
+        self.hidePopupMenu()
+
+    def selectHighlightedIndex(self, event=None):
+        # 采用桌面点击展开/点击选项模式，避免触发按钮松开时误选悬停项并立即关窗。
+        return
 
     def _highlightItem(self, item, index):
         item["frameColor"] = self["highlightColor"]
@@ -70,7 +105,27 @@ class LabOptionMenu(DirectOptionMenu):
         item["frameColor"] = frameColor
         self.highlightedIndex = None
 
+    def is_popup_open(self):
+        return (
+            not self.isEmpty()
+            and self.popupMenu is not None
+            and not self.popupMenu.isEmpty()
+            and not self.popupMenu.isHidden()
+        )
+
+    def hidePopupMenu(self, event=None):
+        if self.isEmpty() or self.popupMenu is None or self.popupMenu.isEmpty():
+            return
+        if self.highlightedIndex is not None:
+            item = self.component(f"item{self.highlightedIndex}")
+            if item is not None and not item.isEmpty():
+                item["frameColor"] = self["item_frameColor"]
+            self.highlightedIndex = None
+        super().hidePopupMenu(event)
+
     def showPopupMenu(self, event=None):
+        if self.isEmpty() or self["state"] == DGG.DISABLED:
+            return
         if self.before_popup is not None:
             self.before_popup()
         bounds = self._fixed_frame_size or self["frameSize"]
@@ -79,15 +134,27 @@ class LabOptionMenu(DirectOptionMenu):
         self.popupMenu["frameSize"] = (-.003, width + .003, -height - .003, .003)
         super().showPopupMenu(event)
         popup = self.popupMenu
-        popup.setPos(self, bounds[0], 0, bounds[2] - .006)
         screen = ShowBaseGlobal.render2d
+        popup.setPos(self, bounds[0], 0, bounds[2] - .006)
         pos, scale = popup.getPos(screen), popup.getScale(screen)
-        # 底部控件向上展开，其余列表与控件左边缘对齐向下展开。
-        if pos.z - height * scale.z < -.99:
-            popup.setZ(self, bounds[3] + .006 + height)
+        popup_h = height * scale.z
+        popup_w = width * scale.x
+        btn_pos = self.getPos(screen)
+        btn_top = btn_pos.z + bounds[3] * scale.z
+        btn_bot = btn_pos.z + bounds[2] * scale.z
+        # 优先在按钮下方展开；下方放不下则上方展开；上下都放不下（如 22 项工况/曲线列表）
+        # 则紧贴右侧展开，绝不遮盖触发按钮或落到光标正下方。
+        if btn_bot - .006 * scale.z - popup_h >= -.99:
+            popup.setPos(self, bounds[0], 0, bounds[2] - .006)
+        elif btn_top + .006 * scale.z + popup_h <= .99:
+            popup.setPos(self, bounds[0], 0, bounds[3] + .006 + height)
+        else:
+            right_edge = btn_pos.x + (bounds[1] + .014) * scale.x + popup_w
+            x_local = bounds[1] + .014 if right_edge <= .99 else bounds[0] - width - .014
+            popup.setPos(self, x_local, 0, bounds[3])
         pos = popup.getPos(screen)
-        popup.setX(screen, max(-.99, min(pos.x, .99 - width * scale.x)))
-        popup.setZ(screen, max(-.99 + height * scale.z, min(pos.z, .99)))
+        popup.setX(screen, max(-.99, min(pos.x, .99 - popup_w)))
+        popup.setZ(screen, max(-.99 + popup_h, min(pos.z, .99)))
 
 
 def rounded_panel(parent, name, box, color, radius=.025):

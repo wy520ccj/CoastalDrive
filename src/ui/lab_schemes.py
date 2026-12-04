@@ -140,8 +140,10 @@ class SchemesPanel:
     def show(self):
         app = self.app
         app.blur_entries()
+        app.close_option_menus()
         app.design_loop.hide()
         app.workshop.hide()
+        app.road_retest.hide()
         for panel in (app.advanced_panel, app.manual_panel, app.details_panel, app.record_menu,
                       app.parameter_help.root, app.engineering_panel.root):
             panel.hide()
@@ -195,9 +197,12 @@ class SchemesPanel:
         self.present()
 
     def build_menu(self, side):
-        if self.menus[side] is not None:
-            self.menus[side].hidePopupMenu()
-            self.menus[side].destroy()
+        old = self.menus[side]
+        if old is not None:
+            old.hidePopupMenu()
+            if old in self.app._option_menus:
+                self.app._option_menus.remove(old)
+            old.destroy()
         offset = self.indices[side]//6*6
         items = [f"{item.name[:19]}"
                  for item in self.schemes[offset:offset+6]] or ["暂无方案"]
@@ -205,7 +210,9 @@ class SchemesPanel:
                                lambda label: self.choose(side, offset), parent=self.root)
         self.menus[side] = menu
         menu.set(self.indices[side]-offset, fCommand=0)
-        menu["state"] = DGG.NORMAL if self.schemes else DGG.DISABLED
+        state = DGG.NORMAL if self.schemes else DGG.DISABLED
+        menu["state"] = state
+        menu["popupMarker_state"] = state
 
     def choose(self, side, offset):
         self.indices[side] = offset+self.menus[side].selectedIndex
@@ -345,5 +352,6 @@ class SchemesPanel:
             return
         self.hide()
         self.app.workspace_vehicle = item.vehicle
+        self.app.driving_car_button["state"] = DGG.NORMAL
         self.app.next_drive = True
         self.app.back_to_game()

@@ -349,11 +349,12 @@ class VirtualDriverPanel:
     def drive_slalom(self):
         try:
             item = self.checked_right()
-            item.vehicle.save()
+            item.vehicle.save(self.app.workspace_path)
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.app.show_error("B未进入过门课题，原对比保留", error)
             return
         self.app.workspace_vehicle = item.vehicle
+        self.app.driving_car_button["state"] = DGG.NORMAL
         self.app.next_drive = self.app.next_slalom = True
         self.app.back_to_game()
 

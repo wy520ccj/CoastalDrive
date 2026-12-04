@@ -424,7 +424,21 @@ class ScenePipeline(Pipeline):
         self._bloom_h_quad = bloom_h_quad
         self._bloom_v_quad = bloom_v_quad
         self._post_process_quad = postquad
+        self._guard_filtermgr_resize()
         self._apply_post_uniforms()
+
+    def _guard_filtermgr_resize(self) -> None:
+        """忽略同尺寸 window-event（如 closeIme/失焦/移动），避免无意义重建 FBO 引起视窗闪烁。"""
+        fm = self._filtermgr
+
+        def _resize_if_changed() -> None:
+            for index, buf in enumerate(fm.buffers):
+                mul, div, align = fm.sizes[index]
+                xsize, ysize = fm.getScaledSize(mul, div, align)
+                if buf.getXSize() != xsize or buf.getYSize() != ysize:
+                    buf.setSize(xsize, ysize)
+
+        fm.resizeBuffers = _resize_if_changed
 
     def __setattr__(self, name, value) -> None:
         super().__setattr__(name, value)

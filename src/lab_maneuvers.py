@@ -15,6 +15,15 @@ WHEELS = ("fl", "fr", "rl", "rr")
 ISO_3888_2_ENTRY_LEAD_M = 10.
 ISO_3888_2_CONE_RADIUS_M = .15
 ISO_3888_2_SPANS = ((0., 12.), (12., 25.5), (25.5, 36.5), (36.5, 49.), (49., 61.))
+FISHHOOK_RECOVERY_S = .5
+
+
+def fishhook_completed(rows):
+    """回正阶段的首个样本对应开始回正的控制拍。"""
+    if not rows or rows[-1].get("phase") != "recovery":
+        return False
+    recovery_start = next(row["time"] for row in rows if row.get("phase") == "recovery")
+    return rows[-1]["time"] - recovery_start >= FISHHOOK_RECOVERY_S - 1e-9
 
 
 def _cone_reach(config):
