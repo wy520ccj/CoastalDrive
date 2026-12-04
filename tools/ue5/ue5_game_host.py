@@ -44,6 +44,12 @@ loadPrcFileData("", "window-type none")
 loadPrcFileData("", "audio-library-name p3openal_audio")
 loadPrcFileData("", "notify-level warning")
 
+from ai.policy_runtime import (
+    DEFAULT_AI_WEIGHTS_REL,
+    AIController,
+    MLPPolicyRuntime,
+)
+from ai.rule_policy import RuleBaselinePolicy
 from audio.music import STATIONS
 from career import CHAPTERS, EVENT_BY_ID, EVENTS, PARTS, CareerProgress
 from career_courses import COURSES
@@ -513,6 +519,12 @@ class UE5GameHost:
         self._telemetry_recorder: UE5TelemetryRecorder | None = None
         self._telemetry_recording = False
         self._last_telemetry_dir = ""
+        self._ai_enabled = False
+        self._ai_policy_name = "ppo"
+        self._ai_controller: AIController | None = None
+        self._ai_label = ""
+        self._ai_assisted_run = False
+        self._ai_weights_path = self._resolve_ai_weights_path()
 
         self.session = self._create_menu_session()
 
@@ -544,6 +556,72 @@ class UE5GameHost:
                     self._winmm_period_active = True
             except OSError:
                 pass
+
+    @staticmethod
+    def _resolve_ai_weights_path() -> Path:
+        here = Path(__file__).resolve().parent
+        bundled = here / DEFAULT_AI_WEIGHTS_REL
+        if bundled.is_file():
+            return bundled
+        return here.parents[1] / DEFAULT_AI_WEIGHTS_REL
+
+    def _enable_ai(self, policy_name: str | None = None) -> bool:
+        if self.session.phase not in (Phase.DRIVING, Phase.COUNTDOWN):
+            self._emit_toast("请先发车进入驾驶后再开启 AI 驾驶")
+            return False
+        chosen = self._ai_policy_name if policy_name is None else str(policy_name).strip().lower()
+        if chosen not in ("ppo", "rule"):
+            chosen = "ppo"
+        try:
+            if chosen == "rule":
+                policy = RuleBaselinePolicy()
+            else:
+                policy = MLPPolicyRuntime.from_npz(self._ai_weights_path)
+        except (FileNotFoundError, ValueError, OSError):
+            self._ai_enabled = False
+            self._ai_label = ""
+            self._ai_controller = None
+            self.session.keyboard.clear()
+            self._analog_controller.clear()
+            self.session.controller = self.session.keyboard
+            self._emit_toast("AI 模型缺失或损坏，已保持人工驾驶")
+            return False
+
+        self._ai_policy_name = chosen
+        self._ai_controller = AIController(
+            self.session.simulation.road,
+            policy=policy,
+            policy_name=chosen,
+            sim=self.session.simulation,
+        )
+        self._ai_controller.reset()
+        self.session.keyboard.clear()
+        self._analog_controller.clear()
+        self.session.controller = self._ai_controller
+        self._ai_enabled = True
+        self._ai_assisted_run = True
+        self._ai_label = "AI巡航 (PPO)" if chosen == "ppo" else "AI巡航 (规则)"
+        if self._ghost_recorder is not None:
+            self._ghost_recorder.invalidate()
+        if self._telemetry_recorder is not None:
+            self._telemetry_recorder.control_source = f"ai_{chosen}"
+        self._emit_toast("已开启 AI 驾驶（转向或刹车随时接管）")
+        return True
+
+    def _disable_ai(self, *, reason_toast: str = "", restore_analog: bool = False) -> None:
+        was_enabled = self._ai_enabled
+        self._ai_enabled = False
+        self._ai_label = ""
+        if self._ai_controller is not None:
+            self._ai_controller.reset()
+        self.session.keyboard.clear()
+        self._analog_controller.clear()
+        self.session.controller = self._analog_controller if restore_analog else self.session.keyboard
+        if self._telemetry_recorder is not None:
+            self._telemetry_recorder.control_source = "human"
+        if reason_toast and was_enabled:
+            self._emit_toast(reason_toast)
+        self._state_dirty = True
 
     @staticmethod
     def _resolve_initial_selection(
@@ -946,6 +1024,14 @@ class UE5GameHost:
                 self._telemetry_recorder.frames if self._telemetry_recorder is not None else 0
             ),
             "last_telemetry_dir": self._last_telemetry_dir,
+            "ai_enabled": bool(self._ai_enabled),
+            "ai_policy": self._ai_policy_name,
+            "ai_label": (
+                self._ai_controller.status_label
+                if self._ai_enabled and self._ai_controller is not None
+                else self._ai_label
+            ),
+            "ai_assisted_run": bool(self._ai_assisted_run),
         }
 
     def _send_state(self) -> None:
@@ -1324,6 +1410,10 @@ class UE5GameHost:
         self._accum = 0.0
         self._sim_tick_count = 0
         self._impact_intensity = 0.0
+        self._ai_enabled = False
+        self._ai_assisted_run = False
+        self._ai_label = ""
+        self._ai_controller = None
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
         if self.run_mode in ("career", "time_trial"):
@@ -1381,6 +1471,10 @@ class UE5GameHost:
     def _return_to_menu(self) -> None:
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
+        self._ai_enabled = False
+        self._ai_assisted_run = False
+        self._ai_label = ""
+        self._ai_controller = None
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
@@ -1446,8 +1540,12 @@ class UE5GameHost:
         if self._result_recorded:
             return
         self._result_recorded = True
+        ai_assisted = bool(self._ai_assisted_run)
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
+        self._ai_enabled = False
+        self._ai_label = ""
+        self._ai_controller = None
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
@@ -1457,20 +1555,24 @@ class UE5GameHost:
             race = self.session.race.snapshot
             succeeded = bool(race.finished and not race.invalidated)
             elapsed = float(race.last_lap if race.last_lap is not None else race.elapsed)
-            if succeeded and (race.new_best or self._active_ghost is None):
+            if succeeded and not ai_assisted and (race.new_best or self._active_ghost is None):
                 self._save_ghost_if_valid(elapsed)
             best_lap = None if race.best_lap is None else round(float(race.best_lap), 2)
             self._play_cue("success" if succeeded else "failure")
+            reason = str(race.invalid_reason if race.invalidated else "完成滨海环岛计时圈")
+            if ai_assisted:
+                reason += "（AI 辅助局不计入人工最佳）"
             self.result_summary = {
                 "succeeded": succeeded,
                 "stars": 3 if succeeded and race.new_best else (2 if succeeded else 0),
                 "elapsed": round(elapsed, 2),
                 "distance": round(float(self.active_map.distance), 1),
-                "reason": str(race.invalid_reason if race.invalidated else "完成滨海环岛计时圈"),
+                "reason": reason,
                 "credits_earned": 0,
                 "unlocked": [],
                 "best_seconds": best_lap,
                 "best_stars": 3 if best_lap is not None else 0,
+                "ai_assisted": ai_assisted,
             }
             self._state_dirty = True
             return
@@ -1481,22 +1583,26 @@ class UE5GameHost:
             self._play_cue("success" if succeeded else "failure")
             stars = 3 if succeeded and hw.elapsed <= 140.0 else (2 if succeeded and hw.elapsed <= 180.0 else (1 if succeeded else 0))
             record_key = f"{self.active_map.id}:{self._run_traffic_density}"
-            if succeeded:
+            if succeeded and not ai_assisted:
                 try:
                     self.distance_challenge.record(record_key, stars, hw.elapsed)
                 except OSError:
                     self.status_notice = "挑战成绩未能保存，请检查存储目录"
             best_stars, best_seconds = self.distance_challenge.records.get(record_key, (0, None))
+            reason = str(hw.reason or ("完成 5 公里无碰撞挑战" if succeeded else "5 公里无碰撞挑战结束"))
+            if ai_assisted:
+                reason += "（AI 辅助局不计入人工最佳）"
             self.result_summary = {
                 "succeeded": succeeded,
                 "stars": stars,
                 "elapsed": round(float(hw.elapsed), 2),
                 "distance": round(float(hw.distance), 1),
-                "reason": str(hw.reason or ("完成 5 公里无碰撞挑战" if succeeded else "5 公里无碰撞挑战结束")),
+                "reason": reason,
                 "credits_earned": 0,
                 "unlocked": [],
                 "best_seconds": None if best_seconds is None else round(best_seconds, 2),
                 "best_stars": best_stars,
+                "ai_assisted": ai_assisted,
             }
             self._state_dirty = True
             return
@@ -1512,24 +1618,29 @@ class UE5GameHost:
                 int(old_rec["stars"]),
                 -float(old_rec["seconds"]),
             )
-            reward_info = self._record_career_result(c)
-            if is_new_best or self._active_ghost is None:
-                self._save_ghost_if_valid(float(c.elapsed))
+            if not ai_assisted:
+                reward_info = self._record_career_result(c)
+                if is_new_best or self._active_ghost is None:
+                    self._save_ghost_if_valid(float(c.elapsed))
             self._play_cue("success" if c.stars >= 2 else "finish")
         else:
             self._play_cue("failure")
 
         rec = self.career.course_record(self.event)
+        reason = str(c.reason)
+        if ai_assisted:
+            reason += "（AI 辅助局不计入人工最佳）"
         self.result_summary = {
             "succeeded": bool(c.succeeded),
             "stars": int(c.stars),
             "elapsed": round(float(c.elapsed), 2),
             "distance": round(float(c.position), 1),
-            "reason": str(c.reason),
+            "reason": reason,
             "credits_earned": int(reward_info["credits"]),
             "unlocked": list(reward_info["unlocked"]),
             "best_seconds": None if rec is None else round(float(rec["seconds"]), 2),
             "best_stars": 0 if rec is None else int(rec["stars"]),
+            "ai_assisted": ai_assisted,
         }
         self._state_dirty = True
 
@@ -1613,6 +1724,19 @@ class UE5GameHost:
             elif op == "recover":
                 if self.session.phase == Phase.DRIVING:
                     self._recover()
+            elif op == "toggle_ai":
+                if self._ai_enabled:
+                    self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
+                else:
+                    req_policy = cmd.get("policy")
+                    self._enable_ai(str(req_policy) if req_policy else None)
+            elif op == "set_ai":
+                want = bool(cmd.get("enabled", False))
+                req_policy = cmd.get("policy")
+                if want:
+                    self._enable_ai(str(req_policy) if req_policy else None)
+                else:
+                    self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
             elif op == "toggle_telemetry":
                 if self._telemetry_recording:
                     self._stop_and_export_telemetry(emit_toast=True)
@@ -1916,6 +2040,12 @@ class UE5GameHost:
             return
 
         if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
+            if self._ai_enabled:
+                # 人工按下转向 (A=4, D=8) 或刹车 (S=2) 时 1 帧内立即强制接管
+                if keys_mask & 14:
+                    self._disable_ai(reason_toast="人工已接管驾驶", restore_analog=False)
+                else:
+                    return
             if self.session.controller is not self.session.keyboard:
                 self._analog_controller.clear()
                 self.session.controller = self.session.keyboard
@@ -1951,6 +2081,12 @@ class UE5GameHost:
             return
 
         if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
+            if self._ai_enabled:
+                # 人工大幅转向 (> 0.25) 或踩刹车 (> 0.20) 时 1 帧内立即强制接管并清空旧 AI 油门
+                if abs(steer) > 0.25 or brake > 0.20 or (keys_mask & 14):
+                    self._disable_ai(reason_toast="人工已接管驾驶", restore_analog=True)
+                else:
+                    return
             if self.session.controller is not self._analog_controller:
                 direction = self.session.keyboard.direction
                 self.session.keyboard.clear()

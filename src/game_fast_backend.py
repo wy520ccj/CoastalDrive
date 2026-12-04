@@ -624,6 +624,40 @@ class FastGameSimulation:
         self.player_collisions = int(self._raw.collisions)
         self._cached_snapshot = None
 
+    def step_fast_control(
+        self,
+        control: Control,
+        substeps: int = 6,
+        dt: float = FIXED_DT,
+    ) -> None:
+        """无头极速多子步推进：在 C++20 中连续推进 substeps 拍，仅末尾读取一次原生快照。
+
+        供强化学习环境（20 Hz 控制 / 120 Hz 物理）跳过逐拍 Python Snapshot 构造，
+        保持与 120 Hz 权威物理及 DriverAssist 完全一致，不修改任何物理参数或容差。
+        """
+        if self.closed or not self._handle.value:
+            raise RuntimeError("Simulation is closed")
+        steps = max(1, int(substeps))
+        if self._chassis_controller is not None:
+            for _ in range(steps):
+                self.step(control, dt)
+            return
+        self._pending_events = ()
+        speed = float(self._raw.speed)
+        gear = int(self._raw.gear)
+        last_cmd = self.last_vehicle_command
+        for _ in range(steps):
+            last_cmd = self._assist.command(control, speed, gear, True, dt)
+            c_cmd = self._fs.SessionCommand.from_controls(last_cmd)
+            rc = self._lib.fast_game_step(self._handle, ctypes.byref(c_cmd), None)
+            if rc != 0:
+                raise RuntimeError(f"C++20 游戏物理步进失败 (rc={rc})")
+        self.last_vehicle_command = last_cmd
+        self._read_native_snapshot()
+        self.collision_count = int(self._raw.collisions)
+        self.player_collisions = int(self._raw.collisions)
+        self._cached_snapshot = None
+
     def _read_native_snapshot(self) -> None:
         rc = self._lib.fast_game_snapshot_v2(self._handle, ctypes.byref(self._raw))
         if rc != 0:

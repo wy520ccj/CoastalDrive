@@ -186,8 +186,8 @@ def build_sim_bundle(target_dir: Path) -> None:
             f"缺少 {native_src / 'fast_game_engine.dll'}，请先运行 .venv\\Scripts\\python.exe native\\fast_solver\\build.py"
         )
 
-    # 8) 复制运行时必需数据资产（全部音频 WAV/JSON + 车辆配置 JSON + 规则资产）
-    for sub in ("audio", "vehicle-configs", "rules"):
+    # 8) 复制运行时必需数据资产（全部音频 WAV/JSON + 车辆配置 JSON + 规则与纯 NumPy AI 权重）
+    for sub in ("audio", "vehicle-configs", "rules", "ai"):
         src_sub = REPO_ROOT / "assets" / "game" / sub
         if src_sub.is_dir():
             shutil.copytree(src_sub, target_dir / "assets" / "game" / sub)

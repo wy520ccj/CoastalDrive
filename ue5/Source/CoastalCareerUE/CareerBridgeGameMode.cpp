@@ -2693,6 +2693,8 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     }
     Root->TryGetBoolField(TEXT("telemetry_recording"), bTelemetryRecording);
     Root->TryGetNumberField(TEXT("telemetry_frames"), TelemetryFrames);
+    Root->TryGetBoolField(TEXT("ai_enabled"), bAiDrivingEnabled);
+    Root->TryGetStringField(TEXT("ai_label"), AiStatusLabel);
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
     Root->TryGetStringField(TEXT("active_ue_level"), ActiveUeLevel);
     Root->TryGetStringField(TEXT("active_spline_name"), ActiveSplineName);
@@ -7187,6 +7189,11 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         if (PC->WasInputKeyJustPressed(EKeys::F9) && (RacePhaseCode == 1 || RacePhaseCode == 2 || RacePhaseCode == 3))
         {
             SendSimpleCommand(TEXT("toggle_telemetry"));
+        }
+        if ((PC->WasInputKeyJustPressed(EKeys::T) || PC->WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Left))
+            && (RacePhaseCode == 1 || RacePhaseCode == 2))
+        {
+            SendSimpleCommand(TEXT("toggle_ai"));
         }
     }
 

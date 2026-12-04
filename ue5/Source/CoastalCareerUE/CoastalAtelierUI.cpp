@@ -1237,6 +1237,31 @@ namespace
                     ]
                 ]
 
+                // 3c) 左上角下方：AI 自动驾驶运行状态胶囊（开启时常亮，提示 T 切换或转向/刹车 1 帧接管）
+                + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(FMargin(34.0f, 114.0f, 0.0f, 0.0f))
+                [
+                    SNew(SBorder)
+                    .Visibility_Lambda([this]()
+                    {
+                        return GM.IsValid() && GM->bAiDrivingEnabled
+                            ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+                    })
+                    .BorderImage(&Surfaces().HudPill)
+                    .BorderBackgroundColor(FLinearColor(0.06f, 0.36f, 0.44f, 0.90f))
+                    .Padding(FMargin(14.0f, 7.0f))
+                    [
+                        SNew(STextBlock)
+                        .Text_Lambda([this]()
+                        {
+                            if (!GM.IsValid()) return FText::GetEmpty();
+                            const FString Lbl = GM->AiStatusLabel.IsEmpty() ? TEXT("AI自动驾驶") : GM->AiStatusLabel;
+                            return FText::FromString(FString::Printf(TEXT("%s   [T 关闭 / 转向或刹车随时接管]"), *Lbl));
+                        })
+                        .Font(FReg16)
+                        .ColorAndOpacity(FLinearColor(0.74f, 0.98f, 1.0f, 1.0f))
+                    ]
+                ]
+
                 // 4) 右下角：无底盒悬浮速度表 + 琥珀挡位胶囊 + 22 段 RPM + ABS/TCS/ESC
                 + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(FMargin(0.0f, 0.0f, 34.0f, 28.0f))
                 [
@@ -3639,7 +3664,7 @@ namespace
                                         SNew(SBorder).BorderImage(WhiteBox()).BorderBackgroundColor(CarbonCard).Padding(FMargin(14.0f, 10.0f))
                                         [
                                             SNew(STextBlock)
-                                            .Text(FText::FromString(TEXT("驾驶快捷键\nW/S 油门与刹车   A/D 转向   Q/E 倒/进挡   支持标准手柄\nC 切换视角   按住 V 后视   R 原地复位   Shift+R 重开\nH 提示   F9 实驾遥测   N 切电台   M 静音   Esc 暂停")))
+                                            .Text(FText::FromString(TEXT("驾驶快捷键\nW/S 油门与刹车   A/D 转向   Q/E 倒/进挡   支持标准手柄\nC 切换视角   按住 V 后视   R 原地复位   Shift+R 重开\nT 一键 AI 驾驶（转向/刹车即接管）   F9 实驾遥测   N 切电台   M 静音   Esc 暂停")))
                                             .Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub).AutoWrapText(true)
                                         ]
                                     ]

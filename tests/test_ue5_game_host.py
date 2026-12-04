@@ -856,3 +856,70 @@ def test_live_telemetry_toggle_exports_valid_lab_record(open_host):
         assert len(record.samples) >= 30
         with pytest.raises(ValueError, match="不支持试验台平地离线复算"):
             recalculate(record)
+
+
+def test_ai_toggle_and_one_frame_human_takeover(open_host):
+    with open_host() as (host, client):
+        client.command("start_endless", map_id="expressway-amber", traffic_density="normal", challenge=False)
+        enabled = client.command("toggle_ai")
+        assert enabled["ai_enabled"] is True
+        assert enabled["ai_assisted_run"] is True
+        assert host.session.controller is host._ai_controller
+
+        # AI 推进 0.75 秒，应产生明显前进车速
+        for _ in range(90):
+            host._step_driving_ticks(bridge.FIXED_DT)
+        assert host.session.current.player.speed > 1.0
+
+        # 键盘按刹车 (S=2) 应 1 帧立即接管，且零残留油门
+        client.send(b"CTRL 2 0 0\n")
+        client.pump()
+        assert host._ai_enabled is False
+        assert host.session.controller is host.session.keyboard
+        ctrl = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
+        assert ctrl.brake == 1.0 and ctrl.throttle == 0.0
+        assert "人工已接管驾驶" in host._toast_text
+
+        # 再次开启 AI（切换到 rule 策略），测试手柄大幅转向 (>0.25) 1 帧接管
+        enabled2 = client.command("set_ai", enabled=True, policy="rule")
+        assert enabled2["ai_enabled"] is True
+        assert enabled2["ai_policy"] == "rule"
+        client.send(b"CTRLA 0.0 0.0 0.45 0 0 0\n")
+        client.pump()
+        assert host._ai_enabled is False
+        assert host.session.controller is host._analog_controller
+        ctrl2 = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
+        assert ctrl2.throttle == 0.0 and ctrl2.steering == pytest.approx(0.45)
+
+
+def test_ai_missing_or_corrupt_weights_safe_refusal(open_host, tmp_path):
+    with open_host() as (host, client):
+        client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=False)
+        bad = tmp_path / "missing-model.npz"
+        host._ai_weights_path = bad
+        state = client.command("toggle_ai")
+        assert state["ai_enabled"] is False
+        assert host.session.controller is host.session.keyboard
+        ctrl = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
+        assert ctrl.throttle == 0.0 and ctrl.brake == 0.0
+        assert "缺失或损坏" in state["toast_text"]
+
+
+def test_ai_assisted_run_isolates_score_and_ghost(open_host):
+    with open_host() as (host, client):
+        client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=True)
+        # 跳过倒计时进入 DRIVING
+        host.session.phase = bridge.Phase.DRIVING
+        client.command("toggle_ai")
+        assert host._ai_assisted_run is True
+        # 模拟 5 公里挑战成功完成
+        host.session.highway.succeeded = True
+        host.session.highway.finished = True
+        host.session.highway.elapsed = 120.0
+        host.session.highway.distance = 5000.0
+        host.session.highway.reason = "完成 5 公里挑战"
+        host._handle_run_finished()
+        assert host.result_summary is not None
+        assert host.result_summary["ai_assisted"] is True
+        assert "AI 辅助局不计入人工最佳" in host.result_summary["reason"]
+        assert not host.distance_challenge.records

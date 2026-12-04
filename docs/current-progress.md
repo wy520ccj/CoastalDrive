@@ -2,6 +2,19 @@
 
 更新：2026-12-04。开发路线已升级至 V3（[development-plan.md](development-plan.md)，旧 V2 归档于 [development-plan-v2-2026-10.md](archive/development-plan-v2-2026-10.md)）；历史流水账（2026-09 至 2026-11-23 原全文）完整归档于 [current-progress-2026-11-23.md](archive/current-progress-2026-11-23.md)，不再堆积在本文。
 
+## V3 阶段 M2–M3：纯 C++20 极速 Gymnasium 环境、Rule/PPO 自动驾驶与 UE5 一键 AI 接管（2026-12-04，[AI-ENV-01-CPP-GYM-RL](tasks/AI-ENV-01-CPP-GYM-RL.md)）
+
+1. **极速无头 RL 底座与 48 维同源观测**：在 `pyproject.toml` 隔离可选训练依赖 `[ai]`；在 `src/game_fast_backend.py` 新增 `step_fast_control(control, substeps=6)`；新建 `src/ai/observation.py`（`_raw` 与 `Snapshot` 48 维逐位一致）、`src/ai/highway_env.py`（`CoastalHighwayEnv`，20 Hz/120 Hz，单核吞吐 `3,140 env-steps/s`，零求解器异常）、`src/ai/rule_policy.py`（齿条滞后补偿 Pure-Pursuit + IDM/MOBIL）与零 PyTorch `src/ai/policy_runtime.py`（`MLPPolicyRuntime` + `AIController`）。
+2. **纯 NumPy 训练与未见种子公平评估**：新增 `tools/ai/train_highway_rl.py` 与 `tools/ai/eval_highway_ai.py`，训练并冻结 `assets/game/ai/highway-ppo-v1.npz`（`54.4 KB`）。未见测试种子（`200–209`，12 车弯道高速 5 km）：Rule 基线完赛率 `100% (10/10)`、碰撞 `0.000/km`、均速 `98.8 km/h`、`0.0086 ms/step`；Neural PPO 完赛率 `70% (7/10)`、碰撞 `0.022/km`、均速 `94.2 km/h`、`0.0160 ms/step`、求解器异常 `0`；跨车型零微调泛化（`gr86-2022-premium-6mt` `60%` 0 碰撞、`subaru-wrx-sti` `80%` 0 碰撞）与 `seed=200` 120 Hz 遥测回灌 V&V 对比（`mean_iso_18571 = 0.6197`）均落盘 `logs/ai-env-01/`。
+3. **UE5 一键 `T` 键 AI 驾驶与 1 帧人工安全接管**：在 `ue5_game_host.py` 与 UE5 C++ 前端接入 `T` / 手柄 `X/□` 一键切换、左上角青色 AI 状态胶囊、手动转向（`> 0.25` 或 `A/D`）或刹车（`> 0.20` 或 `S`）1 帧接管且零残留油门、缺失/损坏模型安全拒绝及 AI 辅助局榜单/幽灵严格隔离；`build_standalone_ue5_game.py` 纳入 `assets/game/ai`。
+4. **验证**：Ruff 0 错、`test_ai_highway_env.py` + `test_ue5_game_host.py` + `test_game_fast_backend.py` 共 **109 passed in 14.22s**；UE5 5.8 Shipping 独立版编译打包通过（`3m19s`），`SimBundle`（`211.4 MB`）8/8 地图隔离校验全通（`0.099–0.223 ms/tick`，`emerg=0`），零 `torch` 依赖且纯 NumPy 权重加载推理通过。待用户实机体验签收。
+
+## V3 阶段 M0–M1 自动化里程碑汇总（2026-12-04，本地已提交）
+
+1. **M0 基线收口与 GR86 `-3` 求解器根治（`712b8000`、`66165e98`、`a70a7b9e`、`b986c1c3`，[PLAN-M0](tasks/PLAN-M0-BASELINE-SYNC.md)）**：完成 47 项既有改动按职责拆分提交与 V3 路线升级；在 `fast_engine.cpp` 与 `fast_joint_solver.hpp` 仅在失败路径补齐零速过渡与 `1e-8` 细步长切线微分，32/32 组 `lab_batch.py` 预设 0 中止，T1 回归 78 passed。
+2. **M1-A 手柄模拟量、原生原地复位与只读幽灵车（`09bc41e9`，[UE5-PLAY-01](tasks/UE5-PLAY-01-GAMEPAD-RECOVER-GHOST.md)）**：新增 `AnalogController`、`CTRLA` 协议、驾驶期 `R` 原地复位提示与零 Panda3D 依赖的 `src/ue5_ghost.py` 半透明幽灵车，98 passed + UE5 Shipping 8/8 隔离校验全通。
+3. **M1-B 试验台与 UE5 双向闭环（`9ce29d5c`，[BRIDGE-UE5-01](tasks/BRIDGE-UE5-01-LAB-LOOP.md)）**：扩展 `WorkspaceVehicle.controller_profile` 正向送车至 UE5（支持 `coord_abs_dyc` v4.0 与热重载），新增 `src/ue5_telemetry.py` 120 Hz 实驾遥测导出与试验台「载入 UE5 实驾遥测」往返回灌，179 passed + UE5 Shipping 8/8 隔离校验全通。
+
 ## 车辆动力学试验台功能完善与国际标准工况拓展（2026-12-03，Stage 1 指挥本机 Codex `gpt-6.2-sol` / `high` 实现并审查合入，Codex 触达周期额度后由主控接手完成 Stage 2–4 并全量验收，[LAB-ENHANCEMENT-2026](tasks/LAB-ENHANCEMENT-2026.md)）
 
 1. **核心解耦与 6 大工程/国际标准工况落地（Stage 1）**：彻底解除 `coord_abs_dyc` 外部目录硬编码依赖并接入内置 `make_course_controller("D", ...)`；向后兼容扩展 `LabOptions`（`sine_freq_hz`/`chirp_end_hz`/`dwell_s`）与防削波转向机器人机制；零 DLL 重编打通 C++20 `fast_cpp` 与 `reference` 双后端，新增 `full_throttle_accel`（直线全油门加速，GR86 0–100 km/h `8.06 s` / 400 m `15.86 s`）、`coastdown`（空挡自由滑行）、`sine_with_dwell`（FMVSS 126 / UN R140 正弦停滞）、`iso_3888_2`（ISO 3888-2 紧急双移线/麋鹿测试，同源 61 m 走廊与 2D OBB 碰桩判定，RWD/GR86 60 km/h 0 碰桩通过）、`chirp_steer`（ISO 7401 正弦扫频频响）与 `fishhook`（NHTSA 鱼钩抗侧翻），全部通过导出/加载/逐拍复算往返校验（`tests/test_lab_new_maneuvers.py`）。

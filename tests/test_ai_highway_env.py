@@ -1,0 +1,183 @@
+"""CoastalHighwayEnv、RuleBaselinePolicy 与纯 NumPy MLPPolicyRuntime 回归测试。"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ai import (
+    OBS_DIM,
+    AIController,
+    CoastalHighwayEnv,
+    MLPPolicyRuntime,
+    RuleBaselinePolicy,
+    extract_observation_from_snapshot,
+    save_mlp_weights,
+)
+from ai.policy_runtime import DEFAULT_AI_WEIGHTS_REL
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_gymnasium_api_compliance_and_observation_parity():
+    env = CoastalHighwayEnv(mode="highway", traffic_count=6, target_distance_m=2000.0, max_steps=200)
+    try:
+        try:
+            from gymnasium.utils.env_checker import check_env
+
+            check_env(env, skip_render_check=True)
+        except ImportError:
+            pass
+
+        obs, info = env.reset(seed=200)
+        assert obs.shape == (OBS_DIM,)
+        assert obs.dtype == np.float32
+        assert np.all(np.isfinite(obs))
+        assert info["solver_diagnostics"]["fail_count"] == 0
+        assert info["solver_diagnostics"]["emergency_damped_count"] == 0
+
+        obs2, rew, term, trunc, _info2 = env.step(np.array([0.0, 0.4], dtype=np.float32))
+        assert obs2.shape == (OBS_DIM,)
+        assert np.isfinite(rew)
+        assert isinstance(term, bool) and isinstance(trunc, bool)
+        obs_snap = extract_observation_from_snapshot(env.sim.snapshot(), env.sim.road)
+        assert float(np.max(np.abs(obs2 - obs_snap))) < 1e-4
+    finally:
+        env.close()
+
+
+def test_deterministic_fixed_seed_replay():
+    def _run_trace(seed: int) -> tuple[np.ndarray, float, float]:
+        env = CoastalHighwayEnv(mode="highway", traffic_count=12, target_distance_m=5000.0, max_steps=120)
+        pol = RuleBaselinePolicy()
+        try:
+            obs, _ = env.reset(seed=seed)
+            total_r = 0.0
+            for _ in range(60):
+                act, _ = pol.predict(obs)
+                obs, r, term, trunc, info = env.step(act)
+                total_r += r
+                if term or trunc:
+                    break
+            return obs, total_r, float(info["progress_m"])
+        finally:
+            env.close()
+
+    obs_a, rew_a, prog_a = _run_trace(205)
+    obs_b, rew_b, prog_b = _run_trace(205)
+    assert np.allclose(obs_a, obs_b, atol=1e-6)
+    assert rew_a == pytest.approx(rew_b, abs=1e-6)
+    assert prog_a == pytest.approx(prog_b, abs=1e-6)
+
+
+def test_offroad_or_collision_termination_and_diagnostics():
+    env = CoastalHighwayEnv(mode="track", traffic_count=0, target_distance_m=5000.0, max_steps=600)
+    try:
+        env.reset(seed=201)
+        terminated = False
+        reason = ""
+        diag = {}
+        for _ in range(400):
+            _, _, term, trunc, info = env.step(np.array([1.0, 0.9], dtype=np.float32))
+            diag = info["solver_diagnostics"]
+            if term or trunc:
+                terminated = term
+                reason = info["termination_reason"]
+                break
+        assert terminated is True
+        assert reason in ("collision", "offroad")
+        assert diag["fail_count"] == 0
+        assert diag["emergency_damped_count"] == 0
+    finally:
+        env.close()
+
+
+def test_single_core_throughput_above_800_env_steps_per_sec():
+    env = CoastalHighwayEnv(mode="highway", traffic_count=12, target_distance_m=5000.0, max_steps=1000)
+    pol = RuleBaselinePolicy()
+    try:
+        obs, _ = env.reset(seed=200)
+        # 预热 20 步
+        for _ in range(20):
+            act, _ = pol.predict(obs)
+            obs, _, _, _, _ = env.step(act)
+        steps = 400
+        t0 = time.perf_counter()
+        for _ in range(steps):
+            act, _ = pol.predict(obs)
+            obs, _, term, trunc, info = env.step(act)
+            if term or trunc:
+                obs, _ = env.reset(seed=200)
+                pol.reset()
+        elapsed = time.perf_counter() - t0
+        rate = steps / max(elapsed, 1e-6)
+        assert rate >= 800.0, f"单核吞吐不足：{rate:.1f} env-steps/s < 800"
+        assert info["solver_diagnostics"]["fail_count"] == 0
+    finally:
+        env.close()
+
+
+def test_numpy_mlp_runtime_latency_and_corruption_guard(tmp_path: Path):
+    weights_path = REPO_ROOT / DEFAULT_AI_WEIGHTS_REL
+    assert weights_path.is_file(), f"缺少冻结权重：{weights_path}"
+    assert weights_path.stat().st_size < 100 * 1024
+
+    runtime = MLPPolicyRuntime.from_npz(weights_path)
+    obs = np.zeros(OBS_DIM, dtype=np.float32)
+    # 预热
+    act, lbl = runtime.predict(obs)
+    assert act.shape == (2,)
+    assert np.all(np.isfinite(act))
+    assert -1.0 <= float(act[0]) <= 1.0 and -1.0 <= float(act[1]) <= 1.0
+    assert isinstance(lbl, str) and lbl
+
+    n_iter = 500
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        runtime.predict(obs)
+    mean_ms = (time.perf_counter() - t0) * 1000.0 / n_iter
+    assert mean_ms < 0.1, f"纯 NumPy 推理超时：{mean_ms:.4f} ms >= 0.1 ms"
+
+    # 缺失文件安全拒绝
+    with pytest.raises(FileNotFoundError):
+        MLPPolicyRuntime.from_npz(tmp_path / "missing.npz")
+
+    # 损坏文件安全拒绝
+    bad_file = tmp_path / "corrupt.npz"
+    bad_file.write_bytes(b"not-a-valid-npz")
+    with pytest.raises(ValueError):
+        MLPPolicyRuntime.from_npz(bad_file)
+
+    # NaN 权重安全拒绝
+    nan_w = {
+        "W0": np.zeros((OBS_DIM, 8), dtype=np.float32),
+        "b0": np.zeros(8, dtype=np.float32),
+        "W1": np.zeros((8, 8), dtype=np.float32),
+        "b1": np.zeros(8, dtype=np.float32),
+        "W2": np.zeros((8, 2), dtype=np.float32),
+        "b2": np.zeros(2, dtype=np.float32),
+    }
+    nan_w["W0"][0, 0] = np.nan
+    with pytest.raises(ValueError):
+        save_mlp_weights(tmp_path / "nan.npz", nan_w)
+
+
+def test_ai_controller_outputs_valid_control_at_20hz():
+    env = CoastalHighwayEnv(mode="highway", traffic_count=6, target_distance_m=2000.0)
+    try:
+        env.reset(seed=200)
+        pol = MLPPolicyRuntime.from_npz(REPO_ROOT / DEFAULT_AI_WEIGHTS_REL)
+        ctrl_obj = AIController(env.sim.road, policy=pol, policy_name="ppo", sim=env.sim)
+        snap = env.sim.snapshot()
+        ctrl = ctrl_obj.sample(snap, 1.0 / 120.0)
+        assert -1.0 <= ctrl.steering <= 1.0
+        assert 0.0 <= ctrl.throttle <= 1.0
+        assert 0.0 <= ctrl.brake <= 1.0
+        assert ctrl.direction == 1
+        ctrl_obj.reset()
+        assert ctrl_obj.status_label == "AI待命"
+    finally:
+        env.close()

@@ -314,6 +314,8 @@ public:
     bool bTelemetryRecording = false;
     int32 TelemetryFrames = 0;
     FString VehicleControllerMode = TEXT("原厂 ESC");
+    bool bAiDrivingEnabled = false;
+    FString AiStatusLabel = TEXT("");
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;

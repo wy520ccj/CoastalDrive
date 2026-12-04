@@ -1,0 +1,83 @@
+{
+  "name": "highway-ppo-v1",
+  "algorithm": "numpy_bc_ppo",
+  "created_at": "2026-12-04T02:09:41.517562+00:00",
+  "obs_dim": 48,
+  "hidden_sizes": [
+    96,
+    96
+  ],
+  "action_dim": 2,
+  "train_seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "val_seeds": [
+    100,
+    101,
+    102,
+    103,
+    104
+  ],
+  "expert_samples": 94205,
+  "bc_mse": 0.00391,
+  "bc_val": {
+    "completion_rate": 0.2,
+    "mean_progress_m": 3559.7980801303866,
+    "mean_reward": 461.15926514113164
+  },
+  "ppo_iters": 5,
+  "ppo_history": [
+    {
+      "iter": 1,
+      "completion_rate": 0.8,
+      "mean_progress_m": 4684.867646828614,
+      "mean_reward": 651.9144738514174
+    },
+    {
+      "iter": 2,
+      "completion_rate": 0.8,
+      "mean_progress_m": 4683.682892708903,
+      "mean_reward": 645.521839523016
+    },
+    {
+      "iter": 3,
+      "completion_rate": 0.6,
+      "mean_progress_m": 4639.3579540849405,
+      "mean_reward": 634.993985777812
+    },
+    {
+      "iter": 4,
+      "completion_rate": 0.6,
+      "mean_progress_m": 4683.98658103211,
+      "mean_reward": 646.7997906738156
+    },
+    {
+      "iter": 5,
+      "completion_rate": 0.8,
+      "mean_progress_m": 4683.878031678472,
+      "mean_reward": 650.2924886434745
+    }
+  ],
+  "selected_val": {
+    "completion_rate": 0.8,
+    "mean_progress_m": 4684.867646828614,
+    "mean_reward": 651.9144738514174
+  },
+  "elapsed_s": 117.07,
+  "weights_bytes": 55679
+}

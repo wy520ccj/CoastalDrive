@@ -16,6 +16,11 @@ dependencies = [
 
 [project.optional-dependencies]
 design = ["matplotlib==3.11.2"]
+ai = [
+    "gymnasium>=1.0",
+    "stable-baselines3>=2.4",
+    "torch>=2.5",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tools"]
