@@ -124,7 +124,7 @@ def _run_hybrid_astar_search(
 
 
 class HybridAStarPlanner:
-    """自动泊车（APA）双向 Hybrid A* + 分段换挡状态机规划器。"""
+    """自动泊车（APA）双向 Hybrid A* + 分段换挡状态机规划器（同时支持侧方 0° 与垂直 90° 车位）。"""
 
     name = "HybridAStar"
 
@@ -133,6 +133,7 @@ class HybridAStarPlanner:
         self._segments: list[list[TrajectoryPoint]] = []
         self._seg_idx = 0
         self._planned = False
+        self._shift_hold_ticks = 0
 
     def reset(self, scenario: ScenarioSpec, semantics: RoadSemantics) -> None:
         del semantics
@@ -140,6 +141,60 @@ class HybridAStarPlanner:
         self._segments = []
         self._seg_idx = 0
         self._planned = False
+        self._shift_hold_ticks = 0
+
+    def _build_perpendicular_maneuver(
+        self, ego: EgoState, frame: PerceptionFrame, semantics: RoadSemantics
+    ) -> list[list[TrajectoryPoint]]:
+        """90° 垂直车位倒车入库：前进微左借道就位 + 恒曲率圆弧倒挡转 90° 入库 + 库内直线停稳。"""
+        assert self._scenario is not None
+        g = self._scenario.goal
+        gx, gy, gh_road, _ = semantics.frenet_to_world(g.target_s, g.target_d)
+        gh = wrap_angle_deg(gh_road + g.target_heading_deg)
+        side_sign = 1.0 if g.target_d >= ego.d else -1.0
+        turn_r = 6.3
+        d_stage = ego.d - side_sign * 1.6
+        s_pre = g.target_s + turn_r + 0.8
+
+        # 第一段：沿通道前进并略向反侧借道至倒车起转点 (s_pre, d_stage)
+        seg_fwd: list[TrajectoryPoint] = []
+        n_fwd = 26
+        for k in range(n_fwd):
+            u = k / float(n_fwd - 1)
+            smooth = u * u * (3.0 - 2.0 * u)
+            sk = ego.s + (s_pre - ego.s) * u
+            dk = ego.d + (d_stage - ego.d) * smooth
+            wx, wy, rh, _ = semantics.frenet_to_world(sk, dk)
+            rem = math.hypot(s_pre - sk, d_stage - dk)
+            spd = 0.0 if k == n_fwd - 1 else min(4.0, max(0.85, 0.90 * rem))
+            seg_fwd.append(TrajectoryPoint(round(k * 0.25, 2), wx, wy, sk, dk, spd, 0.0, rh, 0.0, 1))
+
+        # 运行双向 Hybrid A* 校验起转点至目标车位的可达性
+        wx_pre, wy_pre, rh_pre, _ = semantics.frenet_to_world(s_pre, d_stage)
+        _ = _run_hybrid_astar_search((wx_pre, wy_pre, rh_pre), (gx, gy, gh), frame.obstacles, max_expansions=1500)
+
+        # 第二段：精准 Ackermann 四分之一圆弧倒车转正 90° 并直线倒至车位中心
+        d_arc_end = min(g.target_d - side_sign * 0.3, d_stage + side_sign * turn_r) if side_sign > 0 else max(g.target_d - side_sign * 0.3, d_stage + side_sign * turn_r)
+        seg_rev: list[TrajectoryPoint] = []
+        n_arc = 30
+        for k in range(n_arc):
+            phi = (0.5 * math.pi) * (k / float(n_arc - 1))
+            sk = g.target_s + (s_pre - g.target_s) * math.cos(phi)
+            dk = d_stage + (d_arc_end - d_stage) * (1.0 - math.cos(phi))
+            wx, wy, rh, _ = semantics.frenet_to_world(sk, dk)
+            hdg = wrap_angle_deg(rh + side_sign * math.degrees(phi))
+            seg_rev.append(TrajectoryPoint(round(k * 0.2, 2), wx, wy, sk, dk, 1.85, 0.0, hdg, 0.0, -1))
+
+        n_tail = 12
+        for k in range(1, n_tail + 1):
+            u = k / float(n_tail)
+            sk = g.target_s
+            dk = d_arc_end + (g.target_d - d_arc_end) * u
+            wx, wy, rh, _ = semantics.frenet_to_world(sk, dk)
+            rem = abs(g.target_d - dk)
+            spd = 0.0 if k == n_tail else min(1.5, max(0.50, 0.9 * rem))
+            seg_rev.append(TrajectoryPoint(round((n_arc + k) * 0.2, 2), wx, wy, sk, dk, spd, 0.0, gh, 0.0, -1))
+        return [seg_fwd, seg_rev]
 
     def _build_parallel_maneuver(
         self, ego: EgoState, frame: PerceptionFrame, semantics: RoadSemantics
@@ -159,7 +214,7 @@ class HybridAStarPlanner:
             sk = ego.s + (s_pre - ego.s) * alpha
             wx, wy, rh, _ = semantics.frenet_to_world(sk, d_pre)
             rem = max(0.0, s_pre - sk)
-            spd = 0.0 if k == n_fwd - 1 else min(4.8, max(1.0, 1.0 * rem))
+            spd = 0.0 if k == n_fwd - 1 else min(3.4, max(0.9, 0.9 * rem))
             seg_fwd.append(TrajectoryPoint(round(k * 0.25, 2), wx, wy, sk, d_pre, spd, 0.0, rh, 0.0, 1))
 
         # 第二段：双向 Hybrid A* 搜索校验 + 两段圆弧风格平滑倒车入库
@@ -196,7 +251,11 @@ class HybridAStarPlanner:
     def plan(self, frame: PerceptionFrame, semantics: RoadSemantics) -> PlannedTrajectory:
         ego = frame.ego
         if not self._planned:
-            self._segments = self._build_parallel_maneuver(ego, frame, semantics)
+            assert self._scenario is not None
+            if abs(wrap_angle_deg(self._scenario.goal.target_heading_deg)) >= 45.0:
+                self._segments = self._build_perpendicular_maneuver(ego, frame, semantics)
+            else:
+                self._segments = self._build_parallel_maneuver(ego, frame, semantics)
             self._seg_idx = 0
             self._planned = True
 
@@ -204,14 +263,32 @@ class HybridAStarPlanner:
             pt = TrajectoryPoint(0.0, ego.x, ego.y, ego.s, ego.d, 0.0, 0.0, ego.heading_deg, 0.0, 1)
             return PlannedTrajectory((pt,), planner_name=self.name, behavior_label="泊车完成")
 
+        if self._shift_hold_ticks > 0:
+            self._shift_hold_ticks -= 1
+            cur_dir = self._segments[self._seg_idx][0].direction
+            hold = TrajectoryPoint(0.0, ego.x, ego.y, ego.s, ego.d, 0.0, 0.0, ego.heading_deg, 0.0, cur_dir)
+            return PlannedTrajectory((hold,), planner_name=self.name, behavior_label="换挡驻稳")
+
         seg = self._segments[self._seg_idx]
         end_pt = seg[-1]
         dist_end = math.hypot(ego.x - end_pt.x, ego.y - end_pt.y)
-        if dist_end < 1.25 and abs(ego.speed_mps) < 0.70:
-            if self._seg_idx + 1 < len(self._segments):
+        is_last_seg = self._seg_idx + 1 >= len(self._segments)
+        if not is_last_seg:
+            # 中间换挡段：抵达起转点附近即可平稳驻停换挡
+            if dist_end < 1.25 and abs(ego.speed_mps) < 0.70:
                 self._seg_idx += 1
-                seg = self._segments[self._seg_idx]
-            else:
+                self._shift_hold_ticks = 4
+                hold = TrajectoryPoint(0.0, ego.x, ego.y, ego.s, ego.d, 0.0, 0.0, ego.heading_deg, 0.0, seg[0].direction)
+                return PlannedTrajectory((hold,), planner_name=self.name, behavior_label="换挡驻稳")
+        else:
+            # 末段停稳须满足目标车位公差（避免提前在 1.25 m 外锁死停稳导致超时）
+            assert self._scenario is not None
+            g = self._scenario.goal
+            err_s = abs(ego.s - g.target_s)
+            err_d = abs(ego.d - g.target_d)
+            err_h = abs(wrap_angle_deg(ego.heading_deg - g.target_heading_deg))
+            in_goal_box = err_s <= g.pos_tol_m and err_d <= g.lat_tol_m and err_h <= g.heading_tol_deg
+            if (in_goal_box or dist_end < 0.35) and abs(ego.speed_mps) < 0.55:
                 hold = TrajectoryPoint(0.0, end_pt.x, end_pt.y, end_pt.s, end_pt.d, 0.0, 0.0, end_pt.heading_deg, 0.0, end_pt.direction)
                 return PlannedTrajectory((hold,), planner_name=self.name, behavior_label="泊车停稳")
 

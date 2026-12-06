@@ -8,6 +8,7 @@
 #include "Components/DirectionalLightComponent.h"
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SceneComponent.h"
@@ -248,9 +249,9 @@ namespace
     };
 
     constexpr FCoastalGraphicsPreset GraphicsPresets[] = {
-        { 3, 1536, 24000.0f, 1.20f, 0.015f, 30.0f, 32, 1.00f,  8, 1 },
-        { 4, 2048, 34000.0f, 1.35f, 0.008f, 70.0f, 48, 0.75f, 16, 0 },
-        { 4, 2048, 44000.0f, 1.50f, 0.006f, 90.0f, 64, 0.50f, 16, 0 },
+        { 3, 1024, 20000.0f, 1.00f, 0.025f, 25.0f, 20, 1.25f,  8, 1 },
+        { 3, 2048, 28000.0f, 1.15f, 0.014f, 55.0f, 28, 1.00f, 16, 1 },
+        { 4, 2048, 38000.0f, 1.35f, 0.008f, 80.0f, 48, 0.75f, 16, 0 },
     };
 
     FVector LimitPoseTangent(const FVector& Tangent, const FVector& Displacement)
@@ -312,14 +313,15 @@ namespace
         SetCoastalCVar(TEXT("r.VolumetricCloud.SkyAO"), 0);
         SetCoastalCVar(TEXT("r.VolumetricCloud.EnableAerialPerspectiveSampling"), 1);
         SetCoastalCVar(TEXT("r.VolumetricCloud.StepSizeOnZeroConservativeDensity"), 1);
+        SetCoastalCVar(TEXT("r.SkyLight.RealTimeReflectionCapture.TimeSlice"), 1);
         SetCoastalCVar(TEXT("r.Streaming.FullyLoadUsedTextures"), 1);
         SetCoastalCVar(TEXT("r.Streaming.PoolSize"), 3072);
         SetCoastalCVar(TEXT("r.Streaming.LimitPoolSizeToVRAM"), 1);
         SetCoastalCVar(TEXT("r.Streaming.Boost"), 3.0f);
-        SetCoastalCVar(TEXT("r.ViewDistanceScale"), 2.0f);
-        SetCoastalCVar(TEXT("r.StaticMeshLODDistanceScale"), 0.35f);
+        SetCoastalCVar(TEXT("r.ViewDistanceScale"), 1.5f);
+        SetCoastalCVar(TEXT("r.StaticMeshLODDistanceScale"), 0.60f);
         SetCoastalCVar(TEXT("r.SkeletalMeshLODBias"), 0);
-        SetCoastalCVar(TEXT("foliage.LODDistanceScale"), 3.0f);
+        SetCoastalCVar(TEXT("foliage.LODDistanceScale"), 2.0f);
         SetCoastalCVar(TEXT("foliage.DensityScale"), 1.0f);
         SetCoastalCVar(TEXT("grass.DensityScale"), 1.0f);
         SetCoastalCVar(TEXT("r.Tonemapper.Sharpen"), 0.35f);
@@ -476,7 +478,30 @@ namespace
     FMapAtmosphereProfile GetMapAtmosphereProfile(const FString& MapId)
     {
         FMapAtmosphereProfile P;
-        if (MapId == TEXT("expressway-amber"))
+        if (MapId == TEXT("four-seasons"))
+        {
+            P.ExposureBias = 1.28f;
+            P.SunIntensityScale = 1.00f;
+            P.Saturation = FVector4(1.09, 1.11, 1.15, 1.0);
+            P.Contrast = FVector4(1.05, 1.05, 1.05, 1.0);
+            P.Gamma = FVector4(1.000, 1.005, 1.015, 1.0);
+            P.Gain = FVector4(1.000, 1.000, 1.000, 1.0);
+            P.Offset = FVector4(0.0, 0.0, 0.0, 0.0);
+            P.BloomIntensity = 0.14f;
+            P.BloomThreshold = 2.25f;
+            P.VignetteIntensity = 0.10f;
+            P.SkyLiftScale = 1.14f;
+            P.SkyColorNeutralize = 0.0f;
+            P.MinLowerHemiColor = FLinearColor(0.09f, 0.10f, 0.13f, 1.0f);
+            P.FogDensityScale = 0.80f;
+            P.FogMaxOpacityBoost = 0.00f;
+            P.FogMinStartDistCm = 14000.0f;
+            P.RoadWetness = 0.06f;
+            P.SunGlowBase = 0.036f;
+            P.SunGlowColor = FLinearColor(1.0f, 0.90f, 0.72f, 1.0f);
+            P.PuddleSkyTint = FLinearColor(0.36f, 0.66f, 0.94f, 1.0f);
+        }
+        else if (MapId == TEXT("expressway-amber"))
         {
             P.ExposureBias = 1.44f;
             P.SunIntensityScale = 0.96f;
@@ -696,6 +721,36 @@ ACareerBridgeGameMode::ACareerBridgeGameMode()
     {
         AtmospherePostProcessMat = PpFinder.Object;
     }
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> FsPpFinder(
+        TEXT("/Game/Maps/FourSeasons/Materials/M_PP_FourSeasons.M_PP_FourSeasons"));
+    if (FsPpFinder.Succeeded())
+    {
+        FourSeasonsPostProcessMat = FsPpFinder.Object;
+    }
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> FsLeafFinder(
+        TEXT("/Game/Maps/FourSeasons/FX/SM_FS_Leaf.SM_FS_Leaf"));
+    if (FsLeafFinder.Succeeded())
+    {
+        FourSeasonsLeafMesh = FsLeafFinder.Object;
+    }
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> FsRainFinder(
+        TEXT("/Game/Maps/FourSeasons/FX/SM_FS_RainStreak.SM_FS_RainStreak"));
+    if (FsRainFinder.Succeeded())
+    {
+        FourSeasonsRainMesh = FsRainFinder.Object;
+    }
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> FsBoltFinder(
+        TEXT("/Game/Maps/FourSeasons/FX/SM_FS_LightningBolt.SM_FS_LightningBolt"));
+    if (FsBoltFinder.Succeeded())
+    {
+        FourSeasonsBoltMesh = FsBoltFinder.Object;
+    }
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> FsSprayFinder(
+        TEXT("/Game/Maps/FourSeasons/FX/SM_FS_Spray.SM_FS_Spray"));
+    if (FsSprayFinder.Succeeded())
+    {
+        FourSeasonsSprayMesh = FsSprayFinder.Object;
+    }
 
     // 硬引用 3D 驾驶舱与方向盘/指针静态网格，确保 Cook/Pak 自动打包入独立版
     static ConstructorHelpers::FObjectFinder<UStaticMesh> CockpitShellFinder(
@@ -901,6 +956,13 @@ void ACareerBridgeGameMode::InitializeDefaultMapCatalog()
         23, 5000.0, TEXT("无限高速"), TEXT("maps/expressway-amber.png"), TEXT(""));
     MapCatalog.Last().TileAdvanceM = AMBER_TILE_ADVANCE_M;
     MapCatalog.Last().bIsEndless = true;
+
+    AddMap(TEXT("four-seasons"), TEXT("四季山海长廊"), TEXT("四季流转 · 风云山海"),
+        TEXT("春夏秋冬自然融洽切换 · 樱雨落叶 · 烈日夕阳 · 电闪雷鸣倾盆大雨"),
+        TEXT("/Game/Maps/FourSeasons/FourSeasons"), TEXT("FourSeasons"), TEXT("endless"), TEXT("hills"),
+        53, 5000.0, TEXT("无限高速"), TEXT("maps/four-seasons.png"), TEXT(""));
+    MapCatalog.Last().TileAdvanceM = AMBER_TILE_ADVANCE_M;
+    MapCatalog.Last().bIsEndless = true;
 }
 
 FString ACareerBridgeGameMode::CurrentUeLevelShortName() const
@@ -1052,22 +1114,22 @@ FString ACareerBridgeGameMode::MapIdForAiScenario(const FString& ScenarioId) con
     return TEXT("expressway-amber");
 }
 
-void ACareerBridgeGameMode::LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId)
+void ACareerBridgeGameMode::LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount)
 {
     const FString TargetMapId = MapIdForAiScenario(ScenarioId);
     const FSimMapItem* Map = FindMapById(TargetMapId);
     if (!Map)
     {
         SendJsonCommand(FString::Printf(
-            TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-            *ScenarioId, *SurfaceId));
+            TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+            *ScenarioId, *SurfaceId, TrafficCount));
         return;
     }
     if (IsOnUeLevel(Map->UeLevel))
     {
         SendJsonCommand(FString::Printf(
-            TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-            *ScenarioId, *SurfaceId));
+            TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+            *ScenarioId, *SurfaceId, TrafficCount));
         return;
     }
     if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
@@ -1081,8 +1143,8 @@ void ACareerBridgeGameMode::LaunchAiTrialOnScenario(const FString& ScenarioId, c
     const FString ModeStr = (Map->Id == TEXT("expressway-amber") || Map->Id == TEXT("expressway-morning"))
         ? TEXT("endless") : TEXT("free_drive");
     const FString Options = FString::Printf(
-        TEXT("?MapId=%s?RunMode=%s?AutoStart=2?Screen=AiTraining?AiScenario=%s?AiSurface=%s?Redirected=1"),
-        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId);
+        TEXT("?MapId=%s?RunMode=%s?AutoStart=2?Screen=AiTraining?AiScenario=%s?AiSurface=%s?AiTraffic=%d?Redirected=1"),
+        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId, TrafficCount);
     UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
 }
 
@@ -1117,6 +1179,96 @@ void ACareerBridgeGameMode::LaunchAiDemoRecord(const FString& ScenarioId, const 
     const FString Options = FString::Printf(
         TEXT("?MapId=%s?RunMode=%s?AutoStart=3?Screen=AiTraining?AiScenario=%s?AiSurface=%s?AiTraffic=%d?Redirected=1"),
         *Map->Id, *ModeStr, *ScenarioId, *SurfaceId, TrafficCount);
+    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
+}
+
+void ACareerBridgeGameMode::LaunchAiLiveEvolution(
+    const FString& ChallengeId,
+    const FString& ScenarioId,
+    const FString& SurfaceId,
+    const FString& StylePreset,
+    const FString& InitMode,
+    int32 TrafficCount)
+{
+    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
+    const FSimMapItem* Map = FindMapById(TargetMapId);
+    const FString JsonCmd = FString::Printf(
+        TEXT("{\"op\":\"start_live_evolution\",\"challenge_id\":\"%s\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"style_preset\":\"%s\",\"init_mode\":\"%s\",\"traffic\":%d}"),
+        *ChallengeId, *ScenarioId, *SurfaceId, *StylePreset, *InitMode, TrafficCount);
+    if (!Map || IsOnUeLevel(Map->UeLevel))
+    {
+        SendJsonCommand(JsonCmd);
+        return;
+    }
+    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
+    bLevelTransitioning = true;
+    bLaunchingRun = true;
+    StatusNotice = TEXT("载入 3D 群车演化赛道…");
+    ++StateRevision;
+    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
+    ShutdownEmbeddedSimBackend();
+    ShutdownUdpBridge();
+    const FString ModeStr = (Map->Id == TEXT("expressway-amber") || Map->Id == TEXT("expressway-morning"))
+        ? TEXT("endless") : TEXT("free_drive");
+    const FString Options = FString::Printf(
+        TEXT("?MapId=%s?RunMode=%s?AutoStart=4?Screen=AiTraining?AiScenario=%s?AiSurface=%s?AiTraffic=%d?AiChallenge=%s?AiStyle=%s?AiInit=%s?Redirected=1"),
+        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId, TrafficCount, *ChallengeId, *StylePreset, *InitMode);
+    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
+}
+
+void ACareerBridgeGameMode::LaunchAiGrandPrix(const FString& ScenarioId, const FString& SurfaceId)
+{
+    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
+    const FSimMapItem* Map = FindMapById(TargetMapId);
+    const FString JsonCmd = FString::Printf(
+        TEXT("{\"op\":\"start_ai_grand_prix\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+        *ScenarioId, *SurfaceId);
+    if (!Map || IsOnUeLevel(Map->UeLevel))
+    {
+        SendJsonCommand(JsonCmd);
+        return;
+    }
+    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
+    bLevelTransitioning = true;
+    bLaunchingRun = true;
+    StatusNotice = TEXT("载入 6 车 AI 锦标赛赛道…");
+    ++StateRevision;
+    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
+    ShutdownEmbeddedSimBackend();
+    ShutdownUdpBridge();
+    const FString ModeStr = (Map->Id == TEXT("expressway-amber") || Map->Id == TEXT("expressway-morning"))
+        ? TEXT("endless") : TEXT("free_drive");
+    const FString Options = FString::Printf(
+        TEXT("?MapId=%s?RunMode=%s?AutoStart=5?Screen=AiTraining?AiScenario=%s?AiSurface=%s?Redirected=1"),
+        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId);
+    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
+}
+
+void ACareerBridgeGameMode::LaunchAiRival1v1(const FString& ScenarioId, const FString& SurfaceId)
+{
+    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
+    const FSimMapItem* Map = FindMapById(TargetMapId);
+    const FString JsonCmd = FString::Printf(
+        TEXT("{\"op\":\"start_ai_rival_1v1\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+        *ScenarioId, *SurfaceId);
+    if (!Map || IsOnUeLevel(Map->UeLevel))
+    {
+        SendJsonCommand(JsonCmd);
+        return;
+    }
+    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
+    bLevelTransitioning = true;
+    bLaunchingRun = true;
+    StatusNotice = TEXT("载入 1v1 宿敌对决赛道…");
+    ++StateRevision;
+    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
+    ShutdownEmbeddedSimBackend();
+    ShutdownUdpBridge();
+    const FString ModeStr = (Map->Id == TEXT("expressway-amber") || Map->Id == TEXT("expressway-morning"))
+        ? TEXT("endless") : TEXT("free_drive");
+    const FString Options = FString::Printf(
+        TEXT("?MapId=%s?RunMode=%s?AutoStart=6?Screen=AiTraining?AiScenario=%s?AiSurface=%s?Redirected=1"),
+        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId);
     UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
 }
 
@@ -1172,7 +1324,7 @@ void ACareerBridgeGameMode::ActivateHomeCard(int32 CardIdx)
     }
     else if (HomeSelectedCard == 1)
     {
-        if (ActiveMapId == TEXT("expressway-morning") || ActiveMapId == TEXT("expressway-amber"))
+        if (ActiveMapId == TEXT("expressway-morning") || ActiveMapId == TEXT("expressway-amber") || ActiveMapId == TEXT("four-seasons"))
         {
             SelectedEndlessMapId = ActiveMapId;
         }
@@ -1308,7 +1460,11 @@ void ACareerBridgeGameMode::SetTrafficDensityPreference(const FString& Density)
 
 void ACareerBridgeGameMode::StartEndlessHighway(const FString& MapId, const FString& Density, bool bChallenge)
 {
-    const FString TargetMapKey = (MapId == TEXT("expressway-amber")) ? TEXT("expressway-amber") : TEXT("expressway-morning");
+    FString TargetMapKey = TEXT("expressway-morning");
+    if (MapId == TEXT("four-seasons") || MapId == TEXT("expressway-amber") || MapId == TEXT("expressway-morning"))
+    {
+        TargetMapKey = MapId;
+    }
     const FSimMapItem* Map = FindMapById(TargetMapKey);
     const FString TargetLevel = Map ? Map->UeLevel : TEXT("/Game/Maps/ExpresswayMorning/ExpresswayMorning");
     const FString UseDensity = (Density == TEXT("light") || Density == TEXT("busy")) ? Density : TEXT("normal");
@@ -1550,7 +1706,7 @@ void ACareerBridgeGameMode::ApplyGraphicsSettings(bool bSyncFromEngine)
         }
     }
     ApplyCoastalRuntimeCVars();
-    SetCoastalCVar(TEXT("r.TSR.History.SampleCount"), QIdx == 0 ? 6 : 8);
+    SetCoastalCVar(TEXT("r.TSR.History.SampleCount"), QIdx == 0 ? 4 : (QIdx == 1 ? 6 : 8));
     if (!IsRunningRHIInDedicatedThread())
     {
         // UE registers this setting as a command rather than a variable.
@@ -1566,7 +1722,7 @@ void ACareerBridgeGameMode::ApplyGraphicsSettings(bool bSyncFromEngine)
     SetCoastalCVar(TEXT("r.ScreenPercentage"), bPerfBench ? PerfScreenPct : ScreenPcts[FMath::Clamp(ScreenPctIdx, 0, 2)]);
     SetCoastalCVar(TEXT("t.MaxFPS"), FrameRateLimit);
     SetCoastalCVar(TEXT("r.Lumen.DiffuseIndirect.Allow"), bLumen ? 1 : 0);
-    SetCoastalCVar(TEXT("r.AmbientOcclusionLevels"), QIdx == 0 ? 1 : 2);
+    SetCoastalCVar(TEXT("r.AmbientOcclusionLevels"), QIdx == 2 ? 2 : 1);
     SetCoastalCVar(TEXT("r.Lumen.DiffuseIndirect.AsyncCompute"), 1);
     SetCoastalCVar(TEXT("r.Lumen.ScreenProbeGather.DownsampleFactor"), 32);
     SetCoastalCVar(TEXT("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.FullResDepth"), 0);
@@ -1581,9 +1737,9 @@ void ACareerBridgeGameMode::ApplyGraphicsSettings(bool bSyncFromEngine)
     SetCoastalCVar(TEXT("r.Shadow.RadiusThreshold"), Preset.ShadowRadiusThreshold);
     SetCoastalCVar(TEXT("r.VolumetricCloud.ViewRaySampleMaxCount"), Preset.CloudSamples);
     SetCoastalCVar(TEXT("r.Nanite.MaxPixelsPerEdge"), Preset.NanitePixelsPerEdge);
-    SetCoastalCVar(TEXT("r.ViewDistanceScale"), QIdx == 0 ? 1.5f : (QIdx == 1 ? 2.0f : 2.5f));
-    SetCoastalCVar(TEXT("r.StaticMeshLODDistanceScale"), QIdx == 0 ? 0.50f : (QIdx == 1 ? 0.35f : 0.25f));
-    SetCoastalCVar(TEXT("foliage.LODDistanceScale"), QIdx == 0 ? 2.0f : (QIdx == 1 ? 3.0f : 4.0f));
+    SetCoastalCVar(TEXT("r.ViewDistanceScale"), QIdx == 0 ? 1.25f : (QIdx == 1 ? 1.50f : 2.00f));
+    SetCoastalCVar(TEXT("r.StaticMeshLODDistanceScale"), QIdx == 0 ? 0.85f : (QIdx == 1 ? 0.60f : 0.35f));
+    SetCoastalCVar(TEXT("foliage.LODDistanceScale"), QIdx == 0 ? 1.5f : (QIdx == 1 ? 2.0f : 3.0f));
     SetCoastalCVar(TEXT("foliage.DensityScale"), 1.0f);
     SetCoastalCVar(TEXT("grass.DensityScale"), 1.0f);
     SetCoastalCVar(TEXT("r.BloomQuality"), BaseQ);
@@ -2654,7 +2810,7 @@ void ACareerBridgeGameMode::ShutdownEmbeddedSimBackend()
 #if PLATFORM_WINDOWS
     if (SimProcessHandle)
     {
-        ::WaitForSingleObject(static_cast<HANDLE>(SimProcessHandle), 400);
+        ::WaitForSingleObject(static_cast<HANDLE>(SimProcessHandle), 2500);
         ::CloseHandle(static_cast<HANDLE>(SimProcessHandle));
         SimProcessHandle = nullptr;
     }
@@ -2793,6 +2949,8 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     Root->TryGetBoolField(TEXT("ai_xray_enabled"), bAiXrayEnabled);
     Root->TryGetBoolField(TEXT("ai_demo_recording"), bAiDemoRecording);
     Root->TryGetBoolField(TEXT("ai_dagger_capturing"), bAiDaggerCapturing);
+    Root->TryGetNumberField(TEXT("ai_demo_frames"), AiDemoBufferedFrames);
+    Root->TryGetStringField(TEXT("ai_ghost_label"), AiGhostLabel);
     Root->TryGetBoolField(TEXT("ai_training_trial"), bAiTrainingTrial);
     Root->TryGetStringField(TEXT("ai_label"), AiStatusLabel);
     if (const TSharedPtr<FJsonObject>* Training = nullptr;
@@ -2800,10 +2958,19 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     {
         const FJsonObject& Data = **Training;
         Data.TryGetStringField(TEXT("status"), AiTrainingStatus);
+        AiTrainingPhaseLabel.Reset();
+        Data.TryGetStringField(TEXT("phase_label"), AiTrainingPhaseLabel);
+        AiLastFailureSpot.Reset();
+        Data.TryGetStringField(TEXT("last_failure_spot"), AiLastFailureSpot);
+        Data.TryGetStringField(TEXT("ghost_opponent"), AiGhostOpponent);
         Data.TryGetStringField(TEXT("scenario_id"), AiTrainingScenarioId);
         Data.TryGetStringField(TEXT("scenario_name"), AiTrainingScenarioName);
         Data.TryGetStringField(TEXT("surface_id"), AiTrainingSurfaceId);
         Data.TryGetStringField(TEXT("surface_name"), AiTrainingSurfaceName);
+        AiHistoryScenarioId = AiTrainingScenarioId;
+        AiHistorySurfaceId = AiTrainingSurfaceId;
+        Data.TryGetStringField(TEXT("history_scenario_id"), AiHistoryScenarioId);
+        Data.TryGetStringField(TEXT("history_surface_id"), AiHistorySurfaceId);
         Data.TryGetStringField(TEXT("algo"), AiTrainingAlgo);
         Data.TryGetNumberField(TEXT("hidden_dim"), AiTrainingHiddenDim);
         Data.TryGetStringField(TEXT("init_mode"), AiTrainingInitMode);
@@ -2818,14 +2985,42 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         Data.TryGetNumberField(TEXT("license_score"), AiTrainingLicenseScore);
         Data.TryGetNumberField(TEXT("elapsed"), AiTrainingElapsed);
         Data.TryGetNumberField(TEXT("duration"), AiTrainingDuration);
+        Data.TryGetNumberField(TEXT("train_duration"), AiTrainingPreferredDuration);
         Data.TryGetNumberField(TEXT("updates"), AiTrainingUpdates);
         Data.TryGetNumberField(TEXT("total_env_steps"), AiTrainingTotalSteps);
         Data.TryGetNumberField(TEXT("steps_per_sec"), AiTrainingStepsPerSec);
         Data.TryGetNumberField(TEXT("best_collisions"), AiTrainingCollisions);
         Data.TryGetNumberField(TEXT("best_overtakes"), AiTrainingOvertakes);
         Data.TryGetNumberField(TEXT("traffic"), AiTrainingTrafficCount);
+        Data.TryGetNumberField(TEXT("rate_index"), AiTrainingRate);
+        Data.TryGetNumberField(TEXT("explore_index"), AiTrainingExplore);
+        Data.TryGetBoolField(TEXT("use_demos"), bAiTrainingUseDemos);
+        Data.TryGetStringField(TEXT("reward_preset"), AiTrainingRewardPreset);
+        if (const TSharedPtr<FJsonObject>* Rw = nullptr;
+            Data.TryGetObjectField(TEXT("reward_weights"), Rw) && Rw && Rw->IsValid())
+        {
+            double Wv = 1.0;
+            if ((*Rw)->TryGetNumberField(TEXT("speed_weight"), Wv)) AiTrainingRewardWeights[0] = static_cast<float>(Wv);
+            if ((*Rw)->TryGetNumberField(TEXT("safety_weight"), Wv)) AiTrainingRewardWeights[1] = static_cast<float>(Wv);
+            if ((*Rw)->TryGetNumberField(TEXT("lane_weight"), Wv)) AiTrainingRewardWeights[2] = static_cast<float>(Wv);
+            if ((*Rw)->TryGetNumberField(TEXT("smooth_weight"), Wv)) AiTrainingRewardWeights[3] = static_cast<float>(Wv);
+            if ((*Rw)->TryGetNumberField(TEXT("overtake_weight"), Wv)) AiTrainingRewardWeights[4] = static_cast<float>(Wv);
+        }
+        bAiTrainingStateSynced = true;
         Data.TryGetNumberField(TEXT("demo_count"), AiTrainingDemoCount);
         Data.TryGetNumberField(TEXT("dagger_count"), AiTrainingDaggerCount);
+        AiScenarioDemoCounts.Reset();
+        if (const TSharedPtr<FJsonObject>* ScDemos = nullptr;
+            Data.TryGetObjectField(TEXT("scenario_demo_counts"), ScDemos) && ScDemos && ScDemos->IsValid())
+        {
+            for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ScDemos)->Values)
+            {
+                if (Pair.Value.IsValid())
+                {
+                    AiScenarioDemoCounts.Add(Pair.Key, FMath::Max(0, static_cast<int32>(Pair.Value->AsNumber())));
+                }
+            }
+        }
         AiTrainingBaselineM = -1.0;
         AiTrainingBestM = -1.0;
         AiTrainingBaselineSpeedKmh = -1.0;
@@ -2852,6 +3047,15 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         ReadFloatArr(TEXT("speed_points"), AiTrainingSpeedPoints);
         ReadFloatArr(TEXT("safety_points"), AiTrainingSafetyPoints);
         ReadFloatArr(TEXT("reward_points"), AiTrainingRewardPoints);
+        AiTrainingPointAccepted.Reset();
+        if (const TArray<TSharedPtr<FJsonValue>>* AccArr = nullptr;
+            Data.TryGetArrayField(TEXT("point_accepted"), AccArr) && AccArr)
+        {
+            for (const TSharedPtr<FJsonValue>& Item : *AccArr)
+            {
+                AiTrainingPointAccepted.Add(Item.IsValid() && Item->AsBool());
+            }
+        }
 
         AiFailCollision = AiFailOffroad = AiFailStalled = AiFailFinished = AiFailTimeLimit = 0;
         if (const TSharedPtr<FJsonObject>* Fails = nullptr;
@@ -2885,6 +3089,7 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
                 FAiDriverItem Item;
                 (*Obj)->TryGetStringField(TEXT("driver_id"), Item.DriverId);
                 (*Obj)->TryGetStringField(TEXT("name"), Item.Name);
+                (*Obj)->TryGetStringField(TEXT("parent_id"), Item.ParentId);
                 (*Obj)->TryGetNumberField(TEXT("generation"), Item.Generation);
                 (*Obj)->TryGetStringField(TEXT("algo"), Item.Algo);
                 (*Obj)->TryGetNumberField(TEXT("hidden_dim"), Item.HiddenDim);
@@ -2896,14 +3101,115 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
                 (*Obj)->TryGetNumberField(TEXT("best_collisions"), Item.BestCollisions);
                 (*Obj)->TryGetStringField(TEXT("license_tier"), Item.LicenseTier);
                 (*Obj)->TryGetNumberField(TEXT("license_score"), Item.LicenseScore);
+                (*Obj)->TryGetNumberField(TEXT("gp_races"), Item.GpRaces);
+                (*Obj)->TryGetNumberField(TEXT("gp_wins"), Item.GpWins);
+                if (const TArray<TSharedPtr<FJsonValue>>* TagArr = nullptr;
+                    (*Obj)->TryGetArrayField(TEXT("style_tags"), TagArr) && TagArr)
+                {
+                    for (const TSharedPtr<FJsonValue>& TV : *TagArr)
+                    {
+                        if (TV.IsValid()) Item.StyleTags.Add(TV->AsString());
+                    }
+                }
+                if (const TArray<TSharedPtr<FJsonValue>>* ClArr = nullptr;
+                    (*Obj)->TryGetArrayField(TEXT("challenge_cleared"), ClArr) && ClArr)
+                {
+                    Item.ChallengeClearedCount = ClArr->Num();
+                }
                 AiRoster.Add(MoveTemp(Item));
             }
         }
 
+        AiDriverStyleTags.Reset();
+        if (const TArray<TSharedPtr<FJsonValue>>* ActiveTags = nullptr;
+            Data.TryGetArrayField(TEXT("style_tags"), ActiveTags) && ActiveTags)
+        {
+            for (const TSharedPtr<FJsonValue>& TV : *ActiveTags)
+            {
+                if (TV.IsValid()) AiDriverStyleTags.Add(TV->AsString());
+            }
+        }
+        Data.TryGetNumberField(TEXT("challenge_cleared_count"), AiChallengeClearedCount);
+        Data.TryGetNumberField(TEXT("challenge_total_count"), AiChallengeTotalCount);
+        Data.TryGetNumberField(TEXT("gp_races"), AiDriverGpRaces);
+        Data.TryGetNumberField(TEXT("gp_wins"), AiDriverGpWins);
+        Data.TryGetNumberField(TEXT("gp_podiums"), AiDriverGpPodiums);
+
+        AiChallenges.Reset();
+        if (const TArray<TSharedPtr<FJsonValue>>* ChArr = nullptr;
+            Data.TryGetArrayField(TEXT("challenges"), ChArr) && ChArr)
+        {
+            for (const TSharedPtr<FJsonValue>& Val : *ChArr)
+            {
+                const TSharedPtr<FJsonObject>* Obj = nullptr;
+                if (!Val.IsValid() || !Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
+                FAiChallengeItem Ch;
+                (*Obj)->TryGetStringField(TEXT("id"), Ch.Id);
+                (*Obj)->TryGetNumberField(TEXT("order"), Ch.Order);
+                (*Obj)->TryGetStringField(TEXT("title"), Ch.Title);
+                (*Obj)->TryGetStringField(TEXT("short_title"), Ch.ShortTitle);
+                (*Obj)->TryGetStringField(TEXT("subtitle"), Ch.Subtitle);
+                (*Obj)->TryGetStringField(TEXT("scenario_id"), Ch.ScenarioId);
+                (*Obj)->TryGetStringField(TEXT("surface_id"), Ch.SurfaceId);
+                (*Obj)->TryGetNumberField(TEXT("traffic"), Ch.Traffic);
+                (*Obj)->TryGetNumberField(TEXT("target_distance_m"), Ch.TargetDistanceM);
+                (*Obj)->TryGetNumberField(TEXT("max_seconds"), Ch.MaxSeconds);
+                (*Obj)->TryGetNumberField(TEXT("min_speed_kmh"), Ch.MinSpeedKmh);
+                (*Obj)->TryGetNumberField(TEXT("min_overtakes"), Ch.MinOvertakes);
+                (*Obj)->TryGetStringField(TEXT("default_init_mode"), Ch.DefaultInitMode);
+                (*Obj)->TryGetStringField(TEXT("recommended_style"), Ch.RecommendedStyle);
+                (*Obj)->TryGetBoolField(TEXT("beat_rule"), Ch.bBeatRule);
+                (*Obj)->TryGetBoolField(TEXT("cleared"), Ch.bCleared);
+                AiChallenges.Add(MoveTemp(Ch));
+            }
+        }
+
+        AiScenarioRecords.Reset();
+        if (const TSharedPtr<FJsonObject>* ScRecs = nullptr;
+            Data.TryGetObjectField(TEXT("scenario_records"), ScRecs) && ScRecs && ScRecs->IsValid())
+        {
+            for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ScRecs)->Values)
+            {
+                const TSharedPtr<FJsonObject>* RecObj = nullptr;
+                if (!Pair.Value.IsValid() || !Pair.Value->TryGetObject(RecObj) || !RecObj || !RecObj->IsValid())
+                {
+                    continue;
+                }
+                FAiScenarioRecord Rec;
+                (*RecObj)->TryGetNumberField(TEXT("best_m"), Rec.BestDistanceM);
+                (*RecObj)->TryGetNumberField(TEXT("best_speed_kmh"), Rec.BestSpeedKmh);
+                (*RecObj)->TryGetNumberField(TEXT("best_collisions"), Rec.BestCollisions);
+                (*RecObj)->TryGetNumberField(TEXT("best_safety_pct"), Rec.BestSafetyPct);
+                (*RecObj)->TryGetNumberField(TEXT("best_overtakes"), Rec.BestOvertakes);
+                if (Rec.BestDistanceM >= 0.0)
+                {
+                    AiScenarioRecords.Add(Pair.Key, Rec);
+                }
+            }
+        }
+
         AiLicenseItems.Reset();
+        AiLicenseTierNote.Reset();
+        bHasAiWeakestExam = false;
         if (const TSharedPtr<FJsonObject>* Lic = nullptr;
             Data.TryGetObjectField(TEXT("license_report"), Lic) && Lic && Lic->IsValid())
         {
+            (*Lic)->TryGetStringField(TEXT("tier_note"), AiLicenseTierNote);
+            if (const TSharedPtr<FJsonObject>* WeakObj = nullptr;
+                (*Lic)->TryGetObjectField(TEXT("weakest_item"), WeakObj) && WeakObj && WeakObj->IsValid())
+            {
+                FAiLicenseItem Weak;
+                (*WeakObj)->TryGetStringField(TEXT("label"), Weak.Label);
+                (*WeakObj)->TryGetStringField(TEXT("scenario_id"), Weak.ScenarioId);
+                (*WeakObj)->TryGetStringField(TEXT("surface_id"), Weak.SurfaceId);
+                (*WeakObj)->TryGetNumberField(TEXT("traffic"), Weak.Traffic);
+                (*WeakObj)->TryGetNumberField(TEXT("score"), Weak.Score);
+                if (!Weak.ScenarioId.IsEmpty())
+                {
+                    AiWeakestExamItem = MoveTemp(Weak);
+                    bHasAiWeakestExam = true;
+                }
+            }
             if (const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
                 (*Lic)->TryGetArrayField(TEXT("items"), Items) && Items)
             {
@@ -2913,6 +3219,9 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
                     if (!Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
                     FAiLicenseItem Row;
                     (*Obj)->TryGetStringField(TEXT("label"), Row.Label);
+                    (*Obj)->TryGetStringField(TEXT("scenario_id"), Row.ScenarioId);
+                    (*Obj)->TryGetStringField(TEXT("surface_id"), Row.SurfaceId);
+                    (*Obj)->TryGetNumberField(TEXT("traffic"), Row.Traffic);
                     (*Obj)->TryGetNumberField(TEXT("score"), Row.Score);
                     (*Obj)->TryGetNumberField(TEXT("distance_m"), Row.DistanceM);
                     (*Obj)->TryGetNumberField(TEXT("speed_kmh"), Row.SpeedKmh);
@@ -2929,6 +3238,9 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     {
         (*Trial)->TryGetStringField(TEXT("notice"), AiTrainingResult);
     }
+    Root->TryGetStringField(TEXT("ai_arena_mode"), AiArenaMode);
+    Root->TryGetNumberField(TEXT("ai_coach_cmd"), AiCoachCmd);
+    Root->TryGetBoolField(TEXT("ai_inplace_teaching"), bAiInplaceTeaching);
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
     Root->TryGetStringField(TEXT("active_ue_level"), ActiveUeLevel);
     Root->TryGetStringField(TEXT("active_spline_name"), ActiveSplineName);
@@ -2947,7 +3259,12 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     int32 StateTileSeed = 0;
     if (Root->TryGetNumberField(TEXT("tile_seed"), StateTileSeed) && bEndlessTilesActive)
     {
-        TileSeed = int64(StateTileSeed);
+        const int64 NewSeed = int64(StateTileSeed);
+        if (NewSeed != TileSeed)
+        {
+            TileSeed = NewSeed;
+            UpdateEndlessTileWindow(CurrentBaseCell, true);
+        }
     }
 
     if (const TArray<TSharedPtr<FJsonValue>>* MapsArr = nullptr; Root->TryGetArrayField(TEXT("maps"), MapsArr) && MapsArr && MapsArr->Num() > 0)
@@ -3129,6 +3446,12 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         (*St)->TryGetNumberField(TEXT("ui_volume"), UiVolume);
         (*St)->TryGetNumberField(TEXT("radio_station"), RadioStation);
         (*St)->TryGetStringField(TEXT("radio_name"), RadioName);
+        (*St)->TryGetStringField(TEXT("radio_station_name"), RadioStationName);
+        (*St)->TryGetStringField(TEXT("radio_track_title"), RadioTrackTitle);
+        (*St)->TryGetStringField(TEXT("radio_track_author"), RadioTrackAuthor);
+        (*St)->TryGetStringField(TEXT("radio_track_pos"), RadioTrackPos);
+        (*St)->TryGetStringField(TEXT("radio_tagline"), RadioTagline);
+        (*St)->TryGetStringField(TEXT("scene_music_label"), SceneMusicLabel);
         (*St)->TryGetBoolField(TEXT("muted"), bAudioMuted);
     }
 
@@ -3271,8 +3594,8 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
                 const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("expressway-amber") : PendingAiScenarioId;
                 const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
                 StartRunJsonSafe(FString::Printf(
-                    TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-                    *Sc, *Sf));
+                    TEXT("{\"op\":\"trial_ai_training\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
+                    *Sc, *Sf, PendingAiTraffic));
             }
             else if (PendingAiAutoAction == 3)
             {
@@ -3282,6 +3605,35 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
                 StartRunJsonSafe(FString::Printf(
                     TEXT("{\"op\":\"start_demo_record\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
                     *Sc, *Sf, PendingAiTraffic));
+            }
+            else if (PendingAiAutoAction == 4)
+            {
+                PendingAiAutoAction = 0;
+                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("coast-club") : PendingAiScenarioId;
+                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
+                const FString St = PendingAiStylePreset.IsEmpty() ? TEXT("balanced") : PendingAiStylePreset;
+                const FString In = PendingAiInitMode.IsEmpty() ? TEXT("continue") : PendingAiInitMode;
+                StartRunJsonSafe(FString::Printf(
+                    TEXT("{\"op\":\"start_live_evolution\",\"challenge_id\":\"%s\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"style_preset\":\"%s\",\"init_mode\":\"%s\",\"traffic\":%d}"),
+                    *PendingAiChallengeId, *Sc, *Sf, *St, *In, PendingAiTraffic));
+            }
+            else if (PendingAiAutoAction == 5)
+            {
+                PendingAiAutoAction = 0;
+                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("coastal-loop") : PendingAiScenarioId;
+                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
+                StartRunJsonSafe(FString::Printf(
+                    TEXT("{\"op\":\"start_ai_grand_prix\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+                    *Sc, *Sf));
+            }
+            else if (PendingAiAutoAction == 6)
+            {
+                PendingAiAutoAction = 0;
+                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("coastal-loop") : PendingAiScenarioId;
+                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
+                StartRunJsonSafe(FString::Printf(
+                    TEXT("{\"op\":\"start_ai_rival_1v1\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
+                    *Sc, *Sf));
             }
             else if (LaunchRunMode == TEXT("endless") || LaunchRunMode == TEXT("distance_challenge"))
             {
@@ -3366,6 +3718,34 @@ bool ACareerBridgeGameMode::PollHostPackets()
             {
                 ParseAiXrayPacket(Line.Mid(7));
             }
+            else if (Line.StartsWith(TEXT("AIGHOST ")))
+            {
+                ParseAiGhostPacket(Line.Mid(8));
+            }
+            else if (Line.StartsWith(TEXT("AIFLEET ")))
+            {
+                ParseAiFleetPacket(Line.Mid(8));
+            }
+            else if (Line.StartsWith(TEXT("AIMARK ")))
+            {
+                ParseAiMarkPacket(Line.Mid(7));
+            }
+            else if (Line.StartsWith(TEXT("AIEVO ")))
+            {
+                ParseAiEvoPacket(Line.Mid(6));
+            }
+            else if (Line.StartsWith(TEXT("AIRACE ")))
+            {
+                ParseAiRacePacket(Line.Mid(7));
+            }
+            else if (Line.StartsWith(TEXT("AICOACH ")))
+            {
+                ParseAiCoachPacket(Line.Mid(8));
+            }
+            else if (Line.StartsWith(TEXT("ADREF ")))
+            {
+                ParseAdRefPacket(Line.Mid(6));
+            }
             else if (Line.StartsWith(TEXT("ADTRAJ ")))
             {
                 ParseAdTrajPacket(Line.Mid(7));
@@ -3377,6 +3757,18 @@ bool ACareerBridgeGameMode::PollHostPackets()
             else if (Line.StartsWith(TEXT("ADPERC ")))
             {
                 ParseAdObsPacket(Line.Mid(7), true);
+            }
+            else if (Line.StartsWith(TEXT("ADPRED ")))
+            {
+                ParseAdPredPacket(Line.Mid(7));
+            }
+            else if (Line.StartsWith(TEXT("ADSHUD ")))
+            {
+                ParseAdHudPacket(Line.Mid(7));
+            }
+            else if (Line.StartsWith(TEXT("WEATHER ")))
+            {
+                ParseWeatherPacket(Line.Mid(8));
             }
             else if (Line == TEXT("HIDE") || Line == TEXT("SHOW") || Line == TEXT("QUIT"))
             {
@@ -3719,7 +4111,9 @@ void ACareerBridgeGameMode::InitEndlessTilePools()
         bEndlessTilesActive = true;
         bEndlessAmberMode = true;
         TileAdvanceM = AMBER_TILE_ADVANCE_M;
-        TileSeed = 23;
+        const bool bIsFourSeasonsLevel = ActiveMapId == TEXT("four-seasons")
+            || CurrentUeLevelShortName().Equals(TEXT("FourSeasons"), ESearchCase::IgnoreCase);
+        TileSeed = bIsFourSeasonsLevel ? 53 : 23;
         // 黄金自检 cell -2..7 是否与 Python HighwayCurve(23, hills=True) 逐位一致
         static const int32 ExpectedTypes[10] = { 1, 2, 0, 1, 1, 3, 1, 2, 2, 0 }; // LD,RU,LU,LD,LD,RD,LD,RU,RU,LU
         bool bHashMatch = true;
@@ -3951,6 +4345,428 @@ void ACareerBridgeGameMode::PrewarmTrafficPool()
     }
 }
 
+bool ACareerBridgeGameMode::IsAiXrayFresh() const
+{
+    return AiXray.bActive && (FPlatformTime::Seconds() - AiXray.RecvSec) < 1.5;
+}
+
+bool ACareerBridgeGameMode::IsAiGhostCompareFresh() const
+{
+    return AiGhostCompare.bActive && (FPlatformTime::Seconds() - AiGhostCompare.RecvSec) < 1.5;
+}
+
+bool ACareerBridgeGameMode::IsAiEvoFresh() const
+{
+    return AiEvoHud.bActive && (FPlatformTime::Seconds() - AiEvoHud.RecvSec) < 2.0;
+}
+
+bool ACareerBridgeGameMode::IsAiRaceFresh() const
+{
+    return AiRaceHud.bActive && (FPlatformTime::Seconds() - AiRaceHud.RecvSec) < 2.0;
+}
+
+bool ACareerBridgeGameMode::IsAiCoachFresh() const
+{
+    return AiCoachHud.bActive && (FPlatformTime::Seconds() - AiCoachHud.RecvSec) < 2.0;
+}
+
+void ACareerBridgeGameMode::ParseAiFleetPacket(const FString& Payload)
+{
+    LatestAiFleetStates.Reset();
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    FString Head, Body;
+    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
+    {
+        AiFleetRecvSec = -10.0;
+        return;
+    }
+    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
+    if (Count <= 0 || Body.IsEmpty())
+    {
+        AiFleetRecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Entries;
+    Body.ParseIntoArray(Entries, TEXT(";"), true);
+    for (const FString& Entry : Entries)
+    {
+        if (LatestAiFleetStates.Num() >= MAX_AI_FLEET_CARS) break;
+        TArray<FString> F;
+        Entry.ParseIntoArray(F, TEXT(","), false);
+        if (F.Num() < 11) continue;
+        FAiFleetCarState St;
+        St.SlotId = FCString::Atoi(*F[0]);
+        St.WorldPosCm = CdToUeLocation(FCString::Atod(*F[1]), FCString::Atod(*F[2]), FCString::Atod(*F[3]));
+        const double Hdg = FCString::Atod(*F[4]);
+        const double Pitch = FCString::Atod(*F[5]);
+        const double Roll = FCString::Atod(*F[6]);
+        St.Rot = FRotator(Pitch, CdHeadingToUeYaw(Hdg), -Roll);
+        St.SpeedMps = FCString::Atod(*F[7]);
+        St.SteerDeg = FCString::Atod(*F[8]);
+        St.Role = FCString::Atoi(*F[9]);
+        St.SkinIdx = FCString::Atoi(*F[10]);
+        if (F.Num() >= 12) St.Label = F[11];
+        LatestAiFleetStates.Add(MoveTemp(St));
+    }
+    AiFleetRecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAiMarkPacket(const FString& Payload)
+{
+    AiGateMarkers.Reset();
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    FString Head, Body;
+    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
+    {
+        AiGateMarkersRecvSec = -10.0;
+        return;
+    }
+    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
+    if (Count <= 0 || Body.IsEmpty())
+    {
+        AiGateMarkersRecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Entries;
+    Body.ParseIntoArray(Entries, TEXT(";"), true);
+    for (const FString& Entry : Entries)
+    {
+        if (AiGateMarkers.Num() >= 4) break;
+        TArray<FString> F;
+        Entry.ParseIntoArray(F, TEXT(","), false);
+        if (F.Num() < 6) continue;
+        FAiGateMarker Mk;
+        Mk.Kind = FCString::Atoi(*F[0]);
+        Mk.WorldPosCm = CdToUeLocation(FCString::Atod(*F[1]), FCString::Atod(*F[2]), FCString::Atod(*F[3]));
+        Mk.YawDeg = CdHeadingToUeYaw(FCString::Atod(*F[4]));
+        Mk.DistM = FCString::Atod(*F[5]);
+        if (F.Num() >= 7) Mk.Label = F[6];
+        AiGateMarkers.Add(MoveTemp(Mk));
+    }
+    AiGateMarkersRecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAiEvoPacket(const FString& Payload)
+{
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
+    {
+        AiEvoHud.bActive = false;
+        AiEvoHud.RecvSec = -10.0;
+        return;
+    }
+    TSharedPtr<FJsonObject> Obj;
+    const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Trimmed);
+    if (!FJsonSerializer::Deserialize(Reader, Obj) || !Obj.IsValid())
+    {
+        return;
+    }
+    AiEvoHud.bActive = true;
+    Obj->TryGetNumberField(TEXT("generation"), AiEvoHud.Generation);
+    Obj->TryGetNumberField(TEXT("alive"), AiEvoHud.Alive);
+    Obj->TryGetNumberField(TEXT("total"), AiEvoHud.Total);
+    Obj->TryGetNumberField(TEXT("lead_m"), AiEvoHud.LeadM);
+    Obj->TryGetNumberField(TEXT("record_m"), AiEvoHud.RecordM);
+    Obj->TryGetNumberField(TEXT("delta_m"), AiEvoHud.DeltaM);
+    Obj->TryGetNumberField(TEXT("target_m"), AiEvoHud.TargetM);
+    Obj->TryGetNumberField(TEXT("speed_mult"), AiEvoHud.SpeedMult);
+    Obj->TryGetBoolField(TEXT("paused"), AiEvoHud.bPaused);
+    Obj->TryGetStringField(TEXT("challenge_id"), AiEvoHud.ChallengeId);
+    Obj->TryGetStringField(TEXT("challenge_title"), AiEvoHud.ChallengeTitle);
+    Obj->TryGetBoolField(TEXT("challenge_cleared"), AiEvoHud.bChallengeCleared);
+    Obj->TryGetStringField(TEXT("banner"), AiEvoHud.Banner);
+    Obj->TryGetNumberField(TEXT("total_steps"), AiEvoHud.TotalSteps);
+    Obj->TryGetNumberField(TEXT("solver_issues"), AiEvoHud.SolverIssues);
+    AiEvoHud.RecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAiRacePacket(const FString& Payload)
+{
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
+    {
+        AiRaceHud.bActive = false;
+        AiRaceHud.RecvSec = -10.0;
+        return;
+    }
+    TSharedPtr<FJsonObject> Obj;
+    const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Trimmed);
+    if (!FJsonSerializer::Deserialize(Reader, Obj) || !Obj.IsValid())
+    {
+        return;
+    }
+    AiRaceHud.bActive = true;
+    Obj->TryGetBoolField(TEXT("finished"), AiRaceHud.bFinished);
+    Obj->TryGetNumberField(TEXT("elapsed_s"), AiRaceHud.ElapsedS);
+    Obj->TryGetNumberField(TEXT("target_m"), AiRaceHud.TargetM);
+    Obj->TryGetStringField(TEXT("scenario_name"), AiRaceHud.ScenarioName);
+    Obj->TryGetStringField(TEXT("focus_label"), AiRaceHud.FocusLabel);
+    Obj->TryGetBoolField(TEXT("auto_director"), AiRaceHud.bAutoDirector);
+    Obj->TryGetStringField(TEXT("banner"), AiRaceHud.Banner);
+    Obj->TryGetNumberField(TEXT("solver_issues"), AiRaceHud.SolverIssues);
+    AiRaceHud.Standings.Reset();
+    if (const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+        Obj->TryGetArrayField(TEXT("standings"), Arr) && Arr)
+    {
+        for (const TSharedPtr<FJsonValue>& Val : *Arr)
+        {
+            const TSharedPtr<FJsonObject>* RowObj = nullptr;
+            if (!Val.IsValid() || !Val->TryGetObject(RowObj) || !RowObj || !RowObj->IsValid()) continue;
+            FAiGpStandingRow Row;
+            (*RowObj)->TryGetNumberField(TEXT("rank"), Row.Rank);
+            (*RowObj)->TryGetStringField(TEXT("name"), Row.Name);
+            (*RowObj)->TryGetNumberField(TEXT("skin_idx"), Row.SkinIdx);
+            (*RowObj)->TryGetNumberField(TEXT("distance_m"), Row.DistanceM);
+            (*RowObj)->TryGetNumberField(TEXT("gap_m"), Row.GapM);
+            (*RowObj)->TryGetNumberField(TEXT("speed_kmh"), Row.SpeedKmh);
+            (*RowObj)->TryGetNumberField(TEXT("collisions"), Row.Collisions);
+            (*RowObj)->TryGetNumberField(TEXT("overtakes"), Row.Overtakes);
+            (*RowObj)->TryGetBoolField(TEXT("finished"), Row.bFinished);
+            (*RowObj)->TryGetBoolField(TEXT("focused"), Row.bFocused);
+            AiRaceHud.Standings.Add(MoveTemp(Row));
+        }
+    }
+    AiRaceHud.RecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAiCoachPacket(const FString& Payload)
+{
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
+    {
+        AiCoachHud.bActive = false;
+        AiCoachHud.RecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Parts;
+    Trimmed.ParseIntoArray(Parts, TEXT("|"), false);
+    if (Parts.Num() < 5 || FCString::Atoi(*Parts[0]) <= 0)
+    {
+        AiCoachHud.bActive = false;
+        AiCoachHud.RecvSec = -10.0;
+        return;
+    }
+    AiCoachHud.bActive = true;
+    AiCoachHud.CmdCode = FCString::Atoi(*Parts[1]);
+    AiCoachHud.bInplaceTeaching = FCString::Atoi(*Parts[2]) != 0;
+    AiCoachHud.BufferedFrames = FCString::Atoi(*Parts[3]);
+    AiCoachHud.Intent = Parts[4];
+    AiCoachHud.RecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAdRefPacket(const FString& Payload)
+{
+    AdsRefWorldPtsCm.Reset();
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    FString Head, Body;
+    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
+    {
+        AdsRefRecvSec = -10.0;
+        return;
+    }
+    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
+    if (Count <= 0 || Body.IsEmpty())
+    {
+        AdsRefRecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Entries;
+    Body.ParseIntoArray(Entries, TEXT(";"), true);
+    for (const FString& Entry : Entries)
+    {
+        if (AdsRefWorldPtsCm.Num() >= 40) break;
+        TArray<FString> Coords;
+        Entry.ParseIntoArray(Coords, TEXT(","), true);
+        if (Coords.Num() >= 3)
+        {
+            AdsRefWorldPtsCm.Add(CdToUeLocation(
+                FCString::Atod(*Coords[0]),
+                FCString::Atod(*Coords[1]),
+                FCString::Atod(*Coords[2])));
+        }
+    }
+    AdsRefRecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::UpdateAiFleetVisuals(float DeltaSeconds)
+{
+    static const FName PaintColorName(TEXT("PaintColor"));
+    static const FLinearColor RaceLiveries[6] = {
+        FLinearColor(0.92f, 0.14f, 0.14f, 1.0f), // 竞速红
+        FLinearColor(0.06f, 0.44f, 0.94f, 1.0f), // 海湾蓝
+        FLinearColor(0.10f, 0.78f, 0.44f, 1.0f), // 翡翠绿
+        FLinearColor(0.96f, 0.68f, 0.10f, 1.0f), // 琥珀金
+        FLinearColor(0.68f, 0.24f, 0.92f, 1.0f), // 电光紫
+        FLinearColor(0.92f, 0.94f, 0.98f, 1.0f), // 钛银白
+    };
+    const double Now = FPlatformTime::Seconds();
+    const bool bShowFleet = (RacePhaseCode == 1 || RacePhaseCode == 2 || RacePhaseCode == 3)
+        && LatestAiFleetStates.Num() > 0 && (Now - AiFleetRecvSec) <= 2.0;
+    const double Dt = FMath::Clamp(double(DeltaSeconds), 0.0005, 0.05);
+    const double SmoothAlpha = 1.0 - FMath::Exp(-24.0 * Dt);
+    const bool bArenaPaused = (RacePhaseCode == 3) || (AiArenaMode == TEXT("live_evo") && AiEvoHud.bPaused);
+    const double SpeedMult = (AiArenaMode == TEXT("live_evo") && IsAiEvoFresh())
+        ? FMath::Clamp(AiEvoHud.SpeedMult, 1.0, 4.0)
+        : 1.0;
+    // 60 Hz 视觉子步下的轻量速度前馈，消除 1x/2x/4x 倍速跟随滞后与帧间阶梯感
+    const double LeadSec = (!bArenaPaused && RacePhaseCode == 2)
+        ? FMath::Clamp(Now - AiFleetRecvSec, 0.0, 0.035) + 0.010
+        : 0.0;
+
+    // 按固定 SlotId 映射到专属渲染池槽位，杜绝领跑易主或淘汰消失引发的槽位错位飞车
+    const FAiFleetCarState* SlotState[MAX_AI_FLEET_CARS];
+    for (int32 i = 0; i < MAX_AI_FLEET_CARS; ++i)
+    {
+        SlotState[i] = nullptr;
+    }
+    if (bShowFleet)
+    {
+        for (const FAiFleetCarState& St : LatestAiFleetStates)
+        {
+            const int32 PoolIdx = (St.SlotId >= 0 && St.SlotId < MAX_AI_FLEET_CARS) ? St.SlotId : INDEX_NONE;
+            if (PoolIdx != INDEX_NONE && SlotState[PoolIdx] == nullptr)
+            {
+                SlotState[PoolIdx] = &St;
+            }
+            else
+            {
+                for (int32 k = 0; k < MAX_AI_FLEET_CARS; ++k)
+                {
+                    if (SlotState[k] == nullptr)
+                    {
+                        SlotState[k] = &St;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int32 i = 0; i < MAX_AI_FLEET_CARS; ++i)
+    {
+        FTrafficCarActorSlot& Slot = AiFleetPool[i];
+        const FAiFleetCarState* StPtr = SlotState[i];
+        if (!bShowFleet || StPtr == nullptr)
+        {
+            if (Slot.BodyActor && !Slot.BodyActor->IsHidden())
+            {
+                Slot.BodyActor->SetActorHiddenInGame(true);
+            }
+            Slot.bVisible = false;
+            Slot.bPoseValid = false;
+            continue;
+        }
+        const FAiFleetCarState& St = *StPtr;
+        if (!Slot.BodyActor)
+        {
+            EnsureTrafficSlotModel(Slot, (St.Role == 4) ? (St.SkinIdx % 6) : 1);
+        }
+        if (!Slot.BodyActor) continue;
+
+        FLinearColor TargetPaint = RaceLiveries[FMath::Abs(St.SkinIdx) % 6];
+        if (St.Role == 0) TargetPaint = FLinearColor(0.06f, 0.84f, 0.92f, 1.0f);       // 演化探索车：电光青
+        else if (St.Role == 1) TargetPaint = FLinearColor(0.98f, 0.74f, 0.12f, 1.0f);  // 领跑车：耀金
+        else if (St.Role == 2) TargetPaint = FLinearColor(0.96f, 0.16f, 0.14f, 1.0f);  // 淘汰车：珊瑚红
+        else if (St.Role == 3) TargetPaint = FLinearColor(0.84f, 0.88f, 0.96f, 1.0f);  // 上代冠军：金属银
+
+        const int32 PaintCode = St.Role * 16 + (FMath::Abs(St.SkinIdx) % 6);
+        if (Slot.AppliedSkinIdx != PaintCode)
+        {
+            for (UMaterialInstanceDynamic* Mid : Slot.PaintMIDs)
+            {
+                if (Mid) Mid->SetVectorParameterValue(PaintColorName, TargetPaint);
+            }
+            Slot.AppliedSkinIdx = PaintCode;
+        }
+
+        const FQuat TargetQ = St.Rot.Quaternion();
+        const FVector TargetPos = (St.Role != 2 && LeadSec > 0.0)
+            ? (St.WorldPosCm + St.Rot.Vector() * (St.SpeedMps * 100.0 * SpeedMult * LeadSec))
+            : St.WorldPosCm;
+        const bool bIdentityChanged = (Slot.LastTrafficId != St.SlotId);
+        const bool bJump = !Slot.bPoseValid || bIdentityChanged
+            || FVector::DistSquared(Slot.SmoothedWorldPosCm, St.WorldPosCm) > 1500.0 * 1500.0;
+        Slot.LastTrafficId = St.SlotId;
+        if (bJump)
+        {
+            Slot.SmoothedWorldPosCm = St.WorldPosCm;
+            Slot.SmoothedQuat = TargetQ;
+            Slot.bPoseValid = true;
+        }
+        else if (!bArenaPaused)
+        {
+            Slot.SmoothedWorldPosCm = FMath::Lerp(Slot.SmoothedWorldPosCm, TargetPos, SmoothAlpha);
+            Slot.SmoothedQuat = FQuat::Slerp(Slot.SmoothedQuat, TargetQ, SmoothAlpha).GetNormalized();
+        }
+        const FVector RenderPos = Slot.SmoothedWorldPosCm - FVector(CellShiftCm, 0.0, 0.0);
+        const ETeleportType Teleport = (bJump || bTileRebasedThisFrame)
+            ? ETeleportType::TeleportPhysics : ETeleportType::None;
+        Slot.BodyActor->SetActorLocationAndRotation(RenderPos, Slot.SmoothedQuat.Rotator(), false, nullptr, Teleport);
+        if (Slot.BodyActor->IsHidden())
+        {
+            Slot.BodyActor->SetActorHiddenInGame(false);
+        }
+        Slot.bVisible = true;
+        if (!bArenaPaused)
+        {
+            Slot.WheelSpinDeg = FMath::Fmod(
+                Slot.WheelSpinDeg - (St.SpeedMps * SpeedMult / FMath::Max(0.15, Slot.WheelRadiusM)) * (180.0 / PI) * Dt,
+                360.0);
+        }
+        for (int32 w = 0; w < 4; ++w)
+        {
+            if (Slot.WheelComps[w])
+            {
+                const double Steer = (w < 2) ? St.SteerDeg : 0.0;
+                Slot.WheelComps[w]->SetRelativeRotation(FRotator(Slot.WheelSpinDeg, Steer, 0.0));
+            }
+        }
+        if (!St.Label.IsEmpty() && CareerWorldCallouts.Num() < 12)
+        {
+            FCareerWorldCallout Tag;
+            Tag.WorldPosCm = RenderPos + FVector(0.0, 0.0, 195.0);
+            Tag.Title = St.Label;
+            Tag.Subtitle = (St.Role == 2) ? TEXT("失控淘汰") : FString::Printf(TEXT("%.0f km/h"), FMath::Abs(St.SpeedMps) * 3.6);
+            Tag.AccentColor = TargetPaint;
+            Tag.DistanceAheadM = FVector::Dist(RenderPos, CarPosCm) / 100.0;
+            Tag.bPrimary = (St.Role == 4 || St.Role == 3);
+            CareerWorldCallouts.Add(MoveTemp(Tag));
+        }
+    }
+}
+
+void ACareerBridgeGameMode::ParseAiGhostPacket(const FString& Payload)
+{
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
+    {
+        AiGhostCompare.bActive = false;
+        AiGhostCompare.RecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Tokens;
+    Trimmed.ParseIntoArrayWS(Tokens);
+    if (Tokens.Num() < 5 || FCString::Atoi(*Tokens[0]) <= 0)
+    {
+        AiGhostCompare.bActive = false;
+        AiGhostCompare.RecvSec = -10.0;
+        return;
+    }
+    AiGhostCompare.bActive = true;
+    AiGhostCompare.DeltaM = FCString::Atof(*Tokens[1]);
+    AiGhostCompare.EndedFlag = FCString::Atoi(*Tokens[2]);
+    AiGhostCompare.EndedDistM = FCString::Atof(*Tokens[3]);
+    AiGhostCompare.DemoFrames = FCString::Atoi(*Tokens[4]);
+    FString Label;
+    for (int32 I = 5; I < Tokens.Num(); ++I)
+    {
+        if (!Label.IsEmpty()) Label += TEXT(" ");
+        Label += Tokens[I];
+    }
+    AiGhostCompare.Label = Label.IsEmpty() ? TEXT("幽灵对手") : Label;
+    AiGhostCompare.RecvSec = FPlatformTime::Seconds();
+}
+
 void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
 {
     const FString Trimmed = Payload.TrimStartAndEnd();
@@ -3958,6 +4774,7 @@ void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
     {
         AiXray.bActive = false;
         AiXray.ModeFlag = 0;
+        AiXray.RecvSec = -10.0;
         return;
     }
     TArray<FString> Tokens;
@@ -3965,6 +4782,7 @@ void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
     if (Tokens.Num() < 21)
     {
         AiXray.bActive = false;
+        AiXray.RecvSec = -10.0;
         return;
     }
     const int32 ModeFlag = FCString::Atoi(*Tokens[0]);
@@ -3972,9 +4790,11 @@ void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
     {
         AiXray.bActive = false;
         AiXray.ModeFlag = 0;
+        AiXray.RecvSec = -10.0;
         return;
     }
     AiXray.bActive = true;
+    AiXray.RecvSec = FPlatformTime::Seconds();
     AiXray.ModeFlag = ModeFlag;
     AiXray.Steer = FCString::Atof(*Tokens[1]);
     AiXray.Accel = FCString::Atof(*Tokens[2]);
@@ -4108,13 +4928,90 @@ void ACareerBridgeGameMode::ParseAdObsPacket(const FString& Payload, bool bPerce
     TargetSec = FPlatformTime::Seconds();
 }
 
+void ACareerBridgeGameMode::ParseAdPredPacket(const FString& Payload)
+{
+    AdsPredLines.Reset();
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    FString Head, Body;
+    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
+    {
+        AdsPredRecvSec = -10.0;
+        return;
+    }
+    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
+    if (Count <= 0 || Body.IsEmpty())
+    {
+        AdsPredRecvSec = -10.0;
+        return;
+    }
+    TArray<FString> Tracks;
+    Body.ParseIntoArray(Tracks, TEXT(";"), true);
+    for (const FString& Tr : Tracks)
+    {
+        if (AdsPredLines.Num() >= 8)
+        {
+            break;
+        }
+        TArray<FString> Toks;
+        Tr.ParseIntoArray(Toks, TEXT(":"), true);
+        if (Toks.Num() < 2)
+        {
+            continue;
+        }
+        FAdsPredLine Line;
+        Line.bThreat = FCString::Atoi(*Toks[0]) != 0;
+        TArray<FString> PtStrs;
+        Toks[1].ParseIntoArray(PtStrs, TEXT("/"), true);
+        for (const FString& Ps : PtStrs)
+        {
+            TArray<FString> C;
+            Ps.ParseIntoArray(C, TEXT(","), true);
+            if (C.Num() >= 3)
+            {
+                Line.WorldPtsCm.Add(CdToUeLocation(FCString::Atod(*C[0]), FCString::Atod(*C[1]), FCString::Atod(*C[2])));
+            }
+        }
+        if (Line.WorldPtsCm.Num() >= 2)
+        {
+            AdsPredLines.Add(MoveTemp(Line));
+        }
+    }
+    AdsPredRecvSec = FPlatformTime::Seconds();
+}
+
+void ACareerBridgeGameMode::ParseAdHudPacket(const FString& Payload)
+{
+    const FString Trimmed = Payload.TrimStartAndEnd();
+    TArray<FString> Parts;
+    Trimmed.ParseIntoArray(Parts, TEXT("|"), false);
+    if (Parts.Num() < 6 || FCString::Atoi(*Parts[0]) <= 0)
+    {
+        AdsHud.bActive = false;
+        return;
+    }
+    AdsHud.bActive = true;
+    AdsHud.AgentName = Parts[1];
+    AdsHud.Behavior = Parts[2];
+    AdsHud.SensorMode = Parts[3];
+    AdsHud.MinTtc = FCString::Atof(*Parts[4]);
+    AdsHud.LatJerk = FCString::Atof(*Parts[5]);
+    AdsHud.RecvSec = FPlatformTime::Seconds();
+}
+
 void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
 {
     const double Now = FPlatformTime::Seconds();
+    if (AdsHud.bActive && (Now - AdsHud.RecvSec) > 2.5)
+    {
+        AdsHud.bActive = false;
+    }
     const bool bHasTraj = (Now - AdsTrajRecvSec) <= 2.0 && AdsTrajWorldPtsCm.Num() >= 2;
+    const bool bHasRef = (Now - AdsRefRecvSec) <= 3.0 && AdsRefWorldPtsCm.Num() >= 2;
+    const bool bHasMarks = (Now - AiGateMarkersRecvSec) <= 2.5 && AiGateMarkers.Num() > 0;
     const bool bHasObs = (Now - AdsObsRecvSec) <= 2.5 && AdsObstacles.Num() > 0;
     const bool bHasPerc = (Now - AdsPercRecvSec) <= 2.0 && AdsPercBoxes.Num() > 0;
-    if ((!bHasTraj && !bHasObs && !bHasPerc) || !MarkerCubeMesh || !MarkerCylinderMesh || !MarkerBaseMat)
+    const bool bHasPred = (Now - AdsPredRecvSec) <= 2.0 && AdsPredLines.Num() > 0;
+    if ((!bHasTraj && !bHasRef && !bHasMarks && !bHasObs && !bHasPerc && !bHasPred) || !MarkerCubeMesh || !MarkerCylinderMesh || !MarkerBaseMat)
     {
         for (UStaticMeshComponent* Comp : AdsDebugComps)
         {
@@ -4251,6 +5148,79 @@ void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
             const FRotator Rot(0.0, Pb.YawDeg, 0.0);
             AcquireAdsPiece(false, Loc, Rot, FVector(FMath::Max(80.0, Pb.SizeCm.X * 0.85), FMath::Max(80.0, Pb.SizeCm.Y * 0.85), 10.0),
                 FLinearColor(0.12f, 0.88f, 0.98f, 1.0f), 2.6f, FLinearColor(0.04f, 0.20f, 0.26f, 1.0f));
+        }
+    }
+
+    if (bHasPred)
+    {
+        for (const FAdsPredLine& Line : AdsPredLines)
+        {
+            const FLinearColor PredCol = Line.bThreat
+                ? FLinearColor(1.0f, 0.28f, 0.14f, 1.0f)
+                : FLinearColor(0.18f, 0.78f, 1.0f, 1.0f);
+            for (int32 i = 0; i + 1 < Line.WorldPtsCm.Num(); ++i)
+            {
+                const FVector P0 = Line.WorldPtsCm[i] - ShiftCm + FVector(0.0, 0.0, 26.0);
+                const FVector P1 = Line.WorldPtsCm[i + 1] - ShiftCm + FVector(0.0, 0.0, 26.0);
+                const FVector Delta = P1 - P0;
+                const double Len = Delta.Size();
+                if (Len < 12.0)
+                {
+                    continue;
+                }
+                AcquireAdsPiece(false, 0.5 * (P0 + P1), Delta.Rotation(), FVector(Len, 36.0, 5.0),
+                    PredCol, Line.bThreat ? 2.8f : 1.7f, PredCol * 0.22f);
+            }
+        }
+    }
+
+    // 玩家原地示范发光青色参考走线 (ADREF)
+    if (bHasRef)
+    {
+        const FLinearColor RefCol(0.08f, 0.92f, 1.0f, 1.0f);
+        for (int32 i = 0; i + 1 < AdsRefWorldPtsCm.Num(); ++i)
+        {
+            const FVector P0 = AdsRefWorldPtsCm[i] - ShiftCm + FVector(0.0, 0.0, 18.0);
+            const FVector P1 = AdsRefWorldPtsCm[i + 1] - ShiftCm + FVector(0.0, 0.0, 18.0);
+            const FVector Delta = P1 - P0;
+            const double Len = Delta.Size();
+            if (Len < 12.0 || Len > 6000.0) continue;
+            AcquireAdsPiece(false, 0.5 * (P0 + P1), Delta.Rotation(), FVector(Len + 10.0, 62.0, 5.0),
+                RefCol, 2.4f, RefCol * 0.25f);
+        }
+    }
+
+    // 3D 演化历史纪录光门与课题终点龙门 (AIMARK)
+    if (bHasMarks)
+    {
+        for (const FAiGateMarker& Mk : AiGateMarkers)
+        {
+            const FVector Center = Mk.WorldPosCm - ShiftCm;
+            const FRotator GateRot(0.0, Mk.YawDeg, 0.0);
+            const FVector RightDir = FRotator(0.0, Mk.YawDeg + 90.0, 0.0).Vector();
+            const FLinearColor GateCol = (Mk.Kind == 1)
+                ? FLinearColor(1.0f, 0.76f, 0.14f, 1.0f)   // 课题终点：耀金
+                : FLinearColor(0.14f, 0.94f, 0.68f, 1.0f); // 历史纪录：翡翠青
+            // 两侧发光柱 + 顶部跨路光梁 + 地面光带
+            AcquireAdsPiece(true, Center - RightDir * 720.0 + FVector(0.0, 0.0, 290.0), GateRot,
+                FVector(42.0, 42.0, 580.0), GateCol, 2.8f, GateCol * 0.28f);
+            AcquireAdsPiece(true, Center + RightDir * 720.0 + FVector(0.0, 0.0, 290.0), GateRot,
+                FVector(42.0, 42.0, 580.0), GateCol, 2.8f, GateCol * 0.28f);
+            AcquireAdsPiece(false, Center + FVector(0.0, 0.0, 560.0), GateRot,
+                FVector(46.0, 1480.0, 42.0), GateCol, 3.0f, GateCol * 0.30f);
+            AcquireAdsPiece(false, Center + FVector(0.0, 0.0, 12.0), GateRot,
+                FVector(110.0, 1360.0, 8.0), GateCol, 2.2f, GateCol * 0.22f);
+            if (!Mk.Label.IsEmpty() && CareerWorldCallouts.Num() < 12)
+            {
+                FCareerWorldCallout Tag;
+                Tag.WorldPosCm = Center + FVector(0.0, 0.0, 650.0);
+                Tag.Title = Mk.Label;
+                Tag.Subtitle = (Mk.Kind == 1) ? TEXT("冲过即通关") : TEXT("突破即刷纪录");
+                Tag.AccentColor = GateCol;
+                Tag.DistanceAheadM = FVector::Dist(Center, CarPosCm) / 100.0;
+                Tag.bPrimary = true;
+                CareerWorldCallouts.Add(MoveTemp(Tag));
+            }
         }
     }
 
@@ -4774,6 +5744,9 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
     constexpr float CoastPlanetTopDropKm = 0.5f;
     bool bCoastPlanetTopLowered = false;
     ActiveSunLight = nullptr;
+    ActiveSkyAtmosphere = nullptr;
+    ActiveHeightFog = nullptr;
+    ActiveVolumetricCloud = nullptr;
     CalibratedSkyLights.Reset();
     for (TActorIterator<AActor> It(World); It; ++It)
     {
@@ -4784,9 +5757,10 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
         {
             if (USkyLightComponent* SkyComp = Sky->GetLightComponent())
             {
-                // 大幅抬升天光强度并中和偏暗红滤色，配合下半球底色彻底救活大逆光车尾、AI 车尾、山坡与树荫暗部
-                SkyComp->bRealTimeCapture = false;
-                SkyComp->CubemapResolution = 512;
+                const bool bDynamicSky = (ActiveMapId == TEXT("four-seasons"));
+                // 四季地图启用分帧实时天光捕获（零 34ms 卡顿），静态地图单次烘焙捕获
+                SkyComp->SetRealTimeCapture(bDynamicSky);
+                SkyComp->CubemapResolution = bDynamicSky ? 128 : 512;
                 const float CalibratedIntensity = SkyComp->Intensity * Profile.SkyLiftScale;
                 CalibratedSkyLights.Emplace(TWeakObjectPtr<USkyLightComponent>(SkyComp), CalibratedIntensity);
                 const float SkyCompensation = QualityPresetIdx == 2 ? 1.0f : 1.08f;
@@ -4834,6 +5808,7 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
         {
             if (USkyAtmosphereComponent* AtmoComp = AtmoAct->GetComponent())
             {
+                ActiveSkyAtmosphere = AtmoComp;
                 if (ActiveMapId == TEXT("coast-club")
                     && AtmoComp->TransformMode == ESkyAtmosphereTransformMode::PlanetTopAtAbsoluteWorldOrigin)
                 {
@@ -4865,6 +5840,7 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
         {
             if (UExponentialHeightFogComponent* FogComp = FogAct->GetComponent())
             {
+                ActiveHeightFog = FogComp;
                 // 保持 0–140 m 近中景车辆、标线、护栏与树木清澈锐利，仅在远景柔和融合山海空气感
                 FogComp->SetFogDensity(FMath::Clamp(FogComp->FogDensity * Profile.FogDensityScale, 0.003f, 0.048f));
                 FogComp->SetFogMaxOpacity(FMath::Clamp(FogComp->FogMaxOpacity + Profile.FogMaxOpacityBoost, 0.18f, 0.56f));
@@ -4880,6 +5856,13 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
                     FogComp->SetDirectionalInscatteringColor(FMath::Lerp(CurDir, FLinearColor(0.92f, 0.74f, 0.54f, 1.0f), Profile.FogDesaturate) * 0.68f);
                 }
                 FogComp->MarkRenderStateDirty();
+            }
+        }
+        else if (AVolumetricCloud* CloudAct = Cast<AVolumetricCloud>(Act))
+        {
+            if (UVolumetricCloudComponent* CloudComp = CloudAct->FindComponentByClass<UVolumetricCloudComponent>())
+            {
+                ActiveVolumetricCloud = CloudComp;
             }
         }
         else if (ACareerInstances* Inst = Cast<ACareerInstances>(Act))
@@ -4902,8 +5885,8 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
                 {
                     if (bEndlessTilesActive)
                     {
-                        // 无限高速 4–6 km 全瓦片同时在场，将低矮草花推远至 450–620 m（人眼亚像素不可见），杜绝近中景弹出。
-                        Comp->SetCullDistances(45000, 62000);
+                        // 无限高速 4–5 km 全瓦片同时在场，草花在 260–360 m 亚像素平滑淡出，显著降低 Overdraw 且零近景弹出。
+                        Comp->SetCullDistances(26000, 36000);
                         Comp->SetCachedMaxDrawDistance(0.0f);
                         Comp->bNeverDistanceCull = false;
                     }
@@ -4914,6 +5897,7 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
                         Comp->SetCachedMaxDrawDistance(0.0f);
                         Comp->bNeverDistanceCull = true;
                     }
+                    Comp->SetWorldPositionOffsetDisableDistance(6500);
                     Comp->SetCastShadow(false);
                     Comp->bAffectDynamicIndirectLighting = false;
                     Comp->bAffectDistanceFieldLighting = false;
@@ -4921,20 +5905,31 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
                 }
                 else if (bShrubOrBush || bSmallOutcrop)
                 {
-                    // Nanite 灌木与角岩完全关闭距离硬剔除，由 Nanite 亚像素自动过渡。
-                    Comp->SetCullDistances(0, 0);
-                    Comp->SetCachedMaxDrawDistance(0.0f);
-                    Comp->bNeverDistanceCull = true;
+                    if (bEndlessTilesActive)
+                    {
+                        // 无限高速远端灌木/角岩在 900–1150 m 外雾幕后淡出，减少数公里外冗余实例提交。
+                        Comp->SetCullDistances(90000, 115000);
+                        Comp->SetCachedMaxDrawDistance(0.0f);
+                        Comp->bNeverDistanceCull = false;
+                    }
+                    else
+                    {
+                        Comp->SetCullDistances(0, 0);
+                        Comp->SetCachedMaxDrawDistance(0.0f);
+                        Comp->bNeverDistanceCull = true;
+                    }
+                    Comp->SetWorldPositionOffsetDisableDistance(9500);
                     Comp->SetCastShadow(false);
                     Comp->bAffectDistanceFieldLighting = false;
                     Comp->MarkRenderStateDirty();
                 }
                 else
                 {
-                    // Nanite 乔木、巨岩与其他 HISM 物件完全关闭距离硬剔除，绝不在视野内弹出。
+                    // Nanite 乔木、巨岩与其他 HISM 物件关闭距离硬剔除，远景 110 m 外自动停用风摆 WPO 以启用 Nanite 固定管线高速光栅化。
                     Comp->SetCullDistances(0, 0);
                     Comp->SetCachedMaxDrawDistance(0.0f);
                     Comp->bNeverDistanceCull = true;
+                    Comp->SetWorldPositionOffsetDisableDistance(11000);
                     Comp->MarkRenderStateDirty();
                 }
             }
@@ -4973,7 +5968,10 @@ void ACareerBridgeGameMode::OptimizeSceneActors()
     {
         if (USkyLightComponent* SkyComp = Sky.Key.Get())
         {
-            SkyComp->RecaptureSky();
+            if (!SkyComp->bRealTimeCapture)
+            {
+                SkyComp->RecaptureSky();
+            }
         }
     }
 }
@@ -5043,16 +6041,19 @@ void ACareerBridgeGameMode::ApplyMapAtmosphereProfile()
             PP.AmbientOcclusionRadius = 115.0f;
 
             AtmosphereBlendableIndex = INDEX_NONE;
-            if (AtmospherePostProcessMat)
+            UMaterialInterface* ChosenPpMat = (ActiveMapId == TEXT("four-seasons") && FourSeasonsPostProcessMat)
+                ? FourSeasonsPostProcessMat.Get()
+                : AtmospherePostProcessMat.Get();
+            if (ChosenPpMat)
             {
                 TArray<FWeightedBlendable>& Blendables = PP.WeightedBlendables.Array;
-                AtmosphereBlendableIndex = Blendables.IndexOfByPredicate([this](const FWeightedBlendable& Blendable)
+                AtmosphereBlendableIndex = Blendables.IndexOfByPredicate([ChosenPpMat](const FWeightedBlendable& Blendable)
                 {
-                    return Blendable.Object == AtmospherePostProcessMat;
+                    return Blendable.Object == ChosenPpMat;
                 });
                 if (AtmosphereBlendableIndex == INDEX_NONE)
                 {
-                    AtmosphereBlendableIndex = Blendables.Add(FWeightedBlendable(1.0f, AtmospherePostProcessMat));
+                    AtmosphereBlendableIndex = Blendables.Add(FWeightedBlendable(1.0f, ChosenPpMat));
                 }
                 Blendables[AtmosphereBlendableIndex].Weight = 1.0f;
             }
@@ -5179,6 +6180,7 @@ void ACareerBridgeGameMode::UpdateAtmosphereRuntimeFx(float DeltaSeconds, bool b
         }
     }
     bAtmosphereParametersWritten = true;
+    UpdateDynamicWeatherVisuals(Dt);
 }
 
 void ACareerBridgeGameMode::UpdateSmoothedCarPose(float DeltaSeconds)
@@ -5496,20 +6498,32 @@ void ACareerBridgeGameMode::FitVehicleLamps(UStaticMeshComponent* Body, FVehicle
         BrakeRoadLight->SetVisibility(false);
         BrakeRoadLight->RegisterComponent();
 
-        HeadRoadLight = NewObject<USpotLightComponent>(VehicleActor, TEXT("HeadRoadLight"));
-        HeadRoadLight->SetupAttachment(Body);
-        HeadRoadLight->SetMobility(EComponentMobility::Movable);
-        HeadRoadLight->SetCastShadows(false);
-        HeadRoadLight->SetIntensityUnits(ELightUnits::Candelas);
-        HeadRoadLight->SetIntensity(4500.0f);
-        HeadRoadLight->SetLightColor(FLinearColor(1.0f, 0.90f, 0.75f));
-        HeadRoadLight->SetInnerConeAngle(13.0f);
-        HeadRoadLight->SetOuterConeAngle(29.0f);
-        HeadRoadLight->SetAttenuationRadius(1320.0f);
-        HeadRoadLight->SetVolumetricScatteringIntensity(0.0f);
-        HeadRoadLight->SetRelativeRotation(FRotator(-11.0, 0.0, 0.0));
-        HeadRoadLight->SetVisibility(false);
-        HeadRoadLight->RegisterComponent();
+        auto MakeHeadSpot = [&](const TCHAR* Name, float IntensityCd, float InnerDeg, float OuterDeg, float RadiusCm, float PitchDeg) -> USpotLightComponent*
+        {
+            USpotLightComponent* Spot = NewObject<USpotLightComponent>(VehicleActor, Name);
+            Spot->SetupAttachment(Body);
+            Spot->SetMobility(EComponentMobility::Movable);
+            Spot->SetCastShadows(false);
+            Spot->SetIntensityUnits(ELightUnits::Candelas);
+            Spot->SetIntensity(IntensityCd);
+            Spot->SetLightColor(FLinearColor(1.0f, 0.96f, 0.88f));
+            Spot->SetInnerConeAngle(InnerDeg);
+            Spot->SetOuterConeAngle(OuterDeg);
+            Spot->SetAttenuationRadius(RadiusCm);
+            Spot->SetVolumetricScatteringIntensity(0.0f);
+            Spot->SetRelativeRotation(FRotator(PitchDeg, 0.0, 0.0));
+            Spot->SetVisibility(false);
+            Spot->RegisterComponent();
+            return Spot;
+        };
+
+        // 左右双远近主大灯 + 中置近景广角铺路补光（按 -4 EV 曝光标定，零投影开销，雷暴可清晰照亮 70–95 m 湿滑路面）
+        HeadRoadLight = MakeHeadSpot(TEXT("HeadRoadLightLeft"), 240000.0f, 11.0f, 30.0f, 8500.0f, -2.8f);
+        HeadRoadLightRight = MakeHeadSpot(TEXT("HeadRoadLightRight"), 240000.0f, 11.0f, 30.0f, 8500.0f, -2.8f);
+        HeadRoadFillLight = MakeHeadSpot(TEXT("HeadRoadFillLight"), 24000.0f, 26.0f, 54.0f, 2800.0f, -9.0f);
+        bAppliedHeadlightVisible = false;
+        bAppliedHeadlightStorm = false;
+        AppliedHeadlightGain = -1.0f;
     }
     BrakeLampHalfWidthCm = 66.0f;
     if (Rig.Patches[LampTailLeft] && Rig.Patches[LampTailRight])
@@ -5518,8 +6532,18 @@ void ACareerBridgeGameMode::FitVehicleLamps(UStaticMeshComponent* Body, FVehicle
         const double Right = Rig.Patches[LampTailRight]->GetRelativeLocation().Y;
         BrakeLampHalfWidthCm = float(FMath::Abs(Right - Left) * 0.5);
     }
+    const double HeadHalfY = FMath::Clamp(Bounds.GetExtent().Y * 0.68, 48.0, 78.0);
+    const double HeadZ = FMath::Clamp(Bounds.Min.Z + Bounds.GetSize().Z * 0.48, 52.0, 74.0);
     BrakeRoadLight->SetRelativeLocation(FVector(Bounds.Min.X - 68.0, Bounds.GetCenter().Y, 28.0));
-    HeadRoadLight->SetRelativeLocation(FVector(Bounds.Max.X + 3.0, Bounds.GetCenter().Y, 61.0));
+    HeadRoadLight->SetRelativeLocation(FVector(Bounds.Max.X + 6.0, Bounds.GetCenter().Y - HeadHalfY, HeadZ));
+    if (HeadRoadLightRight)
+    {
+        HeadRoadLightRight->SetRelativeLocation(FVector(Bounds.Max.X + 6.0, Bounds.GetCenter().Y + HeadHalfY, HeadZ));
+    }
+    if (HeadRoadFillLight)
+    {
+        HeadRoadFillLight->SetRelativeLocation(FVector(Bounds.Max.X + 10.0, Bounds.GetCenter().Y, HeadZ - 6.0));
+    }
 }
 
 void ACareerBridgeGameMode::ApplyLampState(UStaticMeshComponent* Body, FVehicleLampRig& Rig, uint8 State)
@@ -5555,6 +6579,28 @@ void ACareerBridgeGameMode::ApplyLampState(UStaticMeshComponent* Body, FVehicleL
     Rig.AppliedState = State;
 }
 
+void ACareerBridgeGameMode::CycleHeadlightMode()
+{
+    HeadlightMode = (HeadlightMode + 1) % 3;
+    UpdatePlayerLamps(SimBrake > 0.08f);
+    SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"select\"}"));
+    HudToastText = FString::Printf(TEXT("车灯 · %s"), *GetHeadlightStatusLabel());
+    HudToastExpireTime = Elapsed + 2.2;
+}
+
+FString ACareerBridgeGameMode::GetHeadlightStatusLabel() const
+{
+    if (HeadlightMode == 1)
+    {
+        return TEXT("常亮");
+    }
+    if (HeadlightMode == 2)
+    {
+        return TEXT("关闭");
+    }
+    return bHeadlightsLit ? TEXT("自动 · 已亮") : TEXT("自动 · 待命");
+}
+
 void ACareerBridgeGameMode::UpdatePlayerLamps(bool bBraking)
 {
     if (!PlayerCar || !BrakeRoadLight)
@@ -5562,14 +6608,61 @@ void ACareerBridgeGameMode::UpdatePlayerLamps(bool bBraking)
         return;
     }
     const bool bInRun = RacePhaseCode != 0 || ShotStation >= 0.0;
-    const bool bOnDuskMap = ActiveMapId == TEXT("expressway-amber") || ActiveMapId == TEXT("coast-final")
-        || ActiveMapId == TEXT("ridge-club") || ActiveMapId == TEXT("budget-valley");
+    const bool bStormCond = WeatherState.bActive
+        && (WeatherState.StormIntensity > 0.22f || WeatherState.RainIntensity > 0.20f);
+    const bool bAutoNeedBeam = bStormCond
+        || ActiveMapId == TEXT("expressway-amber") || ActiveMapId == TEXT("coast-final")
+        || ActiveMapId == TEXT("ridge-club") || ActiveMapId == TEXT("budget-valley")
+        || (WeatherState.bActive && (WeatherState.SunPitch > -16.0f || WeatherState.SnowCoverage > 0.45f));
+    const bool bWantHeadlights = bInRun && (HeadlightMode == 1 || (HeadlightMode == 0 && bAutoNeedBeam));
+    bHeadlightsLit = bWantHeadlights;
+
     const uint8 State = (bInRun && !bCockpitVisible ? LampsVisible : 0)
         | (bInRun && bBraking ? LampsBrake : 0)
         | (bInRun && CarGear < 0 ? LampsReverse : 0);
     ApplyLampState(PlayerCar->GetStaticMeshComponent(), PlayerLamps, State);
     BrakeRoadLight->SetVisibility(bInRun && bBraking);
-    HeadRoadLight->SetVisibility(bInRun && bOnDuskMap);
+
+    if (HeadRoadLight)
+    {
+        const bool bStormBeam = bStormCond;
+        if (bAppliedHeadlightVisible != bWantHeadlights || bAppliedHeadlightStorm != bStormBeam || AppliedHeadlightGain < 0.0f)
+        {
+            bAppliedHeadlightVisible = bWantHeadlights;
+            bAppliedHeadlightStorm = bStormBeam;
+
+            const float MainCd = bStormBeam ? 780000.0f : 240000.0f;
+            const float MainRadius = bStormBeam ? 11500.0f : 8500.0f;
+            const float FillCd = bStormBeam ? 48000.0f : 22000.0f;
+            const float FillRadius = bStormBeam ? 3400.0f : 2600.0f;
+            const FLinearColor BeamCol = bStormBeam
+                ? FLinearColor(0.94f, 0.98f, 1.00f)
+                : FLinearColor(1.00f, 0.95f, 0.86f);
+
+            auto ApplySpot = [&](USpotLightComponent* Spot, float Cd, float Rad)
+            {
+                if (!Spot) return;
+                Spot->SetVisibility(bWantHeadlights);
+                if (bWantHeadlights)
+                {
+                    Spot->SetIntensity(Cd);
+                    Spot->SetAttenuationRadius(Rad);
+                    Spot->SetLightColor(BeamCol);
+                }
+            };
+            ApplySpot(HeadRoadLight, MainCd, MainRadius);
+            ApplySpot(HeadRoadLightRight, MainCd, MainRadius);
+            ApplySpot(HeadRoadFillLight, FillCd, FillRadius);
+
+            const float TargetHeadGain = bWantHeadlights ? (bStormBeam ? 3.4f : 2.1f) : 1.30f;
+            if (LampMaterials.IsValidIndex(CoolHead) && LampMaterials[CoolHead]
+                && !FMath::IsNearlyEqual(AppliedHeadlightGain, TargetHeadGain, 0.05f))
+            {
+                LampMaterials[CoolHead]->SetScalarParameterValue(TEXT("LampGain"), TargetHeadGain);
+                AppliedHeadlightGain = TargetHeadGain;
+            }
+        }
+    }
 }
 
 void ACareerBridgeGameMode::EnsureWheelComponents()
@@ -6188,9 +7281,22 @@ void ACareerBridgeGameMode::HandleMenuKeyboard(APlayerController* PC)
         {
             if (bUp || bDown)
             {
-                SelectedEndlessMapId = (SelectedEndlessMapId == TEXT("expressway-amber"))
-                    ? TEXT("expressway-morning")
-                    : TEXT("expressway-amber");
+                static const TCHAR* EndlessIds[3] = {
+                    TEXT("four-seasons"),
+                    TEXT("expressway-morning"),
+                    TEXT("expressway-amber"),
+                };
+                int32 CurIdx = 0;
+                for (int32 i = 0; i < 3; ++i)
+                {
+                    if (SelectedEndlessMapId == EndlessIds[i])
+                    {
+                        CurIdx = i;
+                        break;
+                    }
+                }
+                CurIdx = WrapIndex(CurIdx, bDown ? 1 : -1, 3);
+                SelectedEndlessMapId = EndlessIds[CurIdx];
                 SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"select\"}"));
                 ++StateRevision;
             }
@@ -6269,7 +7375,11 @@ void ACareerBridgeGameMode::HandleMenuKeyboard(APlayerController* PC)
     {
         if (bEnter)
         {
-            if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
+            if (bAiTrainingTrial || bAiDemoRecording)
+            {
+                CurrentScreen = EAtelierScreen::AiTraining;
+            }
+            else if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
             {
                 CurrentScreen = EAtelierScreen::EndlessHighway;
             }
@@ -6766,11 +7876,14 @@ void ACareerBridgeGameMode::BeginPlay()
     FParse::Value(CmdLine, TEXT("ShotStation="), ShotStation);
     FParse::Value(CmdLine, TEXT("ShotTag="), ShotTag);
     FParse::Value(CmdLine, TEXT("UiShot="), UiShotScreen);
+    FParse::Value(CmdLine, TEXT("UiShotTab="), UiShotTab);
     FParse::Value(CmdLine, TEXT("DriveShot="), DriveShotSeconds);
     FParse::Value(CmdLine, TEXT("DriveSpeed="), DriveShotTargetKph);
     FParse::Value(CmdLine, TEXT("DriveBrake="), DriveShotBrakeSeconds);
     bDriveShotWaitSignals = FParse::Param(CmdLine, TEXT("DriveShotWaitSignals"));
     FParse::Value(CmdLine, TEXT("CarId="), ForcedShotCarId);
+    FParse::Value(CmdLine, TEXT("WeatherChapter="), RequestedWeatherChapter);
+    bRequestedWeatherLightning = FParse::Param(CmdLine, TEXT("WeatherLightning"));
     double InitGarageOrbit = 0.0;
     if (FParse::Value(CmdLine, TEXT("GarageOrbit="), InitGarageOrbit))
     {
@@ -6916,7 +8029,7 @@ void ACareerBridgeGameMode::BeginPlay()
 
     ActiveMapId = LaunchMapId;
     SelectedMapId = ActiveMapId;
-    if (ActiveMapId == TEXT("expressway-morning") || ActiveMapId == TEXT("expressway-amber"))
+    if (ActiveMapId == TEXT("expressway-morning") || ActiveMapId == TEXT("expressway-amber") || ActiveMapId == TEXT("four-seasons"))
     {
         SelectedEndlessMapId = ActiveMapId;
     }
@@ -6954,11 +8067,19 @@ void ACareerBridgeGameMode::BeginPlay()
 
     const int32 AutoStartCode = (!OptAutoStart.IsEmpty()) ? FCString::Atoi(*OptAutoStart) : CliAutoStart;
     const bool bWantAutoStart = (AutoStartCode != 0);
-    if (AutoStartCode == 2 || AutoStartCode == 3)
+    if (AutoStartCode >= 2 && AutoStartCode <= 6)
     {
         PendingAiAutoAction = AutoStartCode;
         PendingAiScenarioId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiScenario"));
+        if (PendingAiScenarioId.IsEmpty()) FParse::Value(CmdLine, TEXT("AiScenario="), PendingAiScenarioId);
         PendingAiSurfaceId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiSurface"));
+        if (PendingAiSurfaceId.IsEmpty()) FParse::Value(CmdLine, TEXT("AiSurface="), PendingAiSurfaceId);
+        PendingAiChallengeId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiChallenge"));
+        if (PendingAiChallengeId.IsEmpty()) FParse::Value(CmdLine, TEXT("AiChallenge="), PendingAiChallengeId);
+        PendingAiStylePreset = UGameplayStatics::ParseOption(OptionsString, TEXT("AiStyle"));
+        if (PendingAiStylePreset.IsEmpty()) FParse::Value(CmdLine, TEXT("AiStyle="), PendingAiStylePreset);
+        PendingAiInitMode = UGameplayStatics::ParseOption(OptionsString, TEXT("AiInit"));
+        if (PendingAiInitMode.IsEmpty()) FParse::Value(CmdLine, TEXT("AiInit="), PendingAiInitMode);
         const FString OptAiTraffic = UGameplayStatics::ParseOption(OptionsString, TEXT("AiTraffic"));
         PendingAiTraffic = OptAiTraffic.IsEmpty() ? 6 : FCString::Atoi(*OptAiTraffic);
     }
@@ -7121,6 +8242,16 @@ void ACareerBridgeGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
     CareerMarkerComps.Reset();
     CareerMarkerMIDs.Reset();
     CareerMarkerRoot = nullptr;
+    WeatherLeafISM = nullptr;
+    WeatherRainISM = nullptr;
+    WeatherBoltISM = nullptr;
+    WeatherSprayISM = nullptr;
+    WeatherFxRoot = nullptr;
+    LeafParticles.Reset();
+    RainParticles.Reset();
+    SprayParticles.Reset();
+    LightningBoltTransforms.Reset();
+    LastCloudStorm = -1.0f;
     MorningTilePool.Reset();
     for (int32 i = 0; i < 4; ++i)
     {
@@ -7135,6 +8266,16 @@ void ACareerBridgeGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
             TrafficPool[i].WheelComps[w] = nullptr;
         }
         TrafficPool[i].PaintMIDs.Reset();
+    }
+    LatestAiFleetStates.Reset();
+    for (int32 i = 0; i < MAX_AI_FLEET_CARS; ++i)
+    {
+        AiFleetPool[i].BodyActor = nullptr;
+        for (int32 w = 0; w < 4; ++w)
+        {
+            AiFleetPool[i].WheelComps[w] = nullptr;
+        }
+        AiFleetPool[i].PaintMIDs.Reset();
     }
     UnmountAtelierHud();
     ShutdownEmbeddedSimBackend();
@@ -7281,10 +8422,16 @@ void ACareerBridgeGameMode::UpdateCamera(float DeltaSeconds)
         return;
     }
 
+    const bool bSpectatorArena = (AiArenaMode == TEXT("live_evo") || AiArenaMode == TEXT("grand_prix"));
     static const double ChaseDistCm[3] = { 645.0, 885.0, 1150.0 };
     static const double ChaseHeightCm[3] = { 225.0, 295.0, 385.0 };
     static const double ChaseLookDistCm[3] = { 1850.0, 2500.0, 3150.0 };
     static const double ChaseLookHeightCm[3] = { 110.0, 105.0, 95.0 };
+    // 群车演化与 6 车锦标赛采用更高更广的航拍观战视角，清晰俯瞰全车群弯道博弈与淘汰过程
+    static const double ArenaDistCm[3] = { 1380.0, 1850.0, 740.0 };
+    static const double ArenaHeightCm[3] = { 620.0, 1150.0, 260.0 };
+    static const double ArenaLookDistCm[3] = { 1150.0, 1250.0, 1950.0 };
+    static const double ArenaLookHeightCm[3] = { 70.0, 35.0, 100.0 };
     const int32 ModeIdx = FMath::Clamp(CameraModeIdx, 0, 2);
 
     const double ZAlpha = 1.0 - FMath::Exp(-16.0 * double(Dt));
@@ -7293,8 +8440,12 @@ void ACareerBridgeGameMode::UpdateCamera(float DeltaSeconds)
     FVector CameraBase = CarPosCm;
     CameraBase.Z = SmoothedCamZ;
     const FVector Forward = FRotator(0.0, SmoothedCamYawDeg + RearViewYaw, 0.0).Vector();
-    CamPosCm = CameraBase - Forward * ChaseDistCm[ModeIdx] + FVector(0.0, 0.0, ChaseHeightCm[ModeIdx]);
-    CamLookCm = CameraBase + Forward * ChaseLookDistCm[ModeIdx] + FVector(0.0, 0.0, ChaseLookHeightCm[ModeIdx]);
+    const double UseDist = bSpectatorArena ? ArenaDistCm[ModeIdx] : ChaseDistCm[ModeIdx];
+    const double UseHeight = bSpectatorArena ? ArenaHeightCm[ModeIdx] : ChaseHeightCm[ModeIdx];
+    const double UseLookDist = bSpectatorArena ? ArenaLookDistCm[ModeIdx] : ChaseLookDistCm[ModeIdx];
+    const double UseLookHeight = bSpectatorArena ? ArenaLookHeightCm[ModeIdx] : ChaseLookHeightCm[ModeIdx];
+    CamPosCm = CameraBase - Forward * UseDist + FVector(0.0, 0.0, UseHeight);
+    CamLookCm = CameraBase + Forward * UseLookDist + FVector(0.0, 0.0, UseLookHeight);
     bCamInitialized = true;
     ChaseCamera->SetActorLocationAndRotation(CamPosCm, (CamLookCm - CamPosCm).Rotation());
 }
@@ -7775,7 +8926,11 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
             }
             else if (RacePhaseCode == 4)
             {
-                if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
+                if (bAiTrainingTrial || bAiDemoRecording)
+                {
+                    CurrentScreen = EAtelierScreen::AiTraining;
+                }
+                else if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
                 {
                     CurrentScreen = EAtelierScreen::EndlessHighway;
                 }
@@ -7800,6 +8955,7 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         if (bCamToggle && (RacePhaseCode == 1 || RacePhaseCode == 2))
         {
             CycleCameraMode(1);
+            SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"camera\"}"));
             CameraToastExpireTime = Elapsed + 2.2;
             HudToastText = FString::Printf(TEXT("视角已切换 · %s"), *GetCameraModeLabel());
             HudToastExpireTime = Elapsed + 2.2;
@@ -7819,6 +8975,22 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
             {
                 bHudHintsManualOverride = true;
                 bHudHintsVisible = !bHudHintsVisible;
+            }
+            // AI 群车演化 / 赛道实时带教 / 6 车锦标赛快捷键
+            if (RacePhaseCode == 2 && (bAiTrainingTrial || AiArenaMode == TEXT("live_evo") || AiArenaMode == TEXT("grand_prix")))
+            {
+                if (PC->WasInputKeyJustPressed(EKeys::One)) ActionFlag = 10;
+                else if (PC->WasInputKeyJustPressed(EKeys::Two)) ActionFlag = 11;
+                else if (PC->WasInputKeyJustPressed(EKeys::Three)) ActionFlag = 12;
+                else if (PC->WasInputKeyJustPressed(EKeys::Four)) ActionFlag = 13;
+                else if (PC->WasInputKeyJustPressed(EKeys::G)) ActionFlag = 14;
+                else if (PC->WasInputKeyJustPressed(EKeys::B)) ActionFlag = 15;
+                else if (PC->WasInputKeyJustPressed(EKeys::F)) ActionFlag = 16;
+                else if (PC->WasInputKeyJustPressed(EKeys::SpaceBar))
+                {
+                    ActionFlag = bAiTrainingTrial ? 18 : 16;
+                }
+                else if (PC->WasInputKeyJustPressed(EKeys::Tab)) ActionFlag = 17;
             }
             bRearViewHeld = RacePhaseCode == 2
                 && (PC->IsInputKeyDown(EKeys::V) || PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder));
@@ -7879,8 +9051,59 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
                 GarageHoldOrbitDir = 0;
             }
         }
-        if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right)) KeysMask |= 64;
-        if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) KeysMask |= 128;
+        bool bTextFocused = false;
+        if (FSlateApplication::IsInitialized())
+        {
+            if (TSharedPtr<SWidget> Focused = FSlateApplication::Get().GetKeyboardFocusedWidget(); Focused.IsValid())
+            {
+                bTextFocused = Focused->GetTypeAsString().Contains(TEXT("EditableText"));
+            }
+        }
+        if (!bTextFocused)
+        {
+            if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right)) KeysMask |= 64;
+            if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) KeysMask |= 128;
+            const bool bAiArenaKeys = (RacePhaseCode == 2)
+                && (bAiTrainingTrial || AiArenaMode == TEXT("live_evo") || AiArenaMode == TEXT("grand_prix"));
+            if ((PC->WasInputKeyJustPressed(EKeys::B) && !bAiArenaKeys) || PC->WasInputKeyJustPressed(EKeys::RightBracket))
+            {
+                SendJsonCommand(TEXT("{\"op\":\"next_track\",\"step\":1}"));
+            }
+            if ((PC->WasInputKeyJustPressed(EKeys::J) || PC->WasInputKeyJustPressed(EKeys::Gamepad_LeftThumbstick))
+                && (RacePhaseCode == 1 || RacePhaseCode == 2))
+            {
+                SendSimpleCommand(TEXT("horn"));
+            }
+            if (PC->WasInputKeyJustPressed(EKeys::K) && IsDynamicWeatherActive())
+            {
+                CycleDynamicWeatherChapter();
+            }
+            if (PC->WasInputKeyJustPressed(EKeys::L) && (RacePhaseCode == 1 || RacePhaseCode == 2))
+            {
+                CycleHeadlightMode();
+            }
+        }
+        if (bBridgeConnected && RequestedWeatherChapter >= 0 && !bAppliedRequestedWeather
+            && ActiveMapId == TEXT("four-seasons"))
+        {
+            bAppliedRequestedWeather = true;
+            SendJsonCommand(FString::Printf(
+                TEXT("{\"op\":\"set_weather_chapter\",\"chapter\":%d,\"instant\":true,\"trigger_lightning\":%s}"),
+                RequestedWeatherChapter,
+                bRequestedWeatherLightning ? TEXT("true") : TEXT("false")));
+        }
+        if (bBridgeConnected)
+        {
+            FString DesiredMusicCtx = TEXT("home");
+            if (CurrentScreen == EAtelierScreen::Garage) DesiredMusicCtx = TEXT("garage");
+            else if (CurrentScreen == EAtelierScreen::AiTraining) DesiredMusicCtx = TEXT("ai_training");
+            else if (CurrentScreen == EAtelierScreen::CareerBrief) DesiredMusicCtx = TEXT("briefing");
+            if (DesiredMusicCtx != LastSyncedMusicContext)
+            {
+                LastSyncedMusicContext = DesiredMusicCtx;
+                SendJsonCommand(FString::Printf(TEXT("{\"op\":\"set_music_context\",\"context\":\"%s\"}"), *DesiredMusicCtx));
+            }
+        }
         if (PC->WasInputKeyJustPressed(EKeys::F9) && (RacePhaseCode == 1 || RacePhaseCode == 2 || RacePhaseCode == 3))
         {
             SendSimpleCommand(TEXT("toggle_telemetry"));
@@ -7994,6 +9217,7 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
     UpdateCamera(DeltaSeconds);
     ApplyPendingCameraCut();
     UpdateCareerMarkers();
+    UpdateAiFleetVisuals(DeltaSeconds);
     UpdateAdsDebugVisuals();
     TickOfflineCameraCapture(DeltaSeconds);
     const bool bBrakingNow = SimBrake > 0.08f;
@@ -8049,5 +9273,861 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         UiShotScreen.Empty();
         FTimerHandle ExitTimer;
         GetWorldTimerManager().SetTimer(ExitTimer, [] { FPlatformMisc::RequestExit(false); }, 1.5f, false);
+    }
+}
+
+void ACareerBridgeGameMode::CycleDynamicWeatherChapter()
+{
+    if (!bBridgeConnected)
+    {
+        return;
+    }
+    SendJsonCommand(TEXT("{\"op\":\"cycle_weather\"}"));
+}
+
+void ACareerBridgeGameMode::ParseWeatherPacket(const FString& Payload)
+{
+    // WEATHER <active> <season_phase> <rain> <storm> <snow> <wind> <leaf_rate> <leaf_kind>
+    //         <wetness> <sun_pitch> <sun_yaw> <sun_temp> <sun_intensity> <sun_glow>
+    //         <lightning_flash> <lightning_az> <lightning_seq> <chapter_idx> <asphalt_mu> <label_utf8>
+    const TCHAR* Cursor = *Payload;
+    auto NextToken = [&Cursor](FString& Out) -> bool
+    {
+        while (*Cursor == TEXT(' ') || *Cursor == TEXT('\t'))
+        {
+            ++Cursor;
+        }
+        if (*Cursor == 0)
+        {
+            return false;
+        }
+        const TCHAR* Start = Cursor;
+        while (*Cursor != 0 && *Cursor != TEXT(' ') && *Cursor != TEXT('\t'))
+        {
+            ++Cursor;
+        }
+        Out = FString(int32(Cursor - Start), Start);
+        return true;
+    };
+
+    FString Tok;
+    if (!NextToken(Tok))
+    {
+        return;
+    }
+    const bool bAct = FCString::Atoi(*Tok) != 0;
+    WeatherState.bActive = bAct;
+    if (!bAct)
+    {
+        WeatherState.RainIntensity = 0.0f;
+        WeatherState.StormIntensity = 0.0f;
+        WeatherState.SnowCoverage = 0.0f;
+        WeatherState.LeafRate = 0.0f;
+        WeatherState.LightningFlash = 0.0f;
+        WeatherState.Label.Empty();
+        return;
+    }
+
+    auto ReadFloat = [&NextToken](float& Out) -> bool
+    {
+        FString T;
+        if (!NextToken(T)) return false;
+        Out = FCString::Atof(*T);
+        return true;
+    };
+    auto ReadInt = [&NextToken](int32& Out) -> bool
+    {
+        FString T;
+        if (!NextToken(T)) return false;
+        Out = FCString::Atoi(*T);
+        return true;
+    };
+
+    ReadFloat(WeatherState.SeasonPhase);
+    ReadFloat(WeatherState.RainIntensity);
+    ReadFloat(WeatherState.StormIntensity);
+    ReadFloat(WeatherState.SnowCoverage);
+    ReadFloat(WeatherState.WindStrength);
+    ReadFloat(WeatherState.LeafRate);
+    ReadInt(WeatherState.LeafKind);
+    ReadFloat(WeatherState.RoadWetness);
+    ReadFloat(WeatherState.SunPitch);
+    ReadFloat(WeatherState.SunYaw);
+    ReadFloat(WeatherState.SunTemp);
+    ReadFloat(WeatherState.SunIntensity);
+    ReadFloat(WeatherState.SunGlow);
+    ReadFloat(WeatherState.LightningFlash);
+    ReadFloat(WeatherState.LightningAzimuth);
+    ReadInt(WeatherState.LightningSeq);
+    ReadInt(WeatherState.ChapterIndex);
+    ReadFloat(WeatherState.AsphaltMu);
+
+    while (*Cursor == TEXT(' ') || *Cursor == TEXT('\t'))
+    {
+        ++Cursor;
+    }
+    WeatherState.Label = FString(Cursor).TrimEnd();
+}
+
+void ACareerBridgeGameMode::EnsureWeatherFxActors()
+{
+    if (WeatherFxRoot && WeatherLeafISM && WeatherRainISM && WeatherBoltISM)
+    {
+        return;
+    }
+    UWorld* World = GetWorld();
+    if (!World)
+    {
+        return;
+    }
+    if (!FourSeasonsLeafMesh)
+    {
+        FourSeasonsLeafMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Maps/FourSeasons/FX/SM_FS_Leaf.SM_FS_Leaf"));
+    }
+    if (!FourSeasonsRainMesh)
+    {
+        FourSeasonsRainMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Maps/FourSeasons/FX/SM_FS_RainStreak.SM_FS_RainStreak"));
+    }
+    if (!FourSeasonsBoltMesh)
+    {
+        FourSeasonsBoltMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Maps/FourSeasons/FX/SM_FS_LightningBolt.SM_FS_LightningBolt"));
+    }
+    if (!FourSeasonsSprayMesh)
+    {
+        FourSeasonsSprayMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Maps/FourSeasons/FX/SM_FS_Spray.SM_FS_Spray"));
+    }
+    if (!FourSeasonsLeafMesh || !FourSeasonsRainMesh || !FourSeasonsBoltMesh)
+    {
+        return;
+    }
+
+    FActorSpawnParameters Params;
+    Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    WeatherFxRoot = World->SpawnActor<AActor>(AActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+    if (!WeatherFxRoot)
+    {
+        return;
+    }
+    USceneComponent* RootComp = NewObject<USceneComponent>(WeatherFxRoot, TEXT("WeatherFxRoot"));
+    RootComp->SetMobility(EComponentMobility::Movable);
+    WeatherFxRoot->SetRootComponent(RootComp);
+    RootComp->RegisterComponent();
+
+    auto MakeIsm = [&](const TCHAR* Name, UStaticMesh* Mesh, int32 Count) -> UInstancedStaticMeshComponent*
+    {
+        UInstancedStaticMeshComponent* Comp = NewObject<UInstancedStaticMeshComponent>(WeatherFxRoot, Name);
+        Comp->SetMobility(EComponentMobility::Movable);
+        Comp->SetStaticMesh(Mesh);
+        Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Comp->SetGenerateOverlapEvents(false);
+        Comp->SetCastShadow(false);
+        Comp->bAffectDynamicIndirectLighting = false;
+        Comp->bAffectDistanceFieldLighting = false;
+        Comp->bNeverDistanceCull = true;
+        Comp->SetupAttachment(RootComp);
+        Comp->RegisterComponent();
+        TArray<FTransform> Init;
+        Init.Reserve(Count);
+        const FTransform Hidden(FRotator::ZeroRotator, FVector(0.0, 0.0, -50000.0), FVector::ZeroVector);
+        for (int32 i = 0; i < Count; ++i)
+        {
+            Init.Add(Hidden);
+        }
+        Comp->AddInstances(Init, false, true);
+        return Comp;
+    };
+
+    constexpr int32 LEAF_COUNT = 360;
+    constexpr int32 RAIN_COUNT = 720;
+    constexpr int32 BOLT_SEGS = 42;
+    constexpr int32 SPRAY_COUNT = 64;
+
+    WeatherLeafISM = MakeIsm(TEXT("WeatherLeafISM"), FourSeasonsLeafMesh, LEAF_COUNT);
+    WeatherRainISM = MakeIsm(TEXT("WeatherRainISM"), FourSeasonsRainMesh, RAIN_COUNT);
+    WeatherBoltISM = MakeIsm(TEXT("WeatherBoltISM"), FourSeasonsBoltMesh, BOLT_SEGS);
+    if (FourSeasonsSprayMesh)
+    {
+        WeatherSprayISM = MakeIsm(TEXT("WeatherSprayISM"), FourSeasonsSprayMesh, SPRAY_COUNT);
+    }
+
+    FRandomStream Rng(532026);
+    LeafParticles.SetNum(LEAF_COUNT);
+    for (int32 i = 0; i < LEAF_COUNT; ++i)
+    {
+        FWeatherParticle& P = LeafParticles[i];
+        P.LocalOffsetCm = FVector(
+            Rng.FRandRange(-1600.0f, 5600.0f),
+            Rng.FRandRange(-2400.0f, 2400.0f),
+            Rng.FRandRange(30.0f, 1550.0f));
+        P.Rot = FRotator(Rng.FRandRange(-180.0f, 180.0f), Rng.FRandRange(-180.0f, 180.0f), Rng.FRandRange(-180.0f, 180.0f));
+        P.SpinDeg = FVector(Rng.FRandRange(-140.0f, 140.0f), Rng.FRandRange(-160.0f, 160.0f), Rng.FRandRange(-180.0f, 180.0f));
+        P.Phase = Rng.FRandRange(0.0f, 6.28318f);
+        P.Scale = Rng.FRandRange(0.68f, 1.42f);
+    }
+
+    RainParticles.SetNum(RAIN_COUNT);
+    for (int32 i = 0; i < RAIN_COUNT; ++i)
+    {
+        FWeatherParticle& P = RainParticles[i];
+        P.LocalOffsetCm = FVector(
+            Rng.FRandRange(-900.0f, 4400.0f),
+            Rng.FRandRange(-2000.0f, 2000.0f),
+            Rng.FRandRange(10.0f, 1750.0f));
+        P.Phase = Rng.FRandRange(0.0f, 6.28318f);
+        P.Scale = Rng.FRandRange(0.75f, 1.45f);
+    }
+
+    SprayParticles.SetNum(SPRAY_COUNT);
+    for (int32 i = 0; i < SPRAY_COUNT; ++i)
+    {
+        FWeatherParticle& P = SprayParticles[i];
+        P.Phase = float(i) / float(SPRAY_COUNT);
+        P.Scale = Rng.FRandRange(0.75f, 1.30f);
+        P.SpinDeg = FVector(Rng.FRandRange(-22.0f, 22.0f), Rng.FRandRange(-180.0f, 180.0f), Rng.FRandRange(0.0f, 1.0f));
+    }
+
+    LeafXformScratch.SetNumUninitialized(LEAF_COUNT);
+    RainXformScratch.SetNumUninitialized(RAIN_COUNT);
+    BoltXformScratch.SetNumUninitialized(BOLT_SEGS);
+    SprayXformScratch.SetNumUninitialized(SPRAY_COUNT);
+    WeatherLeafISM->SetVisibility(false, false);
+    WeatherRainISM->SetVisibility(false, false);
+    WeatherBoltISM->SetVisibility(false, false);
+    if (WeatherSprayISM)
+    {
+        WeatherSprayISM->SetVisibility(false, false);
+    }
+    bWeatherLeafVisible = false;
+    bWeatherRainVisible = false;
+    bWeatherBoltVisible = false;
+    bWeatherSprayVisible = false;
+}
+
+void ACareerBridgeGameMode::RebuildLightningBoltGeometry(float AzimuthDeg, int32 SeedSeq)
+{
+    LightningBoltTransforms.Reset();
+    const FVector Origin = ChaseCamera ? ChaseCamera->GetActorLocation() : CarPosCm;
+    const FVector CamFwd = ChaseCamera ? ChaseCamera->GetActorForwardVector().GetSafeNormal2D() : FVector(1.0, 0.0, 0.0);
+    const FVector CamRight(-CamFwd.Y, CamFwd.X, 0.0);
+
+    FRandomStream Rng(SeedSeq * 7919 + 1337);
+    const float AzRad = FMath::DegreesToRadians(AzimuthDeg);
+    const FVector Dir = (CamFwd * FMath::Cos(AzRad) + CamRight * FMath::Sin(AzRad)).GetSafeNormal2D();
+    const FVector Lat(-Dir.Y, Dir.X, 0.0);
+
+    const double DistCm = Rng.FRandRange(23500.0f, 33000.0f);
+    const FVector SkyTop = Origin + Dir * DistCm + FVector(0.0, 0.0, 20500.0);
+    const FVector GroundEnd = Origin + Dir * (DistCm + Rng.FRandRange(-1800.0f, 1800.0f))
+        + Lat * Rng.FRandRange(-3600.0f, 3600.0f) + FVector(0.0, 0.0, 1050.0);
+
+    TArray<FVector> TrunkNodes;
+    auto AppendChain = [&](const FVector& A, const FVector& B, int32 Segs, float JitterCm, float WidthScale, bool bRecordNodes)
+    {
+        FVector Prev = A;
+        if (bRecordNodes)
+        {
+            TrunkNodes.Reset();
+            TrunkNodes.Add(A);
+        }
+        for (int32 i = 1; i <= Segs; ++i)
+        {
+            const float T = float(i) / float(Segs);
+            FVector Cur = FMath::Lerp(A, B, T);
+            if (i < Segs)
+            {
+                const float Env = FMath::Sin(T * PI);
+                const float SharpKink = ((i & 1) ? 1.0f : -1.0f) * Rng.FRandRange(0.28f, 0.65f);
+                Cur += Lat * (Rng.FRandRange(-JitterCm, JitterCm) + SharpKink * JitterCm * 0.45f) * Env;
+                Cur += Dir * Rng.FRandRange(-JitterCm * 0.32f, JitterCm * 0.32f) * Env;
+            }
+            if (bRecordNodes)
+            {
+                TrunkNodes.Add(Cur);
+            }
+            const FVector Delta = Cur - Prev;
+            const double Len = Delta.Size();
+            if (Len > 10.0)
+            {
+                const FVector Mid = (Prev + Cur) * 0.5;
+                // SM_FS_LightningBolt 沿局部 +Z 延伸 100 cm（-50..+50 cm），对齐局部 Z 轴至段方向
+                const FQuat Q = FQuat::FindBetweenNormals(FVector::UpVector, Delta / Len);
+                const float Taper = WidthScale * FMath::Lerp(1.18f, 0.48f, T);
+                LightningBoltTransforms.Add(FTransform(Q, Mid, FVector(Taper, Taper, float(Len / 100.0) * 1.08f)));
+            }
+            Prev = Cur;
+        }
+    };
+
+    // 主干 22 段精细折线电弧（直接从主干拐点生出 3 条尖锐分支，真实感更强）
+    AppendChain(SkyTop, GroundEnd, 22, 2350.0f, 2.85f, true);
+
+    const int32 BranchIndices[3] = { 5, 10, 14 };
+    const float BranchSides[3] = { -1.0f, 1.0f, -1.0f };
+    for (int32 b = 0; b < 3; ++b)
+    {
+        const int32 NodeIdx = FMath::Clamp(BranchIndices[b], 1, FMath::Max(1, TrunkNodes.Num() - 2));
+        const FVector Start = TrunkNodes.IsValidIndex(NodeIdx) ? TrunkNodes[NodeIdx] : FMath::Lerp(SkyTop, GroundEnd, 0.35f + 0.16f * b);
+        const float Side = BranchSides[b];
+        const FVector End = Start + Lat * (Side * Rng.FRandRange(3600.0f, 7400.0f))
+            + FVector(0.0, 0.0, -Rng.FRandRange(4800.0f, 8400.0f));
+        AppendChain(Start, End, 6, 1350.0f, b == 2 ? 1.15f : 1.48f, false);
+    }
+}
+
+void ACareerBridgeGameMode::UpdateDynamicWeatherVisuals(float DeltaSeconds)
+{
+    const bool bActive = WeatherState.bActive && ActiveMapId == TEXT("four-seasons");
+    if (!bActive)
+    {
+        if (AtmosphereMPCInstance && LastWeatherScalars[0] >= 0.0f)
+        {
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("SeasonPhase"), 0.0f);
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("RainIntensity"), 0.0f);
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("SnowCoverage"), 0.0f);
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("WindStrength"), 0.15f);
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("LightningFlash"), 0.0f);
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("StormIntensity"), 0.0f);
+            for (int32 i = 0; i < 6; ++i) LastWeatherScalars[i] = -1.0f;
+        }
+        if (WeatherFxRoot)
+        {
+            WeatherFxRoot->SetActorHiddenInGame(true);
+        }
+        return;
+    }
+
+    const float Dt = FMath::Clamp(DeltaSeconds, 0.0005f, 0.05f);
+    const float Season = WeatherState.SeasonPhase;
+    const float Rain = FMath::Clamp(WeatherState.RainIntensity, 0.0f, 1.0f);
+    const float Storm = FMath::Clamp(WeatherState.StormIntensity, 0.0f, 1.0f);
+    const float Snow = FMath::Clamp(WeatherState.SnowCoverage, 0.0f, 1.0f);
+    const float Wind = FMath::Clamp(WeatherState.WindStrength, 0.0f, 1.0f);
+    const float Flash = FMath::Clamp(WeatherState.LightningFlash, 0.0f, 1.0f);
+    const float Wet = FMath::Clamp(WeatherState.RoadWetness, 0.0f, 1.0f);
+
+    // 截屏校验 -WeatherLightning 时在拍摄前 0.12s 补发一次闪电，确保雷电劈空正好定格入画
+    if (bRequestedWeatherLightning && DriveShotSeconds > 0.0 && DriveShotStartSec >= 0.0)
+    {
+        const double ShotElapsed = FPlatformTime::Seconds() - DriveShotStartSec;
+        if (ShotElapsed >= DriveShotSeconds - 0.14 && ShotElapsed <= DriveShotSeconds - 0.04 && Flash < 0.25f)
+        {
+            SendJsonCommand(FString::Printf(
+                TEXT("{\"op\":\"set_weather_chapter\",\"chapter\":%d,\"instant\":true,\"trigger_lightning\":true,\"lightning_azimuth\":6.0}"),
+                RequestedWeatherChapter >= 0 ? RequestedWeatherChapter : 3));
+        }
+    }
+
+    // 1) 更新全局 MPC 四季气象参数
+    ActiveRoadWetness = Wet;
+    ActiveSunGlowBase = WeatherState.SunGlow * 0.14f;
+    const float SunsetWeight = FMath::Clamp((WeatherState.SunPitch + 22.0f) / 14.0f, 0.0f, 1.0f) * (1.0f - Storm);
+    ActiveSunGlowColor = FMath::Lerp(
+        FMath::Lerp(FLinearColor(1.0f, 0.94f, 0.84f, 1.0f), FLinearColor(1.0f, 0.56f, 0.22f, 1.0f), SunsetWeight),
+        FLinearColor(0.76f, 0.86f, 1.0f, 1.0f),
+        FMath::Max(Snow * 0.7f, Storm));
+    ActivePuddleSkyTint = FMath::Lerp(
+        FMath::Lerp(FLinearColor(0.36f, 0.66f, 0.96f, 1.0f), FLinearColor(0.95f, 0.54f, 0.28f, 1.0f), SunsetWeight),
+        FLinearColor(0.18f, 0.24f, 0.34f, 1.0f) + FLinearColor(0.55f, 0.68f, 0.92f, 0.0f) * Flash,
+        Storm);
+
+    if (AtmosphereMPCInstance)
+    {
+        static const FName WNames[6] = {
+            TEXT("SeasonPhase"), TEXT("RainIntensity"), TEXT("SnowCoverage"),
+            TEXT("WindStrength"), TEXT("LightningFlash"), TEXT("StormIntensity"),
+        };
+        const float WVals[6] = { Season, Rain, Snow, Wind, Flash, Storm };
+        for (int32 i = 0; i < 6; ++i)
+        {
+            if (LastWeatherScalars[i] < 0.0f || !FMath::IsNearlyEqual(LastWeatherScalars[i], WVals[i], 0.0002f))
+            {
+                AtmosphereMPCInstance->SetScalarParameterValue(WNames[i], WVals[i]);
+                LastWeatherScalars[i] = WVals[i];
+            }
+        }
+        if (LastWeatherAppliedRoadWetness < 0.0f || !FMath::IsNearlyEqual(LastWeatherAppliedRoadWetness, ActiveRoadWetness, 0.001f))
+        {
+            AtmosphereMPCInstance->SetScalarParameterValue(TEXT("RoadWetness"), ActiveRoadWetness);
+            LastWeatherAppliedRoadWetness = ActiveRoadWetness;
+        }
+        if (!LastWeatherAppliedSunGlowCol.Equals(ActiveSunGlowColor, 0.002f))
+        {
+            AtmosphereMPCInstance->SetVectorParameterValue(TEXT("SunGlowColor"), ActiveSunGlowColor);
+            LastWeatherAppliedSunGlowCol = ActiveSunGlowColor;
+        }
+        if (!LastWeatherAppliedPuddleTint.Equals(ActivePuddleSkyTint, 0.002f))
+        {
+            AtmosphereMPCInstance->SetVectorParameterValue(TEXT("PuddleSkyTint"), ActivePuddleSkyTint);
+            LastWeatherAppliedPuddleTint = ActivePuddleSkyTint;
+        }
+    }
+
+    // 2) 实时驱动太阳方向、色温、烈日/夕阳/雷暴强弱与闪电高能闪耀（阈值防抖，避免每帧触发全场景阴影与代理重建）
+    if (ActiveSunLight)
+    {
+        if (FMath::Abs(WeatherState.SunPitch - LastSunRotPitch) >= 0.08f
+            || FMath::Abs(WeatherState.SunYaw - LastSunRotYaw) >= 0.08f)
+        {
+            LastSunRotPitch = WeatherState.SunPitch;
+            LastSunRotYaw = WeatherState.SunYaw;
+            ActiveSunLight->SetActorRotation(FRotator(WeatherState.SunPitch, WeatherState.SunYaw, 0.0));
+        }
+        if (UDirectionalLightComponent* SunComp = Cast<UDirectionalLightComponent>(ActiveSunLight->GetLightComponent()))
+        {
+            const float EffectiveIntensity = FMath::Clamp(WeatherState.SunIntensity + Flash * 2600.0f, 320.0f, 6200.0f);
+            const float EffectiveTemp = FMath::Lerp(WeatherState.SunTemp, 9600.0f, Flash * 0.78f);
+            if (LastSunAppliedIntensity < 0.0f
+                || FMath::Abs(EffectiveIntensity - LastSunAppliedIntensity) >= 6.0f
+                || FMath::Abs(EffectiveTemp - LastSunAppliedTemp) >= 12.0f
+                || Flash > 0.01f)
+            {
+                LastSunAppliedIntensity = EffectiveIntensity;
+                LastSunAppliedTemp = EffectiveTemp;
+                SunComp->SetIntensity(EffectiveIntensity);
+                SunComp->SetUseTemperature(true);
+                SunComp->SetTemperature(EffectiveTemp);
+
+                FLinearColor SunTint = FMath::Lerp(FLinearColor::White, FLinearColor(1.0f, 0.64f, 0.34f, 1.0f), SunsetWeight);
+                SunTint = FMath::Lerp(SunTint, FLinearColor(0.38f, 0.48f, 0.68f, 1.0f), Storm * 0.85f);
+                SunTint = FMath::Lerp(SunTint, FLinearColor(0.84f, 0.92f, 1.00f, 1.0f), Flash * 0.85f);
+                SunComp->SetLightColor(SunTint);
+            }
+        }
+    }
+
+    // 3) 实时驱动 SkyAtmosphere 与 ExponentialHeightFog（按视觉感知阈值增量更新，杜绝每帧代理重建与 LUT 抖动）
+    const bool bAtmoDirty = LastWeatherAppliedAtmoStorm < 0.0f
+        || FMath::Abs(Storm - LastWeatherAppliedAtmoStorm) >= 0.008f
+        || FMath::Abs(SunsetWeight - LastWeatherAppliedAtmoSunset) >= 0.008f
+        || FMath::Abs(Snow - LastWeatherAppliedAtmoSnow) >= 0.008f
+        || FMath::Abs(Flash - LastWeatherAppliedAtmoFlash) >= 0.015f;
+    if (bAtmoDirty)
+    {
+        LastWeatherAppliedAtmoStorm = Storm;
+        LastWeatherAppliedAtmoSunset = SunsetWeight;
+        LastWeatherAppliedAtmoSnow = Snow;
+        LastWeatherAppliedAtmoFlash = Flash;
+
+        if (USkyAtmosphereComponent* Atmo = ActiveSkyAtmosphere.Get())
+        {
+            FLinearColor RayleighCol = FMath::Lerp(
+                FLinearColor(0.11f, 0.35f, 1.00f, 1.0f),
+                FLinearColor(0.16f, 0.34f, 1.00f, 1.0f),
+                SunsetWeight);
+            RayleighCol = FMath::Lerp(RayleighCol, FLinearColor(0.14f, 0.24f, 0.56f, 1.0f), Storm * 0.85f);
+            Atmo->SetRayleighScattering(RayleighCol);
+            const float RayleighScale = FMath::Lerp(
+                FMath::Lerp(0.036f, 0.042f, SunsetWeight),
+                0.022f,
+                Storm * 0.85f);
+            Atmo->SetRayleighScatteringScale(RayleighScale);
+
+            FLinearColor SkyLum(0.98f, 1.04f, 1.16f, 1.0f);
+            SkyLum = FMath::Lerp(SkyLum, FLinearColor(1.18f, 0.86f, 0.80f, 1.0f), SunsetWeight);
+            SkyLum = FMath::Lerp(SkyLum, FLinearColor(0.24f, 0.31f, 0.48f, 1.0f), Storm * 0.92f);
+            SkyLum = FMath::Lerp(SkyLum, FLinearColor(0.88f, 0.98f, 1.20f, 1.0f), Snow * 0.55f);
+            SkyLum += FLinearColor(0.42f, 0.56f, 0.86f, 0.0f) * (Flash * 0.68f);
+            Atmo->SetSkyLuminanceFactor(SkyLum);
+
+            const float MieScale = FMath::Lerp(0.0038f, 0.0085f, SunsetWeight) + Storm * 0.012f;
+            Atmo->SetMieScatteringScale(MieScale);
+            Atmo->SetMieScattering(FMath::Lerp(
+                FMath::Lerp(FLinearColor(0.94f, 0.97f, 1.00f), FLinearColor(1.00f, 0.64f, 0.30f), SunsetWeight),
+                FLinearColor(0.26f, 0.32f, 0.44f),
+                Storm * 0.88f));
+        }
+
+        // 4) 实时驱动 ExponentialHeightFog（暴雨浓重暗蓝雨幕纵深、夕阳清透金霞、冬日霜雾）
+        if (UExponentialHeightFogComponent* Fog = ActiveHeightFog.Get())
+        {
+            const float BaseDens = FMath::Lerp(0.011f, 0.014f, SunsetWeight) + Snow * 0.008f;
+            Fog->SetFogDensity(FMath::Lerp(BaseDens, 0.062f, Storm));
+            Fog->SetFogMaxOpacity(FMath::Lerp(0.36f, 0.82f, Storm) + Snow * 0.08f);
+            Fog->SetStartDistance(FMath::Lerp(15500.0f, 3200.0f, Storm));
+
+            FLinearColor FogCol(0.46f, 0.66f, 0.88f, 1.0f);
+            FogCol = FMath::Lerp(FogCol, FLinearColor(0.76f, 0.50f, 0.36f, 1.0f), SunsetWeight);
+            FogCol = FMath::Lerp(FogCol, FLinearColor(0.11f, 0.15f, 0.23f, 1.0f), Storm * 0.92f);
+            FogCol = FMath::Lerp(FogCol, FLinearColor(0.74f, 0.82f, 0.92f, 1.0f), Snow * 0.75f);
+            FogCol += FLinearColor(0.28f, 0.38f, 0.62f, 0.0f) * (Flash * 0.50f);
+            Fog->SetFogInscatteringColor(FogCol);
+
+            const FLinearColor DirCol = FMath::Lerp(
+                FMath::Lerp(FLinearColor(0.95f, 0.86f, 0.68f), FLinearColor(1.00f, 0.58f, 0.22f), SunsetWeight),
+                FLinearColor(0.18f, 0.24f, 0.36f),
+                Storm);
+            Fog->SetDirectionalInscatteringColor(DirCol);
+        }
+
+        // 5) 实时驱动 SkyLight 强度与色温（由 bRealTimeCapture 分帧自动捕获天光，彻底消除 RecaptureSky 34ms 卡顿）
+        for (const auto& Sky : CalibratedSkyLights)
+        {
+            if (USkyLightComponent* SkyComp = Sky.Key.Get())
+            {
+                const float SunsetBoost = Sky.Value * (1.0f + SunsetWeight * 0.42f);
+                // bRealTimeCapture 已随暗青雷暴天空自然降亮，此处维持适度底光避免环境死黑，同时突出双远近车灯与闪电反差
+                const float StormFill = FMath::Lerp(SunsetBoost, Sky.Value * 0.95f, Storm);
+                const float FinalSky = FMath::Clamp(StormFill + Flash * 2.2f, 0.95f, 6.8f);
+                SkyComp->SetIntensity(FinalSky);
+                FLinearColor SkyTint = FMath::Lerp(FLinearColor(0.96f, 0.98f, 1.0f), FLinearColor(1.0f, 0.88f, 0.78f), SunsetWeight * 0.55f);
+                SkyTint = FMath::Lerp(SkyTint, FLinearColor(0.62f, 0.72f, 0.92f), Storm * 0.82f);
+                SkyTint = FMath::Lerp(SkyTint, FLinearColor(0.86f, 0.93f, 1.0f), Flash * 0.85f);
+                SkyComp->SetLightColor(SkyTint);
+            }
+        }
+    }
+
+    // 3b) 实时驱动 VolumetricCloud（晴天高爽云层 -> 雷暴压低增厚积雨云压顶）
+    if (UVolumetricCloudComponent* Cloud = ActiveVolumetricCloud.Get())
+    {
+        if (LastCloudStorm < 0.0f || FMath::Abs(Storm - LastCloudStorm) >= 0.025f)
+        {
+            LastCloudStorm = Storm;
+            Cloud->SetLayerBottomAltitude(FMath::Lerp(2.45f, 1.40f, Storm));
+            Cloud->SetLayerHeight(FMath::Lerp(1.15f, 2.25f, Storm));
+            const FLinearColor AlbedoLin = FMath::Lerp(
+                FLinearColor(0.28f, 0.32f, 0.38f, 1.0f),
+                FLinearColor(0.05f, 0.07f, 0.12f, 1.0f),
+                Storm);
+            Cloud->SetGroundAlbedo(AlbedoLin.ToFColor(true));
+        }
+    }
+
+    // 6) 相机微曝光补偿（严格对齐 CoastalDrive 1.28 EV 晴空标定，雷暴沉暗凸显电闪与车灯、夕阳饱满炽烈、冬雪清透不爆白）
+    if (ChaseCamera)
+    {
+        if (UCameraComponent* Camera = ChaseCamera->GetCameraComponent())
+        {
+            FPostProcessSettings& PP = Camera->PostProcessSettings;
+            const float TargetExp = 1.28f - Storm * 0.18f + SunsetWeight * 0.22f - Snow * 0.12f + Flash * 0.16f;
+            PP.bOverride_AutoExposureBias = true;
+            PP.AutoExposureBias = TargetExp;
+            PP.bOverride_BloomIntensity = true;
+            PP.BloomIntensity = 0.14f + SunsetWeight * 0.12f + Flash * 0.36f;
+        }
+    }
+
+    // 7) 3D 飘零落叶/樱花瓣/雪花 + 倾盆斜雨 + 多分支电弧闪电 + 湿地后轮水雾喷溅
+    EnsureWeatherFxActors();
+    if (!WeatherFxRoot || !WeatherLeafISM || !WeatherRainISM || !WeatherBoltISM)
+    {
+        return;
+    }
+    WeatherFxRoot->SetActorHiddenInGame(false);
+
+    const FVector Anchor = ChaseCamera ? ChaseCamera->GetActorLocation() : CarPosCm;
+    const FVector Fwd = ChaseCamera ? ChaseCamera->GetActorForwardVector().GetSafeNormal2D() : FVector(1.0, 0.0, 0.0);
+    const FVector Rgt(-Fwd.Y, Fwd.X, 0.0);
+    const FVector CarVelCm = SimTargetVelCm;
+    const double TimeNow = Elapsed;
+    const bool bCockpitView = (CameraModeIdx == 3);
+    const FVector CarFwdVec = CarRenderQuat.GetForwardVector();
+    const FVector CarRgtVec = CarRenderQuat.GetRightVector();
+    auto IsInsideCabinBubble = [&](const FVector& Pt) -> bool
+    {
+        if (!bCockpitView)
+        {
+            return false;
+        }
+        if ((Pt - Anchor).SizeSquared() < 165.0 * 165.0)
+        {
+            return true;
+        }
+        const FVector Rel = Pt - CarPosCm;
+        const double Along = FVector::DotProduct(Rel, CarFwdVec);
+        const double Side = FVector::DotProduct(Rel, CarRgtVec);
+        return FMath::Abs(Along) < 195.0 && FMath::Abs(Side) < 110.0 && Rel.Z > -10.0 && Rel.Z < 155.0;
+    };
+
+    // 7a) 飘零落叶 / 樱瓣 / 雪花（随车速气流翻飞旋转；复用预分配缓冲并在不可见时跳过 GPU 提交）
+    const float FxQualityScale = (QualityPresetIdx == 0) ? 0.60f : ((QualityPresetIdx == 1) ? 0.80f : 1.00f);
+    const int32 TotalLeaves = LeafParticles.Num();
+    const int32 ActiveLeaves = FMath::Clamp(
+        FMath::RoundToInt(float(TotalLeaves) * FMath::Clamp(WeatherState.LeafRate, 0.0f, 1.0f) * FxQualityScale),
+        0, TotalLeaves);
+    const bool bSnowMode = (WeatherState.LeafKind == 3 || Snow > 0.55f);
+    const float FallSpeedCm = bSnowMode ? 135.0f : (WeatherState.LeafKind == 0 ? 155.0f : 195.0f);
+    const float WindLatCm = (120.0f + 560.0f * Wind) * FMath::Sin(float(TimeNow) * 0.42f + 0.7f);
+    const float CarFwdSpeedCm = float(FVector::DotProduct(CarVelCm, Fwd));
+    const FTransform HiddenXform(FRotator::ZeroRotator, FVector(0.0, 0.0, -50000.0), FVector::ZeroVector);
+
+    if (ActiveLeaves > 0)
+    {
+        if (!bWeatherLeafVisible)
+        {
+            WeatherLeafISM->SetVisibility(true, false);
+            bWeatherLeafVisible = true;
+        }
+        if (LeafXformScratch.Num() != TotalLeaves)
+        {
+            LeafXformScratch.SetNumUninitialized(TotalLeaves);
+        }
+        for (int32 i = 0; i < TotalLeaves; ++i)
+        {
+            if (i >= ActiveLeaves)
+            {
+                LeafXformScratch[i] = HiddenXform;
+                continue;
+            }
+            FWeatherParticle& P = LeafParticles[i];
+            const float Flutter = FMath::Sin(float(TimeNow) * (2.6f + Wind * 2.2f) + P.Phase);
+            const float Flutter2 = FMath::Cos(float(TimeNow) * 1.9f + P.Phase * 1.7f);
+
+            P.LocalOffsetCm.X -= (CarFwdSpeedCm * 0.78f + 160.0f * Wind) * Dt;
+            P.LocalOffsetCm.Y += (WindLatCm + Flutter * (bSnowMode ? 120.0f : 240.0f)) * Dt;
+            P.LocalOffsetCm.Z -= (FallSpeedCm * (0.78f + 0.42f * (0.5f + 0.5f * Flutter2))) * Dt;
+
+            const FVector WorldPos = Anchor + Fwd * P.LocalOffsetCm.X + Rgt * P.LocalOffsetCm.Y + FVector(0.0, 0.0, P.LocalOffsetCm.Z - 320.0);
+            const FVector FromCar = WorldPos - CarPosCm;
+            const double DistSq = FromCar.SizeSquared();
+            if (DistSq < 280000.0 && CarSpeedKph > 20.0)
+            {
+                const float WakeBoost = float(FMath::Clamp(CarSpeedKph / 120.0, 0.2, 2.2)) * float(1.0 - DistSq / 280000.0);
+                const float SideSign = (FVector::DotProduct(FromCar, Rgt) >= 0.0) ? 1.0f : -1.0f;
+                P.LocalOffsetCm.Y += SideSign * 620.0f * WakeBoost * Dt;
+                P.LocalOffsetCm.Z += 340.0f * WakeBoost * Dt;
+                P.Rot.Pitch += 420.0f * WakeBoost * Dt;
+                P.Rot.Roll += 520.0f * WakeBoost * Dt;
+            }
+
+            if (P.LocalOffsetCm.X < -1600.0) P.LocalOffsetCm.X += 7200.0;
+            else if (P.LocalOffsetCm.X > 5600.0) P.LocalOffsetCm.X -= 7200.0;
+            if (P.LocalOffsetCm.Y < -2400.0) P.LocalOffsetCm.Y += 4800.0;
+            else if (P.LocalOffsetCm.Y > 2400.0) P.LocalOffsetCm.Y -= 4800.0;
+            if (P.LocalOffsetCm.Z < 20.0) P.LocalOffsetCm.Z += 1520.0;
+            else if (P.LocalOffsetCm.Z > 1580.0) P.LocalOffsetCm.Z -= 1520.0;
+
+            P.Rot.Pitch += P.SpinDeg.X * (0.65f + Wind) * Dt;
+            P.Rot.Yaw += P.SpinDeg.Y * (0.55f + Wind * 0.8f) * Dt;
+            P.Rot.Roll += P.SpinDeg.Z * (0.65f + Wind) * Dt;
+
+            const FVector FinalWorld = Anchor + Fwd * P.LocalOffsetCm.X + Rgt * P.LocalOffsetCm.Y + FVector(0.0, 0.0, P.LocalOffsetCm.Z - 260.0);
+            if (IsInsideCabinBubble(FinalWorld))
+            {
+                LeafXformScratch[i] = HiddenXform;
+            }
+            else
+            {
+                const float SizeMult = bSnowMode ? 0.58f : (WeatherState.LeafKind == 0 ? 0.72f : 1.08f);
+                LeafXformScratch[i] = FTransform(P.Rot, FinalWorld, FVector(P.Scale * SizeMult));
+            }
+        }
+        WeatherLeafISM->BatchUpdateInstancesTransforms(0, LeafXformScratch, true, true, true);
+    }
+    else if (bWeatherLeafVisible)
+    {
+        WeatherLeafISM->SetVisibility(false, false);
+        bWeatherLeafVisible = false;
+    }
+
+    // 7b) 倾盆斜落雨丝（仅下雨时更新并显示，晴天零 CPU/GPU 开销）
+    const int32 TotalRain = RainParticles.Num();
+    const int32 ActiveRain = (Rain > 0.02f)
+        ? FMath::Clamp(FMath::RoundToInt(float(TotalRain) * Rain * FxQualityScale), 0, TotalRain)
+        : 0;
+    if (ActiveRain > 0)
+    {
+        if (!bWeatherRainVisible)
+        {
+            WeatherRainISM->SetVisibility(true, false);
+            bWeatherRainVisible = true;
+        }
+        if (RainXformScratch.Num() != TotalRain)
+        {
+            RainXformScratch.SetNumUninitialized(TotalRain);
+        }
+        const FVector RelRainVel = FVector(-CarFwdSpeedCm * 0.42f - 280.0f * Wind, WindLatCm * 1.4f, -2350.0f);
+        const FVector WorldRainDir = (Fwd * RelRainVel.X + Rgt * RelRainVel.Y + FVector(0.0, 0.0, RelRainVel.Z)).GetSafeNormal();
+        const FQuat RainAlignQ = FQuat::FindBetweenNormals(FVector::DownVector, WorldRainDir);
+        const float StretchZ = 1.0f + FMath::Clamp(float(CarSpeedKph) / 140.0f, 0.0f, 1.35f) * 0.65f;
+
+        for (int32 i = 0; i < TotalRain; ++i)
+        {
+            if (i >= ActiveRain)
+            {
+                RainXformScratch[i] = HiddenXform;
+                continue;
+            }
+            FWeatherParticle& P = RainParticles[i];
+            P.LocalOffsetCm.X += RelRainVel.X * Dt;
+            P.LocalOffsetCm.Y += RelRainVel.Y * Dt;
+            P.LocalOffsetCm.Z += RelRainVel.Z * Dt;
+
+            if (P.LocalOffsetCm.X < -900.0) P.LocalOffsetCm.X += 5300.0;
+            else if (P.LocalOffsetCm.X > 4400.0) P.LocalOffsetCm.X -= 5300.0;
+            if (P.LocalOffsetCm.Y < -2000.0) P.LocalOffsetCm.Y += 4000.0;
+            else if (P.LocalOffsetCm.Y > 2000.0) P.LocalOffsetCm.Y -= 4000.0;
+            if (P.LocalOffsetCm.Z < -120.0) P.LocalOffsetCm.Z += 1860.0;
+            else if (P.LocalOffsetCm.Z > 1760.0) P.LocalOffsetCm.Z -= 1860.0;
+
+            const FVector FinalWorld = Anchor + Fwd * P.LocalOffsetCm.X + Rgt * P.LocalOffsetCm.Y + FVector(0.0, 0.0, P.LocalOffsetCm.Z - 220.0);
+            if (IsInsideCabinBubble(FinalWorld))
+            {
+                RainXformScratch[i] = HiddenXform;
+            }
+            else
+            {
+                RainXformScratch[i] = FTransform(RainAlignQ, FinalWorld, FVector(P.Scale * 0.85f, P.Scale * 0.85f, P.Scale * StretchZ));
+            }
+        }
+        WeatherRainISM->BatchUpdateInstancesTransforms(0, RainXformScratch, true, true, true);
+    }
+    else if (bWeatherRainVisible)
+    {
+        WeatherRainISM->SetVisibility(false, false);
+        bWeatherRainVisible = false;
+    }
+
+    // 7c) 3D 多分支锯齿电弧闪电（仅闪击瞬间显示与提交，平时零开销）
+    if (Flash > 0.04f && WeatherState.LightningSeq > 0)
+    {
+        if (!bWeatherBoltVisible)
+        {
+            WeatherBoltISM->SetVisibility(true, false);
+            bWeatherBoltVisible = true;
+        }
+        const int32 BoltPool = WeatherBoltISM->GetInstanceCount();
+        if (BoltXformScratch.Num() != BoltPool)
+        {
+            BoltXformScratch.SetNumUninitialized(BoltPool);
+        }
+        if (WeatherState.LightningSeq != RenderedLightningSeq || LightningBoltTransforms.Num() == 0)
+        {
+            RenderedLightningSeq = WeatherState.LightningSeq;
+            RebuildLightningBoltGeometry(WeatherState.LightningAzimuth, WeatherState.LightningSeq);
+        }
+        const float ThickPulse = 0.72f + 0.65f * Flash;
+        for (int32 i = 0; i < BoltPool; ++i)
+        {
+            if (LightningBoltTransforms.IsValidIndex(i))
+            {
+                FTransform T = LightningBoltTransforms[i];
+                FVector S = T.GetScale3D();
+                S.X *= ThickPulse;
+                S.Y *= ThickPulse;
+                T.SetScale3D(S);
+                BoltXformScratch[i] = T;
+            }
+            else
+            {
+                BoltXformScratch[i] = HiddenXform;
+            }
+        }
+        WeatherBoltISM->BatchUpdateInstancesTransforms(0, BoltXformScratch, true, true, true);
+    }
+    else if (bWeatherBoltVisible)
+    {
+        WeatherBoltISM->SetVisibility(false, false);
+        bWeatherBoltVisible = false;
+    }
+
+    // 7d) 暴雨湿地后轮高速水雾喷溅（干燥时完全隐藏且零 GPU 提交，驾驶舱内严格屏蔽）
+    if (WeatherSprayISM)
+    {
+        const float SprayStrength = FMath::Clamp((Rain - 0.16f) / 0.65f, 0.0f, 1.0f);
+        const float PlayerSpeedFactor = FMath::Clamp(float((CarSpeedKph - 35.0) / 110.0), 0.0f, 1.25f);
+        if (SprayStrength > 0.02f)
+        {
+            if (!bWeatherSprayVisible)
+            {
+                WeatherSprayISM->SetVisibility(true, false);
+                bWeatherSprayVisible = true;
+            }
+            const int32 SprayPool = SprayParticles.Num();
+            if (SprayXformScratch.Num() != SprayPool)
+            {
+                SprayXformScratch.SetNumUninitialized(SprayPool);
+            }
+            const int32 PlayerSlots = FMath::Min(40, SprayPool);
+            const FVector CarUp = CarRenderQuat.GetUpVector();
+            const double TrailLenCm = FMath::Clamp(260.0 + CarSpeedKph * 3.8, 260.0, 880.0);
+
+            for (int32 i = 0; i < PlayerSlots; ++i)
+            {
+                FWeatherParticle& P = SprayParticles[i];
+                if (PlayerSpeedFactor <= 0.02f || bCockpitView)
+                {
+                    SprayXformScratch[i] = HiddenXform;
+                    continue;
+                }
+                P.Phase = FMath::Fmod(P.Phase + Dt * (1.85f + PlayerSpeedFactor * 1.45f), 1.0f);
+                const float Age = P.Phase;
+                const float SideSign = (i & 1) ? 1.0f : -1.0f;
+                const double BackDist = 185.0 + Age * TrailLenCm;
+                const double LatSpread = SideSign * (76.0 + Age * (58.0 + 36.0 * P.SpinDeg.Z));
+                const double RiseZ = 24.0 + Age * (95.0 + 55.0 * PlayerSpeedFactor) + FMath::Sin(Age * PI) * 28.0;
+                const FVector WorldPos = CarPosCm - CarFwdVec * BackDist + CarRgtVec * LatSpread + CarUp * RiseZ;
+                const float Env = FMath::Sin(Age * PI) * SprayStrength * FMath::Min(PlayerSpeedFactor, 1.0f);
+                if (Env <= 0.03f || IsInsideCabinBubble(WorldPos))
+                {
+                    SprayXformScratch[i] = HiddenXform;
+                }
+                else
+                {
+                    const float S = P.Scale * FMath::Lerp(0.52f, 1.72f, Age) * (0.65f + 0.45f * Env);
+                    const FRotator R(P.SpinDeg.X, P.SpinDeg.Y + float(TimeNow) * (38.0f + 22.0f * P.SpinDeg.Z), 0.0f);
+                    SprayXformScratch[i] = FTransform(R, WorldPos, FVector(S, S, S * 0.78f));
+                }
+            }
+
+            // 剩余 24 枚水雾分配给视野前方最近的 3 辆高速社会车辆后轮
+            TArray<int32, TInlineAllocator<4>> NearTraffic;
+            for (int32 t = 0; t < LatestTrafficStates.Num(); ++t)
+            {
+                const FTrafficCarState& Ts = LatestTrafficStates[t];
+                if (Ts.SpeedMps < 11.0)
+                {
+                    continue;
+                }
+                const double D2 = (Ts.WorldPosCm - CarPosCm).SizeSquared();
+                if (D2 < 7500.0 * 7500.0)
+                {
+                    NearTraffic.Add(t);
+                    if (NearTraffic.Num() >= 3)
+                    {
+                        break;
+                    }
+                }
+            }
+            for (int32 i = PlayerSlots; i < SprayPool; ++i)
+            {
+                const int32 LocalIdx = i - PlayerSlots;
+                const int32 CarSlot = LocalIdx / 8;
+                if (!NearTraffic.IsValidIndex(CarSlot))
+                {
+                    SprayXformScratch[i] = HiddenXform;
+                    continue;
+                }
+                const FTrafficCarState& Ts = LatestTrafficStates[NearTraffic[CarSlot]];
+                FWeatherParticle& P = SprayParticles[i];
+                const float TfSpeedFactor = FMath::Clamp(float((Ts.SpeedMps * 3.6 - 35.0) / 100.0), 0.0f, 1.0f);
+                P.Phase = FMath::Fmod(P.Phase + Dt * (1.75f + TfSpeedFactor * 1.25f), 1.0f);
+                const float Age = P.Phase;
+                const FQuat TQ = Ts.Rot.Quaternion();
+                const FVector TFwd = TQ.GetForwardVector();
+                const FVector TRgt = TQ.GetRightVector();
+                const float SideSign = (LocalIdx & 1) ? 1.0f : -1.0f;
+                const FVector WorldPos = Ts.WorldPosCm - TFwd * (195.0 + Age * 420.0)
+                    + TRgt * (SideSign * (76.0 + Age * 52.0))
+                    + FVector(0.0, 0.0, 26.0 + Age * 95.0);
+                const float Env = FMath::Sin(Age * PI) * SprayStrength * TfSpeedFactor;
+                if (Env <= 0.03f || IsInsideCabinBubble(WorldPos))
+                {
+                    SprayXformScratch[i] = HiddenXform;
+                }
+                else
+                {
+                    const float S = P.Scale * FMath::Lerp(0.50f, 1.55f, Age) * (0.65f + 0.40f * Env);
+                    const FRotator R(P.SpinDeg.X, P.SpinDeg.Y + float(TimeNow) * 32.0f, 0.0f);
+                    SprayXformScratch[i] = FTransform(R, WorldPos, FVector(S, S, S * 0.78f));
+                }
+            }
+            WeatherSprayISM->BatchUpdateInstancesTransforms(0, SprayXformScratch, true, true, true);
+        }
+        else if (bWeatherSprayVisible)
+        {
+            WeatherSprayISM->SetVisibility(false, false);
+            bWeatherSprayVisible = false;
+        }
     }
 }

@@ -87,7 +87,7 @@ def compute_bev_grid(
     obstacles: tuple[ObstacleObject, ...],
     semantics: RoadSemantics,
 ) -> np.ndarray:
-    """纯 NumPy 构建自车中心 6x64x64 多通道 BEV 栅格（供 CNN/BEV 强化学习与模仿学习）。
+    """纯 NumPy 矢量化构建自车中心 6x64x64 多通道 BEV 栅格（供 CNN/BEV 强化学习与模仿学习）。
 
     通道定义：
       0: 可行驶沥青区域 (0/1)
@@ -100,40 +100,58 @@ def compute_bev_grid(
     grid = np.zeros((BEV_CHANNELS, BEV_SIZE, BEV_SIZE), dtype=np.float32)
     cell_x = (2.0 * BEV_EXTENT_X) / BEV_SIZE
     cell_y = (BEV_FRONT_Y + BEV_BACK_Y) / BEV_SIZE
+    inv_cx = 1.0 / cell_x
+    inv_cy = 1.0 / cell_y
 
-    # 通道 0 & 1：沿前方/后方采样道路中心线与可行驶宽度
+    rad_ego = math.radians(ego.heading_deg)
+    c_e, s_e = math.cos(rad_ego), math.sin(rad_ego)
+    ex, ey = ego.x, ego.y
+
+    # 通道 0 & 1：每个纵深断面仅查询一次道路中心线，再矢量化展开沥青宽度与车道中心
+    t_frac = np.linspace(0.0, 1.0, 11, dtype=np.float64)
+    lane_arr = np.asarray(semantics.lane_centers, dtype=np.float64)
     for ds in range(-14, 48, 2):
         s_q = ego.s + ds
         d_lo, d_hi = semantics.drivable_bounds_at(s_q)
-        for d_q in np.linspace(d_lo, d_hi, 9):
-            wx, wy, _, _ = semantics.frenet_to_world(s_q, float(d_q))
-            lx, ly = _ego_local_xy(ego, wx, wy)
-            ix = int((lx + BEV_EXTENT_X) / cell_x)
-            iy = int((ly + BEV_BACK_Y) / cell_y)
-            if 0 <= ix < BEV_SIZE and 0 <= iy < BEV_SIZE:
-                grid[0, iy, ix] = 1.0
-        for lane_d in semantics.lane_centers:
-            if d_lo <= lane_d <= d_hi:
-                wx, wy, _, _ = semantics.frenet_to_world(s_q, lane_d)
-                lx, ly = _ego_local_xy(ego, wx, wy)
-                ix = int((lx + BEV_EXTENT_X) / cell_x)
-                iy = int((ly + BEV_BACK_Y) / cell_y)
-                if 0 <= ix < BEV_SIZE and 0 <= iy < BEV_SIZE:
-                    grid[1, iy, ix] = 1.0
+        cx0, cy0, h_deg, _ = semantics.frenet_to_world(s_q, 0.0)
+        h_rad = math.radians(h_deg)
+        # 道路右向法向量 (cos(h), sin(h))
+        rx, ry = math.cos(h_rad), math.sin(h_rad)
+
+        d_vals = d_lo + (d_hi - d_lo) * t_frac
+        dx = (cx0 + d_vals * rx) - ex
+        dy = (cy0 + d_vals * ry) - ey
+        lx = dx * c_e + dy * s_e
+        ly = -dx * s_e + dy * c_e
+        ix = ((lx + BEV_EXTENT_X) * inv_cx).astype(np.int32)
+        iy = ((ly + BEV_BACK_Y) * inv_cy).astype(np.int32)
+        valid = (ix >= 0) & (ix < BEV_SIZE) & (iy >= 0) & (iy < BEV_SIZE)
+        if np.any(valid):
+            grid[0, iy[valid], ix[valid]] = 1.0
+
+        open_lanes = lane_arr[(lane_arr >= d_lo) & (lane_arr <= d_hi)]
+        if open_lanes.size > 0:
+            dx_l = (cx0 + open_lanes * rx) - ex
+            dy_l = (cy0 + open_lanes * ry) - ey
+            lx_l = dx_l * c_e + dy_l * s_e
+            ly_l = -dx_l * s_e + dy_l * c_e
+            ix_l = ((lx_l + BEV_EXTENT_X) * inv_cx).astype(np.int32)
+            iy_l = ((ly_l + BEV_BACK_Y) * inv_cy).astype(np.int32)
+            valid_l = (ix_l >= 0) & (ix_l < BEV_SIZE) & (iy_l >= 0) & (iy_l < BEV_SIZE)
+            if np.any(valid_l):
+                grid[1, iy_l[valid_l], ix_l[valid_l]] = 1.0
 
     # 通道 2-5：栅格化静态与动态障碍物
-    rad_ego = math.radians(ego.heading_deg)
-    c_e, s_e = math.cos(rad_ego), math.sin(rad_ego)
     for ob in obstacles:
         lx, ly = _ego_local_xy(ego, ob.x, ob.y)
         if abs(lx) > BEV_EXTENT_X + 3.0 or ly < -BEV_BACK_Y - 3.0 or ly > BEV_FRONT_Y + 3.0:
             continue
-        rx = max(1, math.ceil(ob.half_width / cell_x))
-        ry = max(1, math.ceil(ob.half_length / cell_y))
-        cx = int((lx + BEV_EXTENT_X) / cell_x)
-        cy = int((ly + BEV_BACK_Y) / cell_y)
-        x0, x1 = max(0, cx - rx), min(BEV_SIZE, cx + rx + 1)
-        y0, y1 = max(0, cy - ry), min(BEV_SIZE, cy + ry + 1)
+        rx_c = max(1, math.ceil(ob.half_width * inv_cx))
+        ry_c = max(1, math.ceil(ob.half_length * inv_cy))
+        cx = int((lx + BEV_EXTENT_X) * inv_cx)
+        cy = int((ly + BEV_BACK_Y) * inv_cy)
+        x0, x1 = max(0, cx - rx_c), min(BEV_SIZE, cx + rx_c + 1)
+        y0, y1 = max(0, cy - ry_c), min(BEV_SIZE, cy + ry_c + 1)
         if x0 >= x1 or y0 >= y1:
             continue
         if ob.is_static:
@@ -220,18 +238,25 @@ class SensorModel:
                     continue
                 lx, ly = _ego_local_xy(ego, ob.x, ob.y)
                 dist_scale = max(0.35, min(2.0, math.hypot(lx, ly) / 50.0))
-                nx = float(self._rng.normal(0.0, cfg.pos_noise_std_m * dist_scale))
-                ny = float(self._rng.normal(0.0, cfg.pos_noise_std_m * dist_scale))
+                nd = float(self._rng.normal(0.0, cfg.pos_noise_std_m * dist_scale))
+                ns = float(self._rng.normal(0.0, cfg.pos_noise_std_m * dist_scale))
                 nv = 0.0 if ob.is_static else float(self._rng.normal(0.0, cfg.vel_noise_std_mps * dist_scale))
                 noisy_spd = max(0.0, ob.speed_mps + nv) if not ob.is_static else 0.0
-                noisy_s = ob.s + ny
-                noisy_d = ob.d + nx
+                road_h_rad = math.radians(semantics.heading_at(ob.s))
+                # 按道路局部切/法向投影位置噪声，保证弯道上 (x, y) 与 (s, d) 几何一致
+                nx = nd * math.cos(road_h_rad) - ns * math.sin(road_h_rad)
+                ny = nd * math.sin(road_h_rad) + ns * math.cos(road_h_rad)
+                ob_rad = math.radians(ob.heading_deg)
+                noisy_vx = 0.0 if ob.is_static else (-math.sin(ob_rad) * noisy_spd)
+                noisy_vy = 0.0 if ob.is_static else (math.cos(ob_rad) * noisy_spd)
                 noisy = replace(
                     ob,
                     x=ob.x + nx,
                     y=ob.y + ny,
-                    s=noisy_s,
-                    d=noisy_d,
+                    s=ob.s + ns,
+                    d=ob.d + nd,
+                    vx=noisy_vx,
+                    vy=noisy_vy,
                     speed_mps=noisy_spd,
                 )
                 noisy = replace(
@@ -242,9 +267,26 @@ class SensorModel:
             latency_steps = max(0, int(cfg.latency_steps))
 
         obs_tuple = tuple(visible_objs)
-        lidar = compute_2d_lidar(ego, obs_tuple) if cfg.enable_lidar else None
-        bev = compute_bev_grid(ego, obs_tuple, semantics) if cfg.enable_bev else None
-        frame = PerceptionFrame(
+        if latency_steps <= 0:
+            lidar = compute_2d_lidar(ego, obs_tuple) if cfg.enable_lidar else None
+            bev = compute_bev_grid(ego, obs_tuple, semantics) if cfg.enable_bev else None
+            return PerceptionFrame(
+                timestamp_s=ego.time_s,
+                latency_s=0.0,
+                ego=ego,
+                obstacles=obs_tuple,
+                traffic_light=truth.traffic_light,
+                speed_limit_mps=truth.speed_limit_mps,
+                open_lanes=truth.open_lanes,
+                curvatures=truth.curvatures,
+                lookahead_headings_rad=truth.lookahead_headings_rad,
+                lidar_ranges=lidar,
+                bev_grid=bev,
+                occluded_ids=tuple(occluded_ids),
+            )
+
+        # 仅将带延迟的障碍物与遮挡列表入队，避免重复栅格化 BEV/LiDAR
+        queued_frame = PerceptionFrame(
             timestamp_s=ego.time_s,
             latency_s=latency_steps * 0.05,
             ego=ego,
@@ -254,16 +296,27 @@ class SensorModel:
             open_lanes=truth.open_lanes,
             curvatures=truth.curvatures,
             lookahead_headings_rad=truth.lookahead_headings_rad,
-            lidar_ranges=lidar,
-            bev_grid=bev,
+            lidar_ranges=None,
+            bev_grid=None,
             occluded_ids=tuple(occluded_ids),
         )
-
-        if latency_steps <= 0:
-            return frame
-        self._delay_queue.append(frame)
-        if len(self._delay_queue) <= latency_steps:
-            return self._delay_queue[0]
-        delayed = self._delay_queue.popleft()
-        # 自车高频里程计实时可用，但外部障碍物列表带有真实感知延迟
-        return replace(delayed, ego=ego, timestamp_s=ego.time_s, latency_s=latency_steps * 0.05)
+        self._delay_queue.append(queued_frame)
+        delayed = self._delay_queue[0] if len(self._delay_queue) <= latency_steps else self._delay_queue.popleft()
+        # 自车高精定位与地图先验实时可用，外部障碍物列表带有真实感知延迟；在当前自车系生成 LiDAR/BEV
+        eff_obs = delayed.obstacles
+        lidar = compute_2d_lidar(ego, eff_obs) if cfg.enable_lidar else None
+        bev = compute_bev_grid(ego, eff_obs, semantics) if cfg.enable_bev else None
+        return PerceptionFrame(
+            timestamp_s=ego.time_s,
+            latency_s=latency_steps * 0.05,
+            ego=ego,
+            obstacles=eff_obs,
+            traffic_light=truth.traffic_light,
+            speed_limit_mps=truth.speed_limit_mps,
+            open_lanes=truth.open_lanes,
+            curvatures=truth.curvatures,
+            lookahead_headings_rad=truth.lookahead_headings_rad,
+            lidar_ranges=lidar,
+            bev_grid=bev,
+            occluded_ids=delayed.occluded_ids,
+        )

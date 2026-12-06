@@ -1,0 +1,28 @@
+{
+  "id": "double_merge_squeeze",
+  "name": "双侧汇流夹击博弈",
+  "domain": "ramp_merge",
+  "description": "12 车密集高速中左右两道先后触发向中道汇入加塞，同时右道前方设置施工收窄，检验 S-T 礼让/超越博弈与防挤压决策。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 216,
+  "max_duration_s": 34.0,
+  "asphalt_mu": 0.95,
+  "traffic_count": 12,
+  "speed_limit_mps": 30.0,
+  "surface_zones": [
+    {"s_start": 290.0, "s_end": 410.0, "lat_min": 2.25, "lat_max": 6.8, "mu": 0.95, "kind": "closed_lane"}
+  ],
+  "obstacles": [
+    {"s": 295.0, "d": 4.5, "half_width": 0.5, "half_length": 0.5, "height": 0.9, "kind": "cone"},
+    {"s": 315.0, "d": 4.5, "half_width": 0.5, "half_length": 0.5, "height": 0.9, "kind": "cone"},
+    {"s": 340.0, "d": 4.5, "half_width": 1.1, "half_length": 2.2, "height": 1.3, "kind": "barrier"}
+  ],
+  "triggers": [
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 100.0, "action_kind": "cut_in_ego_lane", "action_param": 1.0, "duration_s": 3.0},
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 240.0, "action_kind": "merge_center", "action_param": 1.0, "duration_s": 3.2}
+  ],
+  "goal": {"kind": "distance", "target_s": 540.0}
+}

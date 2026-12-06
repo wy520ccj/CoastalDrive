@@ -1,0 +1,22 @@
+{
+  "name": "Stage 3A: Multi-Core SubprocVecEnv Residual-Frenet PPO (Realistic Sensor + Adversarial Mix)",
+  "backend": "sb3",
+  "algo": "ppo",
+  "vec_env": "subproc",
+  "device": "cuda",
+  "scenarios": "procedural_highway_mix,highway_cutin_dry,highway_cutin_wet,workzone_lane_drop,ramp_merge_dense,split_mu_emergency_avoid,convoy_chain_hard_brake,double_merge_squeeze",
+  "eval_scenarios": "highway_cutin_dry,workzone_lane_drop,split_mu_emergency_avoid,convoy_chain_hard_brake,ghost_pedestrian_occluded",
+  "obs_mode": "vector",
+  "action_mode": "residual_frenet",
+  "sensor_mode": "realistic",
+  "latency_steps": 1,
+  "timesteps": 49152,
+  "n_envs": 8,
+  "n_steps": 512,
+  "batch_size": 256,
+  "n_epochs": 6,
+  "eval_freq": 12288,
+  "learning_rate": 0.00025,
+  "gamma": 0.99,
+  "seed": 42
+}

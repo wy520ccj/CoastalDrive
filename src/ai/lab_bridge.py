@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import math
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -36,7 +37,8 @@ def _rollout_120hz(
     vehicle_config,
     input_config,
     controller_profile,
-) -> tuple[UE5TelemetryRecorder, dict]:
+    should_stop=lambda: False,
+) -> tuple[UE5TelemetryRecorder, dict] | None:
     sc = SCENARIO_BY_ID[scenario_id]
     surf = SURFACE_BY_ID[surface_id]
     design = vehicle_design(vehicle_design_id)
@@ -74,8 +76,11 @@ def _rollout_120hz(
     prev_s = float(sim._raw.road_s)
     progress = 0.0
     last_ctrl = action_to_control(np.zeros(2, dtype=np.float32))
+    term_reason = "completed"
     try:
         for tick in range(total_ticks):
+            if tick % 12 == 0 and should_stop():
+                return None
             if tick % 6 == 0:
                 obs = extract_observation_from_raw(sim._raw, sim.road)
                 act, _ = policy.predict(obs, dt=0.05)
@@ -96,8 +101,10 @@ def _rollout_120hz(
             ay_g = float(sim._raw.lateral_acceleration) / G_ACCEL
             lat_gs.append(abs(ay_g))
             comb_gs.append(math.hypot(ax_g, ay_g))
-            betas_deg.append(abs(math.degrees(float(sim._raw.sideslip))))
+            # C++20 fast_game_engine.cpp 中 raw.sideslip 已为角度制（度），直接取绝对值
+            betas_deg.append(abs(float(sim._raw.sideslip)))
             if int(sim._raw.collisions) > 0:
+                term_reason = "collision"
                 break
         diag = sim.solver_diagnostics
         peak_mu = max(0.25, float(surf.asphalt_mu))
@@ -112,6 +119,7 @@ def _rollout_120hz(
             "steer_rms": round(math.sqrt(float(np.mean(np.square(steer_deltas)))) if steer_deltas else 0.0, 4),
             "collisions": int(sim._raw.collisions),
             "solver_issues": int(diag.fail_count + diag.emergency_damped_count),
+            "termination_reason": term_reason,
             "ticks": recorder.frames,
         }
         return recorder, summary
@@ -134,18 +142,17 @@ def export_ai_vs_rule_lab_report(
     controller_profile=None,
     seed: int | None = None,
     duration_s: float = 20.0,
-) -> tuple[Path, dict]:
+    should_stop=lambda: False,
+) -> tuple[Path, dict] | None:
     """导出同车、同路、同工况下 AI 车手与规则基线的 120 Hz 试验台可载入记录及 HTML 复盘报告。"""
+    if should_stop():
+        return None
     sc = SCENARIO_BY_ID[scenario_id]
     surf = SURFACE_BY_ID[surface_id]
     eff_seed = sc.validation_seeds[0] if seed is None else int(seed)
     eff_traffic = int(traffic) if sc.supports_traffic else 0
 
-    stamp = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
-    folder = Path(out_root) / f"ai-lab-compare-{scenario_id}-{surf.id}-{stamp}"
-    folder.mkdir(parents=True, exist_ok=True)
-
-    ai_rec, ai_sum = _rollout_120hz(
+    ai_out = _rollout_120hz(
         policy=policy,
         control_source="ai_trained",
         scenario_id=scenario_id,
@@ -157,13 +164,17 @@ def export_ai_vs_rule_lab_report(
         vehicle_config=vehicle_config,
         input_config=input_config,
         controller_profile=controller_profile,
+        should_stop=should_stop,
     )
+    if ai_out is None or should_stop():
+        return None
+    ai_rec, ai_sum = ai_out
     rule_policy = RuleBaselinePolicy(
         vehicle_config=vehicle_config,
         input_config=input_config,
         allow_lane_changes=bool(eff_traffic > 0),
     )
-    rule_rec, rule_sum = _rollout_120hz(
+    rule_out = _rollout_120hz(
         policy=rule_policy,
         control_source="ai_rule",
         scenario_id=scenario_id,
@@ -175,10 +186,21 @@ def export_ai_vs_rule_lab_report(
         vehicle_config=vehicle_config,
         input_config=input_config,
         controller_profile=controller_profile,
+        should_stop=should_stop,
     )
+    if rule_out is None or should_stop():
+        return None
+    rule_rec, rule_sum = rule_out
 
-    ai_dir = ai_rec.export(folder / "ai_driver")
-    rule_dir = rule_rec.export(folder / "rule_baseline")
+    stamp = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
+    folder = Path(out_root) / f"ai-lab-compare-{scenario_id}-{surf.id}-{stamp}"
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        ai_dir = ai_rec.export(folder / "ai_driver")
+        rule_dir = rule_rec.export(folder / "rule_baseline")
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
     ctrl_label = (
         f"ABS-DYC {controller_profile.get('version', 'v4.0')}"
@@ -237,7 +259,8 @@ th{{background:#242c37;color:#f5b041}}
 </style>
 <h1>AI 车手 vs 规则基线（120 Hz 同源物理复盘）</h1>
 <div class="meta">
-  <div><strong>AI 车手：</strong>{html.escape(driver_name)}（Gen {generation}）</div>
+  <div><strong>AI 车手：</strong>{html.escape(driver_name)}（Gen {generation} · 结束状态：{html.escape(str(ai_sum['termination_reason']))}）</div>
+  <div><strong>规则基线结束状态：</strong>{html.escape(str(rule_sum['termination_reason']))}（标准同条件 {duration_s:.0f} s 对照重跑）</div>
   <div><strong>场景与物理：</strong>{html.escape(sc.name)} / {html.escape(surf.name)}（mu={surf.asphalt_mu:.2f}） / 车流 {eff_traffic} 辆 / 种子 {eff_seed}</div>
   <div><strong>车辆与底盘控制：</strong>{html.escape(vehicle_design_id)} / {html.escape(ctrl_label)}</div>
 </div>

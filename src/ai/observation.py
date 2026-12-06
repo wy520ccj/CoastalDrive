@@ -118,7 +118,9 @@ def extract_observation_from_raw(raw, road) -> np.ndarray:
     obs[10] = 1.0 if int(raw.tcs_active) else 0.0
     obs[11] = 1.0 if int(raw.esc_active) else 0.0
 
-    _fill_road_features(obs, road, ego_s, ego_lat, ego_hdg, float(raw.road_grade))
+    # C++20 raw.road_grade 为角度制（度），转为坡度 tan 值与 Snapshot 路径逐位对齐
+    raw_grade_tan = math.tan(math.radians(float(raw.road_grade)))
+    _fill_road_features(obs, road, ego_s, ego_lat, ego_hdg, raw_grade_tan)
     _init_neighbor_slots(obs)
 
     best_front = [FRONT_RANGE_M + 1.0, FRONT_RANGE_M + 1.0, FRONT_RANGE_M + 1.0]

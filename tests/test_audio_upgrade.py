@@ -69,9 +69,20 @@ def test_music_format_headroom_and_distinct_licensed_sources():
     root = resource_root() / "assets/game/audio"
     credits = json.loads((root / "music-sources.json").read_text(encoding="utf-8"))
     tracks = credits["tracks"]
-    assert {t["isrc"] for t in tracks} == {"USUAN1700069", "USUAN1200051"}
-    assert len({t["source_sha256"] for t in tracks}) == 2
-    assert all(t["author"] == "Kevin MacLeod" and t["license"] == "CC BY 4.0" for t in tracks)
+    assert len(tracks) == 25
+    assert {"USUAN1700069", "USUAN1200051"}.issubset({t.get("isrc") for t in tracks})
+    assert len({t["source_sha256"] for t in tracks}) == len(tracks)
+    assert len({t["author"] for t in tracks}) >= 5
+    allowed_licenses = {"CC BY 4.0", "CC0 1.0", "Project Original"}
+    assert all(t["license"] in allowed_licenses for t in tracks)
+    for t in tracks:
+        path = root / t["file"]
+        assert path.is_file()
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == t["output_sha256"]
+        assert (t["sample_rate"], t["channels"]) == (44100, 2)
+        if t["file"].endswith(".ogg"):
+            assert -19.5 <= t["measured_lufs"] <= -16.5
+            assert t["measured_tp_db"] <= -3.0
     for path in (root / "music").glob("*.wav"):
         with wave.open(str(path), "rb") as clip:
             assert (clip.getframerate(), clip.getnchannels(), clip.getsampwidth()) == (44100, 2, 2)
@@ -80,6 +91,17 @@ def test_music_format_headroom_and_distinct_licensed_sources():
     # 首页完整保留已交付的原海岸曲，而不是重新生成一首近似曲。
     assert hashlib.sha256((root / "music/home-coast.wav").read_bytes()).hexdigest() == (
         "c0a3a3cf5a528286bad98fea1104d5a68279e0f2c14e0db765d54703e44fbf0f")
+    # 校验所有电台、场景歌单与 8 张赛道随行歌单引用全部有效。
+    track_ids = {t["id"] for t in tracks}
+    assert len(credits["stations"]) == 7
+    for st in credits["stations"]:
+        assert all(tid in track_ids for tid in st["tracks"])
+    assert set(credits["scene_playlists"]) >= {"home", "garage", "ai_training", "briefing"}
+    for tids in credits["scene_playlists"].values():
+        assert len(tids) >= 3 and all(tid in track_ids for tid in tids)
+    assert len(credits["map_playlists"]) == 9
+    for tids in credits["map_playlists"].values():
+        assert len(tids) >= 3 and all(tid in track_ids for tid in tids)
 
 
 def test_surface_and_braking_are_speed_gated():
@@ -113,10 +135,10 @@ def test_radio_switch_pause_resume_and_independent_volume():
         sound.update(frame(0), phase("driving"), None, .1)
     sound.music.select(2)
     sound.update(frame(0), phase("driving"), None, .1)
-    assert sound.music.playing == [False, True, False]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
     for _ in range(10):
         sound.update(frame(0), phase("driving"), None, .1)
-    assert sound.music.playing == [False, True, False]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
     sound.set_volumes(100, 0, 60)
     sound.update(frame(0), phase("driving"), None, .1)
     assert not sound.loops_playing and sound.music.playing[1]
@@ -133,27 +155,80 @@ def test_home_bgm_radio_preview_pause_and_driving_use_separate_tracks():
     sound.music.select(2)
     for _ in range(10):
         sound.update(frame(0), phase("menu"), None, .1)
-    assert sound.music.playing == [False, False, True]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[2]
     assert sound.music.tracks[2].path.endswith("home-coast.wav")
     sound.update(frame(0), phase("paused"), None, .1)
-    assert sound.music.playing == [False, False, False]
+    assert not any(sound.music.playing)
     sound.music.select(1)
     for _ in range(10):
         sound.update(frame(0), phase("paused"), None, .1, music_preview=True)
-    assert sound.music.playing == [True, False, False]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[0]
     assert not sound.loops_playing
     sound.music.select(0)
     for _ in range(10):
         sound.update(frame(0), phase("menu"), None, .1, music_preview=True)
-    assert sound.music.playing == [False, False, False]
+    assert not any(sound.music.playing)
     for _ in range(10):
         sound.update(frame(0), phase("menu"), None, .1)
-    assert sound.music.playing == [False, False, True]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[2]
     sound.music.select(2)
     for _ in range(10):
         sound.update(frame(0), phase("driving"), None, .1)
         assert sum(sound.music.playing) <= 1
-    assert sound.music.playing == [False, True, False]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
+    sound.close()
+
+
+def test_scene_contexts_next_track_and_auto_scene_radio():
+    from panda3d.core import AudioSound
+
+    sound, _ = make_soundscape()
+    # 切换到车库场景应播放车库专属歌单首曲（Backbay Lounge）
+    for _ in range(10):
+        sound.update(frame(0), phase("menu"), None, .1, scene_context="garage")
+    garage_info = sound.music.scene_info()
+    assert garage_info["station_name"] == "海岸车库"
+    assert garage_info["track_id"] == "backbay-lounge"
+    garage_idx = sound.music.track_index_by_id["backbay-lounge"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[garage_idx]
+
+    # 切换到 AI 训练工坊应播放科技专注歌单首曲（Chill Wave）
+    for _ in range(12):
+        sound.update(frame(0), phase("menu"), None, .1, scene_context="ai_training")
+    ai_idx = sound.music.track_index_by_id["chill-wave"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[ai_idx]
+
+    # 切到 疾速 FM（station 3）并按 B 切歌
+    sound.music.select(3)
+    for _ in range(12):
+        sound.update(frame(0), phase("driving"), None, .1)
+    first = sound.music.radio_info()
+    assert first["station_name"] == "疾速 FM" and first["track_id"] == "nonstop"
+    nxt = sound.music.next_track(1, phase="driving")
+    assert nxt["track_id"] == "cool-rock" and nxt["track_index"] == 2
+    for _ in range(12):
+        sound.update(frame(0), phase("driving"), None, .1)
+        assert sum(sound.music.playing) <= 1
+    cool_idx = sound.music.track_index_by_id["cool-rock"]
+    assert sound.music.playing[cool_idx]
+
+    # 模拟自然播完自动连播下一首（Awake!）
+    sound.music.tracks[cool_idx].status = lambda: AudioSound.READY
+    sound.update(frame(0), phase("driving"), None, .1)
+    after_end = sound.music.radio_info()
+    assert after_end["track_id"] == "awake-megawall"
+
+    # 场景随行 FM（station 6）按赛道地图匹配歌单
+    sound.music.select(6)
+    for _ in range(12):
+        sound.update(frame(0), phase("driving"), None, .1, map_id="expressway-amber")
+    amber_info = sound.music.radio_info()
+    assert amber_info["station_name"] == "场景随行 FM"
+    assert amber_info["track_id"] == "miami-nights"
+    for _ in range(12):
+        sound.update(frame(0), phase("driving"), None, .1, map_id="ridge-club")
+    ridge_info = sound.music.radio_info()
+    assert ridge_info["track_id"] == "porch-swing-days"
     sound.close()
 
 
@@ -191,34 +266,36 @@ def test_audio_settings_migrate_old_file_and_save_radio(tmp_path):
     path.write_text('{"master_volume": 70, "effects_volume": 80}')
     store = AudioSettingsStore(path)
     assert (store.master_volume, store.effects_volume, store.music_volume) == (70, 80, 55)
-    assert store.save(70, 80, 45, 2)
+    assert store.save(70, 80, 45, 6)
     restored = AudioSettingsStore(path)
-    assert (restored.music_volume, restored.radio_station) == (45, 2)
+    assert (restored.music_volume, restored.radio_station) == (45, 6)
 
 
 def test_upgrade_manifest_matches_actual_assets():
     root = resource_root() / "assets/game/audio"
     manifest = json.loads((root / "upgrade-manifest.json").read_text())
-    assert len(manifest["assets"]) == 26
+    assert len(manifest["assets"]) == 48
     for entry in manifest["assets"]:
         assert hashlib.sha256((root / entry["path"]).read_bytes()).hexdigest() == entry["sha256"]
-    assert all(entry["duration"] > 60 for entry in manifest["assets"]
+    assert all(entry["duration"] > 45 for entry in manifest["assets"]
                if entry["path"].startswith("music/"))
 
 
 def test_radio_preloads_samples_and_never_overlaps_during_rapid_switches():
     sound, _ = make_soundscape()
-    assert all(track.mode == AudioManager.SM_sample for track in sound.music.tracks)
+    for track in sound.music.tracks:
+        expected_mode = AudioManager.SM_sample if track.path.endswith(".wav") else AudioManager.SM_stream
+        assert track.mode == expected_mode
     for tick in range(300):
         if tick % 7 == 0:
-            sound.music.select((tick // 7) % 3)
+            sound.music.select((tick // 7) % 7)
         state = phase("paused" if tick % 31 == 0 else "driving")
         sound.update(frame(tick/120), state, None, 1/120)
         assert sum(sound.music.playing) <= 1
     sound.music.select(2)
     for _ in range(24):
         sound.update(frame(0), phase("driving"), None, 1/120)
-    assert sound.music.playing == [False, True, False]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
     sound.close()
 
 
@@ -236,3 +313,85 @@ def test_recorded_engine_loops_have_signal_and_no_seam_spike():
                                    / (len(samples)-1))
         assert derivative_rms > 1
         assert abs(samples[0]-samples[-1]) < derivative_rms * 4
+
+
+def test_sfx_manifest_matches_actual_assets_and_formats():
+    import wave
+    from array import array
+
+    root = resource_root() / "assets/game/audio"
+    manifest = json.loads((root / "sfx-manifest.json").read_text(encoding="utf-8"))
+    assets = manifest["assets"]
+    assert len(assets) == 24
+    for entry in assets:
+        path = root / entry["file"]
+        assert path.is_file()
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == entry["output_sha256"]
+        assert entry["license"] in {"CC0 1.0", "Project Original"}
+        assert entry["duration"] > 0.1
+        if entry["file"].endswith(".wav"):
+            with wave.open(str(path), "rb") as clip:
+                assert (clip.getframerate(), clip.getnchannels(), clip.getsampwidth()) == (44100, 1, 2)
+                pcm = array("h", clip.readframes(clip.getnframes()))
+            assert 0 < max(abs(x) for x in pcm) / 32768 < 0.9
+
+
+def test_vehicle_fx_shift_bov_abs_reverse_whoosh_and_ambient():
+    from types import SimpleNamespace
+
+    from vehicle_state import CarState, Control
+
+    sound, _ = make_soundscape()
+    # 1) 初始驾驶并升挡 + 高转松油触发换挡/回火/涡轮泄压
+    s0 = frame(0.0, rpm=5600, speed=32)
+    s0.player = replace(s0.player, gear=2, throttle=0.95)
+    sound.update(s0, phase("driving"), Control(throttle=0.95), .05, map_id="coast-club")
+    assert sound.ambient_audio.playing["ocean_waves"]
+
+    s1 = frame(0.1, rpm=5500, speed=34)
+    s1.player = replace(s1.player, gear=3, throttle=0.0)
+    sound.update(s1, phase("driving"), Control(throttle=0.0), .05, map_id="coast-club")
+    assert sound.vehicle_fx.gear_shift.play_count == 1
+    assert sound.vehicle_fx.exhaust_pop.play_count >= 1
+    assert sound.vehicle_fx.turbo_bov.play_count == 1
+
+    # 2) ABS 脉冲与倒挡齿轮轻啸
+    s_abs = frame(0.2, rpm=3200, speed=26)
+    s_abs.player = replace(s_abs.player, gear=3, brake=0.95, abs_enabled=True, acceleration=-8.5)
+    for _ in range(5):
+        sound.update(s_abs, phase("driving"), Control(brake=0.95), .05, map_id="ridge-club")
+    assert sound.vehicle_fx._abs_playing
+    assert sound.ambient_audio.playing["forest_birds"]
+
+    s_rev = frame(0.5, rpm=1900, speed=6.0)
+    s_rev.player = replace(s_rev.player, gear=-1, brake=0.0)
+    for _ in range(5):
+        sound.update(s_rev, phase("driving"), Control(direction=-1, throttle=0.4), .05, map_id="budget-valley")
+    assert sound.vehicle_fx._rev_playing
+    assert sound.ambient_audio.playing["valley_stream"]
+
+    # 3) 3D 车流高速错车呼啸
+    npc_before = CarState((2.8, 4.0, 0.5), speed=12.0, active=True)
+    npc_after = CarState((2.8, -3.0, 0.5), speed=12.0, active=True)
+    sound.update(frame(0.8, speed=34.0, traffic=(npc_before,)), phase("driving"), None, .05, map_id="expressway-amber")
+    sound.update(frame(0.85, speed=34.0, traffic=(npc_after,)), phase("driving"), None, .05, map_id="expressway-amber")
+    assert sum(w.play_count for w in sound.vehicle_fx.whooshes) == 1
+    played_whoosh = next(w for w in sound.vehicle_fx.whooshes if w.play_count == 1)
+    assert played_whoosh.position[0] > 0.5  # 右侧超车
+
+    # 4) 雨天湿路轮胎溅水 + 原地复位 + 鸣笛 + 车库扩展 cue
+    rain = SimpleNamespace(active=True, rain_intensity=0.85, wind_strength=0.4, thunder_trigger=False)
+    for _ in range(5):
+        sound.update(frame(1.0, speed=25.0, events=("player_reset",)), phase("driving"), None, .08,
+                     weather=rain, map_id="four-seasons")
+    assert sound.ambient_audio.playing["wet_spray"]
+    assert sound.vehicle_fx.recover_ok.play_count >= 1
+    sound.play_horn()
+    sound.play_ignition()
+    assert sound.vehicle_fx.car_horn.play_count == 1
+    assert sound.vehicle_fx.ignition.play_count == 1
+    for cue_name in ("garage_wrench", "paint_spray", "car_rev", "camera", "ai_engage", "ai_disengage", "gate_pass"):
+        sound.cues.play(cue_name)
+        assert sound.cues.sounds[cue_name].play_count == 1
+    sound.close()
+

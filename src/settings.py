@@ -2,6 +2,7 @@
 
 import json
 
+from audio.music import STATIONS
 from driving_modes import DrivingMode
 from paths import user_data
 from skins import PLAYER_VEHICLES, SKINS
@@ -162,7 +163,7 @@ class AudioSettingsStore:
             self.notice = "声音设置超出范围，已限制到 0–100%"
         music = data.get("music_volume", 55)
         station = data.get("radio_station", 1)
-        if type(music) is int and type(station) is int and 0 <= station <= 2:
+        if type(music) is int and type(station) is int and 0 <= station < len(STATIONS):
             self.music_volume = max(0, min(100, music))
             self.radio_station = station
         else:
@@ -198,7 +199,7 @@ class AudioSettingsStore:
         if mute_unfocused is not None:
             self.mute_unfocused = bool(mute_unfocused)
         if radio_station is not None:
-            if radio_station not in (0, 1, 2):
+            if not isinstance(radio_station, int) or isinstance(radio_station, bool) or not (0 <= radio_station < len(STATIONS)):
                 raise ValueError("Unknown radio station")
             self.radio_station = radio_station
         try:

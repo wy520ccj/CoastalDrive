@@ -13,7 +13,9 @@ class FSocket;
 struct FStreamableHandle;
 class FInternetAddr;
 class SWidget;
+class UExponentialHeightFogComponent;
 class UHierarchicalInstancedStaticMeshComponent;
+class UInstancedStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
 class UMaterialParameterCollection;
@@ -21,11 +23,13 @@ class UMaterialParameterCollectionInstance;
 class UPointLightComponent;
 class USceneCaptureComponent2D;
 class USceneComponent;
+class USkyAtmosphereComponent;
 class USkyLightComponent;
 class USpotLightComponent;
 class UStaticMesh;
 class UStaticMeshComponent;
 class UTextureRenderTarget2D;
+class UVolumetricCloudComponent;
 
 enum EVehicleLamp : uint8
 {
@@ -272,9 +276,10 @@ struct FAiDriverItem
 {
     FString DriverId;
     FString Name;
+    FString ParentId;
     int32 Generation = 1;
     FString Algo = TEXT("ppo");
-    int32 HiddenDim = 64;
+    int32 HiddenDim = 96;
     FString ScenarioId = TEXT("expressway-amber");
     FString SurfaceId = TEXT("dry");
     int32 TotalSteps = 0;
@@ -283,16 +288,133 @@ struct FAiDriverItem
     int32 BestCollisions = 0;
     FString LicenseTier = TEXT("未考");
     double LicenseScore = 0.0;
+    int32 GpRaces = 0;
+    int32 GpWins = 0;
+    TArray<FString> StyleTags;
+    int32 ChallengeClearedCount = 0;
+};
+
+struct FAiChallengeItem
+{
+    FString Id;
+    int32 Order = 1;
+    FString Title;
+    FString ShortTitle;
+    FString Subtitle;
+    FString ScenarioId;
+    FString SurfaceId = TEXT("dry");
+    int32 Traffic = 0;
+    double TargetDistanceM = 400.0;
+    double MaxSeconds = 16.0;
+    double MinSpeedKmh = 0.0;
+    int32 MinOvertakes = 0;
+    FString DefaultInitMode = TEXT("continue");
+    FString RecommendedStyle = TEXT("balanced");
+    bool bBeatRule = false;
+    bool bCleared = false;
+};
+
+struct FAiFleetCarState
+{
+    int32 SlotId = 0;
+    FVector WorldPosCm = FVector::ZeroVector;
+    FRotator Rot = FRotator::ZeroRotator;
+    double SpeedMps = 0.0;
+    double SteerDeg = 0.0;
+    int32 Role = 0; // 0=候选存活(青), 1=领跑(金), 2=撞毁(红), 3=上代参考(银), 4=锦标赛实体车
+    int32 SkinIdx = 0;
+    FString Label;
+};
+
+struct FAiGateMarker
+{
+    int32 Kind = 0; // 0=历史纪录光门, 1=课题终点龙门
+    FVector WorldPosCm = FVector::ZeroVector;
+    double YawDeg = 0.0;
+    double DistM = 0.0;
+    FString Label;
+};
+
+struct FAiEvoHudState
+{
+    bool bActive = false;
+    int32 Generation = 1;
+    int32 Alive = 0;
+    int32 Total = 12;
+    double LeadM = 0.0;
+    double RecordM = 0.0;
+    double DeltaM = 0.0;
+    double TargetM = 400.0;
+    double SpeedMult = 2.0;
+    bool bPaused = false;
+    FString ChallengeId;
+    FString ChallengeTitle;
+    bool bChallengeCleared = false;
+    FString Banner;
+    int32 TotalSteps = 0;
+    int32 SolverIssues = 0;
+    double RecvSec = -10.0;
+};
+
+struct FAiGpStandingRow
+{
+    int32 Rank = 1;
+    FString Name;
+    int32 SkinIdx = 0;
+    double DistanceM = 0.0;
+    double GapM = 0.0;
+    double SpeedKmh = 0.0;
+    int32 Collisions = 0;
+    int32 Overtakes = 0;
+    bool bFinished = false;
+    bool bFocused = false;
+};
+
+struct FAiRaceHudState
+{
+    bool bActive = false;
+    bool bFinished = false;
+    double ElapsedS = 0.0;
+    double TargetM = 900.0;
+    FString ScenarioName;
+    FString FocusLabel;
+    bool bAutoDirector = true;
+    FString Banner;
+    int32 SolverIssues = 0;
+    TArray<FAiGpStandingRow> Standings;
+    double RecvSec = -10.0;
+};
+
+struct FAiCoachHudState
+{
+    bool bActive = false;
+    int32 CmdCode = 0;
+    bool bInplaceTeaching = false;
+    int32 BufferedFrames = 0;
+    FString Intent;
+    double RecvSec = -10.0;
 };
 
 struct FAiLicenseItem
 {
     FString Label;
+    FString ScenarioId;
+    FString SurfaceId;
+    int32 Traffic = 0;
     double Score = 0.0;
     double DistanceM = 0.0;
     double SpeedKmh = 0.0;
     int32 Collisions = 0;
     bool bPassed = false;
+};
+
+struct FAiScenarioRecord
+{
+    double BestDistanceM = -1.0;
+    double BestSpeedKmh = -1.0;
+    int32 BestCollisions = 0;
+    double BestSafetyPct = -1.0;
+    int32 BestOvertakes = 0;
 };
 
 struct FAiXrayState
@@ -311,6 +433,53 @@ struct FAiXrayState
     int32 DaggerFrames = 0;
     FString Label;
     FString ScenarioName;
+    double RecvSec = -10.0;
+};
+
+struct FAiGhostCompareState
+{
+    bool bActive = false;
+    float DeltaM = 0.0f;
+    int32 EndedFlag = 0; // 0=行驶中, 1=已完赛, 2=已碰撞
+    float EndedDistM = 0.0f;
+    int32 DemoFrames = 0;
+    FString Label;
+    double RecvSec = -10.0;
+};
+
+struct FAdsHudState
+{
+    bool bActive = false;
+    FString AgentName;
+    FString Behavior;
+    FString SensorMode;
+    float MinTtc = 99.0f;
+    float LatJerk = 0.0f;
+    double RecvSec = -10.0;
+};
+
+struct FDynamicWeatherState
+{
+    bool bActive = false;
+    float SeasonPhase = 0.0f;      // 0=春, 1=夏, 2=秋, 3=冬
+    float RainIntensity = 0.0f;    // 0..1
+    float StormIntensity = 0.0f;   // 0..1
+    float SnowCoverage = 0.0f;     // 0..1
+    float WindStrength = 0.2f;     // 0..1
+    float LeafRate = 0.0f;         // 0..1
+    int32 LeafKind = 0;            // 0=春樱, 1=夏叶, 2=秋枫, 3=冬雪
+    float RoadWetness = 0.06f;     // 0..1
+    float SunPitch = -35.0f;
+    float SunYaw = -124.0f;
+    float SunTemp = 5950.0f;
+    float SunIntensity = 4300.0f;
+    float SunGlow = 0.22f;
+    float LightningFlash = 0.0f;   // 0..1
+    float LightningAzimuth = 0.0f; // deg
+    int32 LightningSeq = 0;
+    int32 ChapterIndex = 0;
+    float AsphaltMu = 1.0f;
+    FString Label;
 };
 
 UCLASS()
@@ -367,14 +536,24 @@ public:
     bool bAiDemoRecording = false;
     bool bAiDaggerCapturing = false;
     FString AiStatusLabel = TEXT("");
+    int32 AiDemoBufferedFrames = 0;
+    FString AiGhostLabel;
     FString AiTrainingStatus;
+    FString AiTrainingPhaseLabel;
     FString AiTrainingResult;
+    FString AiLastFailureSpot;
+    FString AiGhostOpponent = TEXT("auto");
+    FString AiLicenseTierNote;
+    bool bHasAiWeakestExam = false;
+    FAiLicenseItem AiWeakestExamItem;
     FString AiTrainingScenarioId = TEXT("expressway-amber");
     FString AiTrainingScenarioName = TEXT("暮金红岩弯坡高速");
     FString AiTrainingSurfaceId = TEXT("dry");
     FString AiTrainingSurfaceName = TEXT("干爽沥青");
+    FString AiHistoryScenarioId = TEXT("expressway-amber");
+    FString AiHistorySurfaceId = TEXT("dry");
     FString AiTrainingAlgo = TEXT("ppo");
-    int32 AiTrainingHiddenDim = 64;
+    int32 AiTrainingHiddenDim = 96;
     FString AiTrainingInitMode = TEXT("continue");
     bool bAiTrainingCurriculum = false;
     int32 AiTrainingCurriculumStage = 0;
@@ -387,14 +566,27 @@ public:
     double AiTrainingLicenseScore = 0.0;
     int32 AiTrainingElapsed = 0;
     int32 AiTrainingDuration = 0;
+    int32 AiTrainingPreferredDuration = 60;
     int32 AiTrainingUpdates = 0;
     int32 AiTrainingTotalSteps = 0;
     int32 AiTrainingStepsPerSec = 0;
     int32 AiTrainingCollisions = 0;
     int32 AiTrainingOvertakes = 0;
-    int32 AiTrainingTrafficCount = 0;
+    int32 AiTrainingTrafficCount = 6;
+    int32 AiTrainingRate = 1;
+    int32 AiTrainingExplore = 1;
+    bool bAiTrainingUseDemos = false;
+    FString AiTrainingRewardPreset = TEXT("balanced");
+    float AiTrainingRewardWeights[5] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    bool bAiTrainingStateSynced = false;
     int32 AiTrainingDemoCount = 0;
     int32 AiTrainingDaggerCount = 0;
+    TMap<FString, int32> AiScenarioDemoCounts;
+    int32 GetUsableDemoCountForScenario(const FString& ScenarioId) const
+    {
+        if (const int32* Found = AiScenarioDemoCounts.Find(ScenarioId)) return *Found;
+        return AiTrainingDemoCount + AiTrainingDaggerCount;
+    }
     bool bAiTrainingTrial = false;
     double AiTrainingBaselineM = -1.0;
     double AiTrainingBestM = -1.0;
@@ -405,6 +597,7 @@ public:
     TArray<float> AiTrainingSpeedPoints;
     TArray<float> AiTrainingSafetyPoints;
     TArray<float> AiTrainingRewardPoints;
+    TArray<bool> AiTrainingPointAccepted;
     int32 AiFailCollision = 0;
     int32 AiFailOffroad = 0;
     int32 AiFailStalled = 0;
@@ -413,16 +606,53 @@ public:
     int32 AiRadar[5] = { 0, 0, 0, 0, 0 };
     TArray<FAiDriverItem> AiRoster;
     TArray<FAiLicenseItem> AiLicenseItems;
+    TMap<FString, FAiScenarioRecord> AiScenarioRecords;
+    const FAiScenarioRecord* FindAiScenarioRecord(const FString& ScenarioId, const FString& SurfaceId) const
+    {
+        return AiScenarioRecords.Find(FString::Printf(TEXT("%s/%s"), *ScenarioId, *SurfaceId));
+    }
     FAiXrayState AiXray;
+    FAiGhostCompareState AiGhostCompare;
+    FAdsHudState AdsHud;
+    FDynamicWeatherState WeatherState;
+    TArray<FAiChallengeItem> AiChallenges;
+    TArray<FString> AiDriverStyleTags;
+    int32 AiChallengeClearedCount = 0;
+    int32 AiChallengeTotalCount = 6;
+    int32 AiDriverGpRaces = 0;
+    int32 AiDriverGpWins = 0;
+    int32 AiDriverGpPodiums = 0;
+    FString AiArenaMode = TEXT("normal");
+    int32 AiCoachCmd = 0;
+    bool bAiInplaceTeaching = false;
+    FAiEvoHudState AiEvoHud;
+    FAiRaceHudState AiRaceHud;
+    FAiCoachHudState AiCoachHud;
+    bool IsDynamicWeatherActive() const { return WeatherState.bActive || ActiveMapId == TEXT("four-seasons"); }
+    void CycleDynamicWeatherChapter();
+    int32 HeadlightMode = 0;       // 0=自动, 1=常亮, 2=关闭
+    bool bHeadlightsLit = false;   // 当前车灯实际亮起状态
+    void CycleHeadlightMode();
+    FString GetHeadlightStatusLabel() const;
+    bool IsAiXrayFresh() const;
+    bool IsAiGhostCompareFresh() const;
+    bool IsAiEvoFresh() const;
+    bool IsAiRaceFresh() const;
+    bool IsAiCoachFresh() const;
     bool IsAiTrainingBusy() const { return AiTrainingStatus == TEXT("running") || AiTrainingStatus == TEXT("stopping"); }
     void OpenAiTraining();
-    void LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId);
+    void LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount);
     void LaunchAiDemoRecord(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount);
+    void LaunchAiLiveEvolution(const FString& ChallengeId, const FString& ScenarioId, const FString& SurfaceId,
+        const FString& StylePreset, const FString& InitMode, int32 TrafficCount);
+    void LaunchAiGrandPrix(const FString& ScenarioId, const FString& SurfaceId);
+    void LaunchAiRival1v1(const FString& ScenarioId, const FString& SurfaceId);
     FString MapIdForAiScenario(const FString& ScenarioId) const;
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;
     bool bShowHudInShot = false;
+    int32 UiShotTab = -1;
     double ShotStation = -1.0;
 
     // 视图模型
@@ -484,6 +714,13 @@ public:
     int32 UiVolume = 100;
     int32 RadioStation = 1;
     FString RadioName = TEXT("海岸 FM · Bossa Antigua");
+    FString RadioStationName = TEXT("海岸 FM");
+    FString RadioTrackTitle = TEXT("Bossa Antigua");
+    FString RadioTrackAuthor = TEXT("Kevin MacLeod");
+    FString RadioTrackPos = TEXT("1/4");
+    FString RadioTagline = TEXT("阳光海风 · Bossa Nova 与热带律动");
+    FString SceneMusicLabel = TEXT("海岸主页 · Home Coast");
+    FString LastSyncedMusicContext;
     bool bAudioMuted = false;
 
     // 本机实时画面设置
@@ -501,7 +738,7 @@ public:
     FString ActiveMapName = TEXT("沿海冲刺");
     FString ActiveMapTheme = TEXT("午后晴海悬崖");
     FString SelectedMapId = TEXT("coast-club");
-    FString SelectedEndlessMapId = TEXT("expressway-morning");
+    FString SelectedEndlessMapId = TEXT("four-seasons");
     FString TrafficDensity = TEXT("normal"); // "light" | "normal" | "busy"
     bool bEndlessChallenge = false;
     double EndlessDistanceM = 0.0;
@@ -705,6 +942,16 @@ private:
     UPROPERTY()
     TObjectPtr<USpotLightComponent> HeadRoadLight;
 
+    UPROPERTY()
+    TObjectPtr<USpotLightComponent> HeadRoadLightRight;
+
+    UPROPERTY()
+    TObjectPtr<USpotLightComponent> HeadRoadFillLight;
+
+    bool bAppliedHeadlightVisible = false;
+    bool bAppliedHeadlightStorm = false;
+    float AppliedHeadlightGain = -1.0f;
+
     FVehicleLampRig PlayerLamps;
     TMap<FString, FVehicleVisualAsset> VehicleCatalog;
     FString LoadedCarId;
@@ -739,9 +986,87 @@ private:
     TObjectPtr<UMaterialInterface> AtmospherePostProcessMat;
 
     UPROPERTY()
+    TObjectPtr<UMaterialInterface> FourSeasonsPostProcessMat;
+
+    UPROPERTY()
+    TObjectPtr<UStaticMesh> FourSeasonsLeafMesh;
+
+    UPROPERTY()
+    TObjectPtr<UStaticMesh> FourSeasonsRainMesh;
+
+    UPROPERTY()
+    TObjectPtr<UStaticMesh> FourSeasonsBoltMesh;
+
+    UPROPERTY()
+    TObjectPtr<UStaticMesh> FourSeasonsSprayMesh;
+
+    UPROPERTY()
     TObjectPtr<ADirectionalLight> ActiveSunLight;
 
+    TWeakObjectPtr<USkyAtmosphereComponent> ActiveSkyAtmosphere;
+    TWeakObjectPtr<UExponentialHeightFogComponent> ActiveHeightFog;
+    TWeakObjectPtr<UVolumetricCloudComponent> ActiveVolumetricCloud;
+
     TArray<TPair<TWeakObjectPtr<USkyLightComponent>, float>> CalibratedSkyLights;
+
+    // 四季山海长廊 3D 落叶/花瓣/雪花、倾盆斜雨与多分支电弧闪电渲染池
+    struct FWeatherParticle
+    {
+        FVector LocalOffsetCm = FVector::ZeroVector;
+        FVector VelCm = FVector::ZeroVector;
+        FRotator Rot = FRotator::ZeroRotator;
+        FVector SpinDeg = FVector::ZeroVector;
+        float Phase = 0.0f;
+        float Scale = 1.0f;
+    };
+
+    UPROPERTY(Transient)
+    TObjectPtr<AActor> WeatherFxRoot;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInstancedStaticMeshComponent> WeatherLeafISM;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInstancedStaticMeshComponent> WeatherRainISM;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInstancedStaticMeshComponent> WeatherBoltISM;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInstancedStaticMeshComponent> WeatherSprayISM;
+
+    TArray<FWeatherParticle> LeafParticles;
+    TArray<FWeatherParticle> RainParticles;
+    TArray<FWeatherParticle> SprayParticles;
+    TArray<FTransform> LightningBoltTransforms;
+    TArray<FTransform> LeafXformScratch;
+    TArray<FTransform> RainXformScratch;
+    TArray<FTransform> BoltXformScratch;
+    TArray<FTransform> SprayXformScratch;
+    bool bWeatherLeafVisible = false;
+    bool bWeatherRainVisible = false;
+    bool bWeatherBoltVisible = false;
+    bool bWeatherSprayVisible = false;
+    int32 RenderedLightningSeq = 0;
+    float LastCloudStorm = -1.0f;
+    float LastSunRotPitch = 999.0f;
+    float LastSunRotYaw = 999.0f;
+    float LastSunAppliedIntensity = -1.0f;
+    float LastSunAppliedTemp = -1.0f;
+    float LastWeatherAppliedAtmoStorm = -1.0f;
+    float LastWeatherAppliedAtmoSunset = -1.0f;
+    float LastWeatherAppliedAtmoSnow = -1.0f;
+    float LastWeatherAppliedAtmoFlash = -1.0f;
+    float LastWeatherAppliedRoadWetness = -1.0f;
+    FLinearColor LastWeatherAppliedSunGlowCol = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+    FLinearColor LastWeatherAppliedPuddleTint = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+    double LastWeatherSkyRecaptureSec = -10.0;
+    float LastWeatherRecaptureStorm = -1.0f;
+    float LastWeatherRecapturePitch = 999.0f;
+    int32 RequestedWeatherChapter = -1;
+    bool bRequestedWeatherLightning = false;
+    bool bAppliedRequestedWeather = false;
+    float LastWeatherScalars[6] = { -1.f, -1.f, -1.f, -1.f, -1.f, -1.f };
 
     float ActiveRoadWetness = 0.60f;
     float ActiveSunGlowBase = 0.22f;
@@ -913,6 +1238,16 @@ private:
     TArray<FTrafficCarState> LatestTrafficStates;
     FTrafficCarActorSlot TrafficPool[MAX_TRAFFIC_CARS];
 
+    // 3D 同屏群车演化 / 6 车 AI 锦标赛 / 1v1 宿敌渲染池（最多 16 辆）
+    static constexpr int32 MAX_AI_FLEET_CARS = 16;
+    TArray<FAiFleetCarState> LatestAiFleetStates;
+    FTrafficCarActorSlot AiFleetPool[MAX_AI_FLEET_CARS];
+    double AiFleetRecvSec = -10.0;
+    TArray<FAiGateMarker> AiGateMarkers;
+    double AiGateMarkersRecvSec = -10.0;
+    TArray<FVector> AdsRefWorldPtsCm;
+    double AdsRefRecvSec = -10.0;
+
     double TrafficSnapshotReceivedSec = -1.0;
 
     // 只读最佳圈幽灵车渲染槽（无碰撞、零物理参与）
@@ -953,6 +1288,13 @@ private:
     double AdsObsRecvSec = -10.0;
     TArray<FAdsObstacleVisual> AdsPercBoxes;
     double AdsPercRecvSec = -10.0;
+    struct FAdsPredLine
+    {
+        bool bThreat = false;
+        TArray<FVector> WorldPtsCm;
+    };
+    TArray<FAdsPredLine> AdsPredLines;
+    double AdsPredRecvSec = -10.0;
 
     UPROPERTY(Transient)
     TObjectPtr<AActor> AdsDebugRoot;
@@ -977,6 +1319,8 @@ private:
 
     void ParseAdTrajPacket(const FString& Payload);
     void ParseAdObsPacket(const FString& Payload, bool bPerception);
+    void ParseAdPredPacket(const FString& Payload);
+    void ParseAdHudPacket(const FString& Payload);
     void UpdateAdsDebugVisuals();
     void TickOfflineCameraCapture(float DeltaSeconds);
 
@@ -1008,9 +1352,24 @@ private:
     bool PollHostPackets();
     void ParseStateJson(const FString& JsonText);
     void ParseAiXrayPacket(const FString& Payload);
-    int32 PendingAiAutoAction = 0; // 0=无, 2=自动试跑AI, 3=自动录制示范
+    void ParseAiGhostPacket(const FString& Payload);
+    void ParseAiFleetPacket(const FString& Payload);
+    void ParseAiMarkPacket(const FString& Payload);
+    void ParseAiEvoPacket(const FString& Payload);
+    void ParseAiRacePacket(const FString& Payload);
+    void ParseAiCoachPacket(const FString& Payload);
+    void ParseAdRefPacket(const FString& Payload);
+    void UpdateAiFleetVisuals(float DeltaSeconds);
+    void ParseWeatherPacket(const FString& Payload);
+    void EnsureWeatherFxActors();
+    void RebuildLightningBoltGeometry(float AzimuthDeg, int32 SeedSeq);
+    void UpdateDynamicWeatherVisuals(float DeltaSeconds);
+    int32 PendingAiAutoAction = 0; // 0=无, 2=试跑AI, 3=录制示范, 4=3D群车演化, 5=6车AI锦标赛, 6=1v1宿敌
     FString PendingAiScenarioId;
     FString PendingAiSurfaceId;
+    FString PendingAiChallengeId;
+    FString PendingAiStylePreset;
+    FString PendingAiInitMode;
     int32 PendingAiTraffic = 6;
     void UpdateCamera(float DeltaSeconds);
     void ApplyPendingCameraCut();

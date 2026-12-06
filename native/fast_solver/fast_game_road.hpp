@@ -80,6 +80,13 @@ public:
     }
 
     GameRoadKind kind() const { return kind_; }
+    int seed() const { return seed_; }
+    void set_seed(int new_seed) {
+        if (seed_ != new_seed) {
+            seed_ = new_seed;
+            reset_hints();
+        }
+    }
     double asphalt_half_width() const { return asphalt_half_; }
     double shoulder_half_width() const { return shoulder_half_; }
     double rail_half_width() const { return rail_half_; }

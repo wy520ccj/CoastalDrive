@@ -1,0 +1,427 @@
+"""四季山海长廊（four-seasons）动态天时与气象导演。
+
+以平滑循环的时间/里程状态机驱动春夏秋冬无缝融洽切换：
+  0: 春 · 樱风初晴（樱瓣与嫩叶飘舞、清澈春阳）
+  1: 夏 · 烈日艳阳（高悬烈日、浓翠林海与碧蓝远海）
+  2: 夏末 · 烈日夕阳（低角熔金晚霞、长影与炽热余晖）
+  3: 骤雨 · 电闪雷鸣（浓墨雷云、倾盆大雨、积水反光、闪电与滚雷、湿地附着降低）
+  4: 秋 · 落叶金风（漫天红枫金叶飘零、清冽秋阳）
+  5: 冬 · 霜雪山海（山脊与林冠覆雪、细雪纷飞、清寒冬阳）
+
+严格保持纯状态/数据职责，不依赖渲染、UI 或物理实现；
+物理层仅按权威输出读取 asphalt_mu，表现层与音频层同步消费 WeatherSnapshot。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+# 完整六章节四季轮回的基准跨度（里程与时间共同推进，单章节约 40–50 秒充分沉浸，完整四季+雷暴约 4.5 分钟）
+CYCLE_DISTANCE_M = 10800.0
+CYCLE_TIME_S = 540.0
+MENU_CYCLE_TIME_S = 300.0
+CHAPTER_HOLD_FRAC = 0.58  # 每个章节前 58% 稳定停留展现核心氛围，后 42% C1 平滑过渡至下一章节
+
+
+@dataclass(frozen=True)
+class WeatherChapter:
+    """单个天时章节的基准锚点参数（章节间以 C1 平滑余弦曲线插值）。"""
+
+    index: int
+    key: str
+    label: str
+    season_phase: float       # 0=春, 1=夏, 2=秋, 3=冬 (循环至 4=春)
+    sun_pitch: float          # 太阳俯仰角（负值向下照射，度）
+    sun_yaw: float            # 太阳方位角（度）
+    sun_temp: float           # 色温（K）
+    sun_intensity: float      # 直射强度（对齐 CoastSprint -4 EV 基准）
+    sun_glow: float           # 前向大气太阳光晕强度
+    rain_intensity: float     # 降雨强度 0..1
+    storm_intensity: float    # 雷暴乌云强度 0..1
+    snow_coverage: float      # 积雪/覆霜覆盖率 0..1
+    wind_strength: float      # 风力强度 0..1
+    leaf_rate: float          # 飘落物密度 0..1
+    leaf_kind: int            # 0=春樱嫩叶, 1=夏翠叶, 2=秋红枫金叶, 3=冬雪花
+    road_wetness: float       # 路面湿滑积水反光 0..1
+    asphalt_mu: float         # 物理轮胎干/湿/霜雪附着系数
+
+
+CHAPTERS: tuple[WeatherChapter, ...] = (
+    WeatherChapter(
+        index=0,
+        key="spring_blossom",
+        label="春 · 樱风初晴",
+        season_phase=0.00,
+        sun_pitch=-32.0,
+        sun_yaw=-126.0,
+        sun_temp=6100.0,
+        sun_intensity=4400.0,
+        sun_glow=0.22,
+        rain_intensity=0.0,
+        storm_intensity=0.0,
+        snow_coverage=0.0,
+        wind_strength=0.26,
+        leaf_rate=0.74,
+        leaf_kind=0,
+        road_wetness=0.05,
+        asphalt_mu=1.00,
+    ),
+    WeatherChapter(
+        index=1,
+        key="summer_blaze",
+        label="夏 · 烈日艳阳",
+        season_phase=0.95,
+        sun_pitch=-48.0,
+        sun_yaw=-114.0,
+        sun_temp=5650.0,
+        sun_intensity=4750.0,
+        sun_glow=0.26,
+        rain_intensity=0.0,
+        storm_intensity=0.0,
+        snow_coverage=0.0,
+        wind_strength=0.20,
+        leaf_rate=0.24,
+        leaf_kind=1,
+        road_wetness=0.02,
+        asphalt_mu=1.00,
+    ),
+    WeatherChapter(
+        index=2,
+        key="golden_sunset",
+        label="夏末 · 烈日夕阳",
+        season_phase=1.42,
+        sun_pitch=-6.8,
+        sun_yaw=-156.0,
+        sun_temp=3350.0,
+        sun_intensity=4850.0,
+        sun_glow=0.85,
+        rain_intensity=0.0,
+        storm_intensity=0.04,
+        snow_coverage=0.0,
+        wind_strength=0.34,
+        leaf_rate=0.46,
+        leaf_kind=2,
+        road_wetness=0.22,
+        asphalt_mu=0.98,
+    ),
+    WeatherChapter(
+        index=3,
+        key="thunderstorm",
+        label="骤雨 · 电闪雷鸣",
+        season_phase=1.72,
+        sun_pitch=-24.0,
+        sun_yaw=-118.0,
+        sun_temp=7200.0,
+        sun_intensity=380.0,
+        sun_glow=0.01,
+        rain_intensity=1.00,
+        storm_intensity=1.00,
+        snow_coverage=0.0,
+        wind_strength=0.92,
+        leaf_rate=0.56,
+        leaf_kind=2,
+        road_wetness=0.96,
+        asphalt_mu=0.74,
+    ),
+    WeatherChapter(
+        index=4,
+        key="autumn_leaves",
+        label="秋 · 落叶金风",
+        season_phase=1.96,
+        sun_pitch=-22.0,
+        sun_yaw=-132.0,
+        sun_temp=4450.0,
+        sun_intensity=4550.0,
+        sun_glow=0.32,
+        rain_intensity=0.0,
+        storm_intensity=0.0,
+        snow_coverage=0.0,
+        wind_strength=0.52,
+        leaf_rate=1.00,
+        leaf_kind=2,
+        road_wetness=0.10,
+        asphalt_mu=0.96,
+    ),
+    WeatherChapter(
+        index=5,
+        key="winter_snow",
+        label="冬 · 霜雪山海",
+        season_phase=3.00,
+        sun_pitch=-20.0,
+        sun_yaw=-136.0,
+        sun_temp=6950.0,
+        sun_intensity=3950.0,
+        sun_glow=0.20,
+        rain_intensity=0.0,
+        storm_intensity=0.06,
+        snow_coverage=0.94,
+        wind_strength=0.40,
+        leaf_rate=0.92,
+        leaf_kind=3,
+        road_wetness=0.28,
+        asphalt_mu=0.82,
+    ),
+)
+
+CHAPTER_COUNT = len(CHAPTERS)
+
+
+@dataclass(frozen=True)
+class WeatherSnapshot:
+    """供物理、音频与 UE5 渲染统一消费的动态天时快照。"""
+
+    active: bool
+    chapter_index: int
+    label: str
+    season_phase: float       # [0, 4)
+    rain_intensity: float     # [0, 1]
+    storm_intensity: float    # [0, 1]
+    snow_coverage: float      # [0, 1]
+    wind_strength: float      # [0, 1]
+    leaf_rate: float          # [0, 1]
+    leaf_kind: int            # 0..3
+    road_wetness: float       # [0, 1]
+    sun_pitch: float          # deg
+    sun_yaw: float            # deg
+    sun_temp: float           # K
+    sun_intensity: float      # lux-scale
+    sun_glow: float           # [0, 1]
+    lightning_flash: float    # [0, 1]
+    lightning_azimuth: float  # [-35, +35] deg relative to forward
+    lightning_seq: int        # monotonic strike id
+    asphalt_mu: float         # [0.65, 1.00]
+    thunder_trigger: bool = False
+    thunder_strength: float = 0.0
+
+
+def _smoothstep01(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def _lerp_season(a: float, b: float, t: float) -> float:
+    """循环平滑插值 [0, 4) 季节相位（确保冬 3.28 -> 春 0.05 向前过渡而非倒转）。"""
+    delta = (b - a) % 4.0
+    return (a + delta * t) % 4.0
+
+
+def _lerp_angle(a: float, b: float, t: float) -> float:
+    delta = ((b - a + 180.0) % 360.0) - 180.0
+    return a + delta * t
+
+
+class DynamicWeatherDirector:
+    """驱动四季山海长廊的连续动态季节、烈日夕阳、雷暴闪电与滚雷状态机。"""
+
+    def __init__(self, *, seed: int = 53) -> None:
+        self._seed = int(seed)
+        self._phase = 0.0                # 连续章节相位 [0, CHAPTER_COUNT)
+        self._target_phase: float | None = None
+        self._last_station_m: float | None = None
+        self._elapsed_s = 0.0
+
+        # 确定性伪随机状态，供闪电间隔、方位与雷声延迟使用
+        self._rng_state = (self._seed * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        self._lightning_cooldown = 1.6
+        self._lightning_age = 99.0
+        self._lightning_duration = 0.34
+        self._lightning_azimuth = 6.0
+        self._lightning_seq = 0
+        self._pending_thunder_s = -1.0
+        self._pending_thunder_strength = 0.0
+        self._current = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
+
+    def _next_rand01(self) -> float:
+        x = self._rng_state
+        x ^= (x >> 12) & ((1 << 64) - 1)
+        x ^= (x << 25) & ((1 << 64) - 1)
+        x ^= (x >> 27) & ((1 << 64) - 1)
+        self._rng_state = x
+        return float(((x * 2685821657736338717) & ((1 << 64) - 1)) >> 11) / float(1 << 53)
+
+    @property
+    def snapshot(self) -> WeatherSnapshot:
+        return self._current
+
+    def reset(self, *, chapter_index: int = 0) -> WeatherSnapshot:
+        self._phase = float(int(chapter_index) % CHAPTER_COUNT)
+        self._target_phase = None
+        self._last_station_m = None
+        self._lightning_cooldown = 1.2
+        self._lightning_age = 99.0
+        self._pending_thunder_s = -1.0
+        self._current = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
+        return self._current
+
+    def set_chapter(self, chapter_index: int, *, instant: bool = False) -> WeatherSnapshot:
+        """切换至指定天时章节（默认约 1.2 s 平滑过渡，instant=True 立即到位供截屏或测试）。"""
+        target = float(int(chapter_index) % CHAPTER_COUNT)
+        if instant:
+            self._phase = target
+            self._target_phase = None
+            # 若直接切入雷暴章节，迅速安排一次闪电便于即时看到电闪雷鸣
+            if int(chapter_index) % CHAPTER_COUNT == 3:
+                self._lightning_cooldown = 0.25
+        else:
+            self._target_phase = target
+        self._current = self._evaluate(lightning_flash=self._compute_flash(), thunder_trigger=False, thunder_strength=0.0)
+        return self._current
+
+    def cycle_next_chapter(self) -> WeatherSnapshot:
+        """玩家按 K 键平滑切换至下一天时章节（春->夏->夕阳->雷暴->秋->冬）。"""
+        base_idx = round(self._target_phase if self._target_phase is not None else self._phase) % CHAPTER_COUNT
+        return self.set_chapter((base_idx + 1) % CHAPTER_COUNT, instant=False)
+
+    def _compute_flash(self) -> float:
+        age = self._lightning_age
+        if age < 0.0 or age > self._lightning_duration:
+            return 0.0
+        # 真实闪电双脉冲回击（主闪 + 110ms 后次闪）
+        p1 = math.exp(-((age - 0.032) / 0.036) ** 2)
+        p2 = 0.78 * math.exp(-((age - 0.145) / 0.055) ** 2)
+        tail = 0.22 * max(0.0, 1.0 - age / self._lightning_duration)
+        return max(0.0, min(1.0, max(p1, p2) + tail * 0.25))
+
+    def trigger_lightning_now(self, *, azimuth_deg: float | None = None) -> WeatherSnapshot:
+        """立即触发一道闪电并排程滚雷（供雷暴章节自动演进或测试验证）。"""
+        self._lightning_seq += 1
+        self._lightning_age = 0.0
+        self._lightning_duration = 0.34 + 0.12 * self._next_rand01()
+        self._lightning_azimuth = (
+            float(azimuth_deg)
+            if azimuth_deg is not None
+            else -26.0 + 52.0 * self._next_rand01()
+        )
+        # 声速延迟 0.25..1.10 s 后滚雷炸响，距离越近雷声越强
+        delay = 0.25 + 0.85 * self._next_rand01()
+        self._pending_thunder_s = delay
+        self._pending_thunder_strength = max(0.55, min(1.0, 1.12 - delay * 0.42))
+        self._lightning_cooldown = 3.2 + 3.8 * self._next_rand01()
+        self._current = self._evaluate(lightning_flash=self._compute_flash(), thunder_trigger=False, thunder_strength=0.0)
+        return self._current
+
+    def update(self, dt: float, *, station_m: float = 0.0, driving: bool = True) -> WeatherSnapshot:
+        dt = max(0.0, min(0.25, float(dt)))
+        self._elapsed_s += dt
+
+        # 1) 推进四季/天时相位：驾驶期由里程 + 时间融合推进；手动按 K 切换时先平滑滑入目标章节
+        if self._target_phase is not None:
+            diff = (self._target_phase - self._phase) % float(CHAPTER_COUNT)
+            if diff > float(CHAPTER_COUNT) * 0.5:
+                diff -= float(CHAPTER_COUNT)
+            step = min(abs(diff), max(dt * 1.15, abs(diff) * (1.0 - math.exp(-dt * 3.8))))
+            if abs(diff) <= 0.008:
+                self._phase = self._target_phase
+                self._target_phase = None
+                if round(self._phase) % CHAPTER_COUNT == 3:
+                    self._lightning_cooldown = min(self._lightning_cooldown, 0.35)
+            else:
+                self._phase = (self._phase + math.copysign(step, diff)) % float(CHAPTER_COUNT)
+            self._last_station_m = float(station_m)
+        else:
+            delta_phase = 0.0
+            if driving:
+                ds = 0.0
+                if self._last_station_m is not None:
+                    raw_ds = float(station_m) - self._last_station_m
+                    if 0.0 < raw_ds < 250.0:
+                        ds = raw_ds
+                self._last_station_m = float(station_m)
+                delta_phase = float(CHAPTER_COUNT) * (ds / CYCLE_DISTANCE_M + dt / CYCLE_TIME_S)
+            else:
+                self._last_station_m = None
+                delta_phase = float(CHAPTER_COUNT) * (dt / MENU_CYCLE_TIME_S)
+            self._phase = (self._phase + delta_phase) % float(CHAPTER_COUNT)
+
+        # 2) 雷暴期电闪雷鸣调度
+        if self._lightning_age < 10.0:
+            self._lightning_age += dt
+
+        thunder_trigger = False
+        thunder_strength = 0.0
+        if self._pending_thunder_s >= 0.0:
+            self._pending_thunder_s -= dt
+            if self._pending_thunder_s <= 0.0:
+                self._pending_thunder_s = -1.0
+                thunder_trigger = True
+                thunder_strength = self._pending_thunder_strength
+
+        prelim = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
+        if prelim.storm_intensity >= 0.45:
+            self._lightning_cooldown -= dt * (0.65 + 0.70 * prelim.storm_intensity)
+            if self._lightning_cooldown <= 0.0:
+                self.trigger_lightning_now()
+        else:
+            self._lightning_cooldown = min(self._lightning_cooldown, 0.85)
+
+        flash = self._compute_flash()
+        self._current = self._evaluate(
+            lightning_flash=flash,
+            thunder_trigger=thunder_trigger,
+            thunder_strength=thunder_strength,
+        )
+        return self._current
+
+    def _evaluate(self, *, lightning_flash: float, thunder_trigger: bool, thunder_strength: float) -> WeatherSnapshot:
+        p = self._phase % float(CHAPTER_COUNT)
+        idx0 = math.floor(p) % CHAPTER_COUNT
+        idx1 = (idx0 + 1) % CHAPTER_COUNT
+        frac = p - math.floor(p)
+        # 在章节前段稳定停留充分沉浸，后段以 C1 余弦曲线平滑融洽过渡至下一章节
+        if frac <= CHAPTER_HOLD_FRAC:
+            blend = 0.0
+        else:
+            blend = _smoothstep01((frac - CHAPTER_HOLD_FRAC) / (1.0 - CHAPTER_HOLD_FRAC))
+
+        c0 = CHAPTERS[idx0]
+        c1 = CHAPTERS[idx1]
+        dominant = c0 if frac < (CHAPTER_HOLD_FRAC + 0.5 * (1.0 - CHAPTER_HOLD_FRAC)) else c1
+
+        # 细微阵风呼吸，让树叶与雨丝始终有自然律动
+        gust = 0.07 * math.sin(self._elapsed_s * 0.73) + 0.05 * math.sin(self._elapsed_s * 1.91 + 1.3)
+        wind = max(0.08, min(1.0, _lerp(c0.wind_strength, c1.wind_strength, blend) + gust))
+
+        return WeatherSnapshot(
+            active=True,
+            chapter_index=dominant.index,
+            label=dominant.label,
+            season_phase=_lerp_season(c0.season_phase, c1.season_phase, blend),
+            rain_intensity=_lerp(c0.rain_intensity, c1.rain_intensity, blend),
+            storm_intensity=_lerp(c0.storm_intensity, c1.storm_intensity, blend),
+            snow_coverage=_lerp(c0.snow_coverage, c1.snow_coverage, blend),
+            wind_strength=wind,
+            leaf_rate=_lerp(c0.leaf_rate, c1.leaf_rate, blend),
+            leaf_kind=dominant.leaf_kind,
+            road_wetness=_lerp(c0.road_wetness, c1.road_wetness, blend),
+            sun_pitch=_lerp(c0.sun_pitch, c1.sun_pitch, blend),
+            sun_yaw=_lerp_angle(c0.sun_yaw, c1.sun_yaw, blend),
+            sun_temp=_lerp(c0.sun_temp, c1.sun_temp, blend),
+            sun_intensity=_lerp(c0.sun_intensity, c1.sun_intensity, blend),
+            sun_glow=_lerp(c0.sun_glow, c1.sun_glow, blend),
+            lightning_flash=max(0.0, min(1.0, float(lightning_flash))),
+            lightning_azimuth=float(self._lightning_azimuth),
+            lightning_seq=int(self._lightning_seq),
+            asphalt_mu=max(0.65, min(1.0, _lerp(c0.asphalt_mu, c1.asphalt_mu, blend))),
+            thunder_trigger=bool(thunder_trigger),
+            thunder_strength=float(thunder_strength),
+        )
+
+
+def format_weather_packet(snap: WeatherSnapshot | None) -> bytes:
+    """将动态天时快照编码为单行 UDP `WEATHER` 数据包（末尾 UTF-8 标签）。"""
+    if snap is None or not snap.active:
+        return b"WEATHER 0 0 0 0 0 0.15 0 0 0.08 -30 -120 5800 4200 0.15 0 0 0 0 1.00 \n"
+    line = (
+        f"WEATHER 1 {snap.season_phase:.4f} {snap.rain_intensity:.4f} {snap.storm_intensity:.4f} "
+        f"{snap.snow_coverage:.4f} {snap.wind_strength:.4f} {snap.leaf_rate:.4f} {int(snap.leaf_kind)} "
+        f"{snap.road_wetness:.4f} {snap.sun_pitch:.3f} {snap.sun_yaw:.3f} {snap.sun_temp:.1f} "
+        f"{snap.sun_intensity:.1f} {snap.sun_glow:.4f} {snap.lightning_flash:.4f} "
+        f"{snap.lightning_azimuth:.2f} {int(snap.lightning_seq)} {int(snap.chapter_index)} "
+        f"{snap.asphalt_mu:.3f} {snap.label}\n"
+    )
+    return line.encode("utf-8")

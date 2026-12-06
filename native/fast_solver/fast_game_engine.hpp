@@ -10,6 +10,7 @@ static constexpr int kMaxGameImpacts = 4;
 static constexpr int kMaxStaticObstacles = 64;
 static constexpr int kMaxSurfaceZones = 16;
 static constexpr int kMaxActorTriggers = 16;
+static constexpr int kMaxCrossingActors = 8;
 
 struct GameStaticObstacle {
     double x, y;
@@ -36,6 +37,30 @@ struct GameActorTrigger {
     int action_kind;   // 0=hard_brake, 1=cut_in_ego_lane, 2=stall_hazard, 3=merge_center
     double action_param;
     double duration_s;
+};
+
+struct GameCrossingActor {
+    double s_station;       // 横穿道路弧长断面（m）
+    double d_start;         // 起始横向位置（m）
+    double d_end;           // 终点横向位置（m）
+    double trigger_ego_s;   // 自车到达该弧长时触发横穿
+    double cross_speed_mps; // 横穿速度（m/s）
+    double half_width;
+    double half_length;
+    double height;
+    int kind;               // 0=pedestrian, 1=cyclist, 2=cross_vehicle
+    int collidable;         // 1=参与真实 2D SAT 刚体碰撞
+};
+
+struct GameCrossingState {
+    int active;
+    int triggered;
+    int kind;
+    double x, y, z;
+    double vx, vy;
+    double heading_deg;
+    double s, d;
+    double half_width, half_length, height;
 };
 
 struct GameWorldConfig {
@@ -193,5 +218,35 @@ FAST_GAME_API int fast_game_set_actor_triggers(
     void* handle,
     const fast_solver::GameActorTrigger* items,
     int count);
+
+FAST_GAME_API int fast_game_set_crossing_actors(
+    void* handle,
+    const fast_solver::GameCrossingActor* items,
+    int count);
+
+FAST_GAME_API int fast_game_get_crossing_actors(
+    void* handle,
+    fast_solver::GameCrossingState* out_states,
+    int max_count);
+
+// 高性能批量步进与原生 48 维 RL 观测扩展（零既有 ABI 破坏）
+FAST_GAME_API int fast_game_step_batch(
+    void* handle,
+    const fast_solver::Command* commands,
+    int count,
+    fast_solver::GameSnapshot* out_snapshot,
+    float* out_obs48);
+
+FAST_GAME_API int fast_game_extract_obs(
+    void* handle,
+    const fast_solver::GameSnapshot* snapshot_or_null,
+    float* out_obs48);
+
+FAST_GAME_API int fast_game_reset_seed(
+    void* handle,
+    int road_seed,
+    const fast_solver::GameWorldConfig* world_cfg,
+    fast_solver::GameSnapshot* out_snapshot,
+    float* out_obs48);
 
 FAST_GAME_API void fast_game_destroy(void* handle);

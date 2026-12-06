@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from ads.perception_tracker import KalmanMOTTracker
 from ads.scenario import ScenarioSpec
 from ads.types import AgentOutput, EgoState, PerceptionFrame, PlannedTrajectory
 from ads.world_map import RoadSemantics
@@ -38,7 +39,7 @@ class ADAgent(Protocol):
 
 
 class ModularADAgent:
-    """标准工业界分层智驾栈：任意规划器 + 任意轨迹跟踪控制器自由拼装。"""
+    """标准工业界分层智驾栈：可选 Kalman MOT 追踪 + 任意规划器 + 任意轨迹跟踪控制器。"""
 
     def __init__(
         self,
@@ -46,18 +47,30 @@ class ModularADAgent:
         controller: TrajectoryController,
         *,
         name: str | None = None,
+        use_tracker: bool = True,
     ) -> None:
         self.planner = planner
         self.controller = controller
         self.name = name or f"{planner.name}+{controller.name}"
+        self.tracker = KalmanMOTTracker() if use_tracker else None
 
     def reset(self, scenario: ScenarioSpec, semantics: RoadSemantics, vehicle_config) -> None:
+        if self.tracker is not None:
+            self.tracker.reset()
         self.planner.reset(scenario, semantics)
         self.controller.reset(vehicle_config)
 
     def step(self, frame: PerceptionFrame, semantics: RoadSemantics, dt: float) -> AgentOutput:
-        traj = self.planner.plan(frame, semantics)
-        ctrl = self.controller.compute(frame.ego, traj, dt)
+        eff_frame = frame
+        kin_map = None
+        if self.tracker is not None:
+            eff_frame, kin_map = self.tracker.update(frame, semantics, dt_fallback=dt)
+        if kin_map is not None and hasattr(self.planner, "predictor"):
+            traj = self.planner.plan(eff_frame, semantics, track_kinematics=kin_map)  # type: ignore[call-arg]
+        else:
+            traj = self.planner.plan(eff_frame, semantics)
+        ctrl = self.controller.compute(eff_frame.ego, traj, dt)
+        preds = getattr(self.planner, "last_predictions", ())
         return AgentOutput(
             control=ctrl,
             trajectory=traj,
@@ -66,31 +79,50 @@ class ModularADAgent:
                 "plan_cost": round(float(traj.cost), 3),
                 "is_emergency": traj.is_emergency,
                 "target_speed_mps": round(traj.points[min(2, len(traj.points) - 1)].speed_mps, 2) if traj.points else 0.0,
+                "predictions": preds,
             },
         )
 
 
 class DomainAdaptiveModularAgent:
-    """按场景目标自动切换道路 Frenet 规划器或泊车 Hybrid A* 规划器的统一全能分层栈。"""
+    """按场景目标自动切换道路 Frenet+ST 规划器或泊车 Hybrid A* 规划器的统一全能分层栈。"""
 
-    def __init__(self, controller: TrajectoryController, *, name: str | None = None) -> None:
+    def __init__(
+        self,
+        controller: TrajectoryController,
+        *,
+        name: str | None = None,
+        use_tracker: bool = True,
+        use_st_optimizer: bool = True,
+    ) -> None:
         from ads.planners.frenet_lattice import FrenetLatticePlanner
         from ads.planners.hybrid_astar import HybridAStarPlanner
 
-        self.road_planner = FrenetLatticePlanner()
+        self.road_planner = FrenetLatticePlanner(use_st_optimizer=use_st_optimizer)
         self.park_planner = HybridAStarPlanner()
         self.controller = controller
+        self.tracker = KalmanMOTTracker() if use_tracker else None
         self._active_planner: TrajectoryPlanner = self.road_planner
         self.name = name or f"ADS-{controller.name}"
 
     def reset(self, scenario: ScenarioSpec, semantics: RoadSemantics, vehicle_config) -> None:
+        if self.tracker is not None:
+            self.tracker.reset()
         self._active_planner = self.park_planner if scenario.goal.kind == "parking_slot" else self.road_planner
         self._active_planner.reset(scenario, semantics)
         self.controller.reset(vehicle_config)
 
     def step(self, frame: PerceptionFrame, semantics: RoadSemantics, dt: float) -> AgentOutput:
-        traj = self._active_planner.plan(frame, semantics)
-        ctrl = self.controller.compute(frame.ego, traj, dt)
+        eff_frame = frame
+        kin_map = None
+        if self.tracker is not None and self._active_planner is self.road_planner:
+            eff_frame, kin_map = self.tracker.update(frame, semantics, dt_fallback=dt)
+        if kin_map is not None and self._active_planner is self.road_planner:
+            traj = self.road_planner.plan(eff_frame, semantics, track_kinematics=kin_map)
+        else:
+            traj = self._active_planner.plan(eff_frame, semantics)
+        ctrl = self.controller.compute(eff_frame.ego, traj, dt)
+        preds = getattr(self._active_planner, "last_predictions", ())
         return AgentOutput(
             control=ctrl,
             trajectory=traj,
@@ -98,6 +130,7 @@ class DomainAdaptiveModularAgent:
                 "planner": self._active_planner.name,
                 "behavior": traj.behavior_label,
                 "is_emergency": traj.is_emergency,
+                "predictions": preds,
             },
         )
 

@@ -1,0 +1,25 @@
+{
+  "id": "sensor_blackout_recovery",
+  "name": "恶劣传感延迟下施工绕行与限速降级",
+  "domain": "workzone",
+  "description": "面向高感知延迟与随机丢帧的稳健性测试：长段施工封道叠加限速 18 m/s 区域与中道故障障碍，检验 Kalman MOT 遮挡保持与安全降级。",
+  "map_id": "expressway-amber",
+  "track": "endless",
+  "road_shape": "hills",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 218,
+  "max_duration_s": 36.0,
+  "asphalt_mu": 0.80,
+  "traffic_count": 6,
+  "speed_limit_mps": 28.0,
+  "surface_zones": [
+    {"s_start": 140.0, "s_end": 340.0, "lat_min": -6.8, "lat_max": 6.8, "mu": 0.80, "kind": "speed_limit", "value": 18.0},
+    {"s_start": 160.0, "s_end": 320.0, "lat_min": -6.8, "lat_max": -2.25, "mu": 0.80, "kind": "closed_lane"}
+  ],
+  "obstacles": [
+    {"s": 165.0, "d": -4.5, "half_width": 0.5, "half_length": 0.5, "height": 0.9, "kind": "cone"},
+    {"s": 195.0, "d": -4.5, "half_width": 1.0, "half_length": 2.0, "height": 1.2, "kind": "barrier"},
+    {"s": 255.0, "d": 0.0, "half_width": 0.98, "half_length": 2.2, "height": 1.45, "kind": "parked_car"}
+  ],
+  "goal": {"kind": "distance", "target_s": 500.0}
+}

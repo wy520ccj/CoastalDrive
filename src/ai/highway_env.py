@@ -8,8 +8,8 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
-from dataclasses import asdict
 from typing import ClassVar
 
 import numpy as np
@@ -54,15 +54,73 @@ _EnvBase = gym.Env if _GYM_AVAILABLE else object
 
 def action_to_control(action: np.ndarray) -> Control:
     """将连续 2 维动作 [-1, 1]^2 转换为权威 Control(steer, throttle, brake, direction=1)。"""
-    steer = float(np.clip(action[0], -1.0, 1.0))
-    accel = float(np.clip(action[1], -1.0, 1.0))
+    steer = float(action[0])
+    accel = float(action[1])
     if not math.isfinite(steer):
         steer = 0.0
+    elif steer > 1.0:
+        steer = 1.0
+    elif steer < -1.0:
+        steer = -1.0
     if not math.isfinite(accel):
         accel = 0.0
+    elif accel > 1.0:
+        accel = 1.0
+    elif accel < -1.0:
+        accel = -1.0
     if accel >= 0.0:
         return Control(steering=steer, throttle=accel, brake=0.0, direction=1)
     return Control(steering=steer, throttle=0.0, brake=-accel, direction=1)
+
+
+def instantaneous_reward_terms(
+    rc: RewardConfig,
+    *,
+    speed: float,
+    lat: float,
+    lane_offset: float,
+    heading_err_rad: float,
+    ay: float,
+    steer_delta: float,
+    on_asphalt: bool,
+    min_ttc: float,
+    asphalt_mu: float,
+    ahead_curv: float,
+) -> tuple[float, float, float]:
+    """计算训练环境与透视共用的安全、车道和平顺奖励。"""
+    # 使用正值有界对中与航向奖励，避免大横向偏移在无车流场景下累积巨额负分而诱发原地停滞
+    lane_align = math.exp(-0.5 * (lane_offset / 1.8) ** 2)
+    hdg_align = math.exp(-0.5 * (heading_err_rad / 0.35) ** 2)
+    if on_asphalt and speed >= 3.0:
+        lane_term = (0.09 * lane_align * hdg_align - 0.012 * min(lane_offset, 4.5)) * rc.lane_weight
+    else:
+        lane_term = -0.015 * min(lane_offset, 4.5) * rc.lane_weight
+
+    # 钳制碰撞瞬态横向加速度尖峰，防止单帧异常负分污染价值网络
+    excess_ay = min(8.0, max(0.0, abs(ay) - 4.5 * max(0.45, asphalt_mu)))
+    smooth_term = -(0.03 * (steer_delta * steer_delta) + 0.008 * (excess_ay * excess_ay)) * rc.smooth_weight
+
+    safety_term = 0.0
+    if not on_asphalt:
+        safety_term -= 0.28 * rc.safety_weight
+    elif abs(lat) > 3.8 and speed >= 4.0:
+        # 提前在距护栏 2.95m 处给出连续边缘排斥梯度，避免贴墙 0.15 秒前才收到惩罚
+        edge_ratio = min(1.8, (abs(lat) - 3.8) / 2.2)
+        safety_term -= 0.16 * (edge_ratio * edge_ratio) * rc.safety_weight
+    if min_ttc < 2.2:
+        ttc_risk = (2.2 - min_ttc) / 2.2
+        safety_term -= 0.14 * (ttc_risk * ttc_risk) * rc.safety_weight
+    # 与 DriverAssist 真实 4.5 m/s^2 转向限幅对齐的弯道入弯车速梯度，避免奖励鼓励超速推头撞墙
+    if ahead_curv > 0.0035 and speed > 7.5:
+        lat_budget = min(0.65 * max(0.35, asphalt_mu) * 9.81, 4.5 * min(1.0, max(0.45, asphalt_mu)))
+        grip_v = math.sqrt(max(2.0, lat_budget) / ahead_curv)
+        if speed > grip_v + 1.5:
+            overspeed = min(4.5, (speed - grip_v - 1.5) / 4.0)
+            safety_term -= 0.15 * overspeed * rc.safety_weight
+    if on_asphalt and speed >= 4.0 and min_ttc >= 2.2 and abs(lat) <= 4.4:
+        safety_term += 0.03 * rc.safety_weight
+
+    return safety_term, lane_term, smooth_term
 
 
 class CoastalHighwayEnv(_EnvBase):
@@ -136,7 +194,7 @@ class CoastalHighwayEnv(_EnvBase):
             "overtake": 0.0,
         }
 
-    def _ensure_sim(self, seed: int) -> None:
+    def _ensure_sim(self, seed: int) -> np.ndarray | None:
         if self.sim is None or self.sim.closed:
             self.sim = FastGameSimulation(
                 seed=seed,
@@ -150,13 +208,19 @@ class CoastalHighwayEnv(_EnvBase):
                 asphalt_mu=self.asphalt_mu,
                 traffic_scenario=self.traffic_scenario,
                 traffic_intensity=self.traffic_intensity,
+                build_initial_snapshot=False,
             )
-        else:
-            self.sim.asphalt_mu = self.asphalt_mu
-            self.sim.wind = self.wind
-            self.sim.traffic_scenario = self.traffic_scenario
-            self.sim.traffic_intensity = self.traffic_intensity
-            self.sim.reset(seed)
+            extract_fn = getattr(self.sim._lib, "fast_game_extract_obs", None)
+            if extract_fn is not None and self.sim._handle.value:
+                obs_buf, obs_ptr = self.sim._ensure_obs_buf()
+                if extract_fn(self.sim._handle, ctypes.byref(self.sim._raw), obs_ptr) == 0:
+                    return obs_buf.copy()
+            return None
+        self.sim.asphalt_mu = self.asphalt_mu
+        self.sim.wind = self.wind
+        self.sim.traffic_scenario = self.traffic_scenario
+        self.sim.traffic_intensity = self.traffic_intensity
+        return self.sim.reset(seed, build_snapshot=False, extract_obs=True)
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         if _GYM_AVAILABLE:
@@ -189,7 +253,7 @@ class CoastalHighwayEnv(_EnvBase):
             if rebuild and self.sim is not None:
                 self.sim.close()
                 self.sim = None
-        self._ensure_sim(self._seed)
+        native_obs = self._ensure_sim(self._seed)
         assert self.sim is not None
         raw = self.sim._raw
         self._start_s = float(raw.road_s)
@@ -212,7 +276,7 @@ class CoastalHighwayEnv(_EnvBase):
             "overtake": 0.0,
         }
 
-        obs = extract_observation_from_raw(raw, self.sim.road)
+        obs = native_obs if native_obs is not None else extract_observation_from_raw(raw, self.sim.road)
         return obs, self._build_info(finished=False, reason="")
 
     def _update_overtakes_and_ttc(self, raw, cur_s: float, lat: float, speed: float) -> tuple[int, float]:
@@ -239,15 +303,16 @@ class CoastalHighwayEnv(_EnvBase):
                 gained += 1
         return gained, min_ttc
 
-    def step(self, action):
+    def step(self, action, *, substeps_override: int | None = None):
         if self.sim is None or self.sim.closed:
             raise RuntimeError("请先调用 reset() 再执行 step()")
-        act = np.asarray(action, dtype=np.float32).reshape(2)
-        control = action_to_control(act)
-        self.sim.step_fast_control(control, substeps=self.substeps, dt=FIXED_DT)
+        control = action_to_control(action)
+        n_sub = self.substeps if substeps_override is None else max(1, int(substeps_override))
+        native_obs = self.sim.step_fast_control(control, substeps=n_sub, dt=FIXED_DT, extract_obs=True)
 
         raw = self.sim._raw
         self._steps += 1
+        obs = native_obs if native_obs is not None else extract_observation_from_raw(raw, self.sim.road)
 
         cur_s = float(raw.road_s)
         if self.track == "coastal":
@@ -261,13 +326,14 @@ class CoastalHighwayEnv(_EnvBase):
         speed = float(raw.speed)
         lat = float(raw.road_lateral)
         ay = float(raw.lateral_acceleration)
+        heading_err_rad = float(obs[13]) * 0.5
         on_asphalt = bool(int(raw.on_asphalt))
         collisions = int(raw.collisions)
         new_collision = collisions > self._prev_collisions
         self._prev_collisions = collisions
 
-        # 防停滞与越界计数
-        if self._steps > 40 and speed < 1.5:
+        # 防停滞与越界计数（缩短停滞判定窗口，彻底杜绝停在原地刷安全分的漏洞）
+        if self._steps > 30 and speed < 2.0:
             self._stall_steps += 1
         else:
             self._stall_steps = 0
@@ -289,25 +355,21 @@ class CoastalHighwayEnv(_EnvBase):
             gained_overtakes = 0
         self._last_min_ttc = min_ttc
 
-        speed_term = 0.12 * delta_s * rc.speed_weight
-        if on_asphalt and speed >= 8.0:
-            speed_term += 0.04 * min(speed / 32.0, 1.15) * rc.speed_weight
-        elif self._steps > 40 and speed < 4.0:
-            speed_term -= 0.08 * rc.speed_weight
+        speed_term = 0.14 * delta_s * rc.speed_weight
+        if on_asphalt and speed >= 4.0:
+            speed_term += 0.06 * min(speed / 30.0, 1.35) * rc.speed_weight
+        elif self._steps > 30 and speed < 3.5:
+            speed_term -= 0.18 * max(0.8, rc.speed_weight)
 
-        lane_term = -0.015 * (lane_offset * lane_offset) * rc.lane_weight
+        ahead_curv = max(abs(float(obs[i])) for i in (20, 21, 22)) / 50.0
+        safety_term, lane_term, smooth_term = instantaneous_reward_terms(
+            rc, speed=speed, lat=lat, lane_offset=lane_offset, heading_err_rad=heading_err_rad,
+            ay=ay, steer_delta=steer_delta, on_asphalt=on_asphalt, min_ttc=min_ttc,
+            asphalt_mu=self.asphalt_mu, ahead_curv=ahead_curv,
+        )
 
-        excess_ay = max(0.0, abs(ay) - 4.5 * max(0.45, self.asphalt_mu))
-        smooth_term = -(0.03 * (steer_delta * steer_delta) + 0.01 * (excess_ay * excess_ay)) * rc.smooth_weight
-
-        safety_term = 0.0
-        if not on_asphalt:
-            safety_term -= 0.25 * rc.safety_weight
-        if min_ttc < 2.2:
-            ttc_risk = (2.2 - min_ttc) / 2.2
-            safety_term -= 0.12 * (ttc_risk * ttc_risk) * rc.safety_weight
-
-        overtake_term = 0.45 * gained_overtakes * rc.overtake_weight
+        # 提高安全净超车权重，使「高速穿插」预设能够真正养出主动安全超车风格
+        overtake_term = 1.6 * gained_overtakes * rc.overtake_weight
 
         reward = speed_term + lane_term + smooth_term + safety_term + overtake_term
 
@@ -328,8 +390,10 @@ class CoastalHighwayEnv(_EnvBase):
             safety_term -= off_pen
             terminated = True
             reason = "offroad"
-        elif self._stall_steps >= 100:
-            reward -= 5.0
+        elif self._stall_steps >= 60:
+            stall_pen = 15.0 * max(1.0, rc.safety_weight)
+            reward -= stall_pen
+            speed_term -= stall_pen
             terminated = True
             reason = "stalled"
         elif progress_m >= self.target_distance_m:
@@ -349,14 +413,12 @@ class CoastalHighwayEnv(_EnvBase):
             "overtake": round(overtake_term, 4),
         }
 
-        obs = extract_observation_from_raw(raw, self.sim.road)
         info = self._build_info(finished=finished, reason=reason)
         return obs, float(reward), terminated, truncated, info
 
     def _build_info(self, *, finished: bool, reason: str) -> dict:
         assert self.sim is not None
         raw = self.sim._raw
-        diag = self.sim.solver_diagnostics
         return {
             "step": self._steps,
             "progress_m": float(self._progress_m),
@@ -371,7 +433,13 @@ class CoastalHighwayEnv(_EnvBase):
             "reward_terms": dict(self._last_reward_terms),
             "finished": finished,
             "termination_reason": reason,
-            "solver_diagnostics": asdict(diag),
+            "solver_diagnostics": {
+                "substep_count": int(raw.solver_substep_count),
+                "fail_count": int(raw.solver_fail_count),
+                "half_step_retry_count": int(raw.half_step_retry_count),
+                "emergency_damped_count": int(raw.emergency_damped_count),
+                "last_status": int(raw.last_solver_status),
+            },
         }
 
     def close(self) -> None:

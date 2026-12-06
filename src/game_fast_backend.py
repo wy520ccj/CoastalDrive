@@ -49,6 +49,7 @@ MAX_GAME_IMPACTS = 4
 MAX_STATIC_OBSTACLES = 64
 MAX_SURFACE_ZONES = 16
 MAX_ACTOR_TRIGGERS = 16
+MAX_CROSSING_ACTORS = 8
 
 ROAD_STRAIGHT = 0
 ROAD_HIGHWAY_CURVE = 1
@@ -144,6 +145,40 @@ class GameActorTrigger(ctypes.Structure):
         ("action_kind", ctypes.c_int),
         ("action_param", ctypes.c_double),
         ("duration_s", ctypes.c_double),
+    ]
+
+
+class GameCrossingActor(ctypes.Structure):
+    _fields_ = [
+        ("s_station", ctypes.c_double),
+        ("d_start", ctypes.c_double),
+        ("d_end", ctypes.c_double),
+        ("trigger_ego_s", ctypes.c_double),
+        ("cross_speed_mps", ctypes.c_double),
+        ("half_width", ctypes.c_double),
+        ("half_length", ctypes.c_double),
+        ("height", ctypes.c_double),
+        ("kind", ctypes.c_int),
+        ("collidable", ctypes.c_int),
+    ]
+
+
+class GameCrossingState(ctypes.Structure):
+    _fields_ = [
+        ("active", ctypes.c_int),
+        ("triggered", ctypes.c_int),
+        ("kind", ctypes.c_int),
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("z", ctypes.c_double),
+        ("vx", ctypes.c_double),
+        ("vy", ctypes.c_double),
+        ("heading_deg", ctypes.c_double),
+        ("s", ctypes.c_double),
+        ("d", ctypes.c_double),
+        ("half_width", ctypes.c_double),
+        ("half_length", ctypes.c_double),
+        ("height", ctypes.c_double),
     ]
 
 
@@ -316,11 +351,44 @@ def _game_library() -> ctypes.CDLL:
         ("fast_game_set_obstacles", GameStaticObstacle),
         ("fast_game_set_surface_zones", GameSurfaceZone),
         ("fast_game_set_actor_triggers", GameActorTrigger),
+        ("fast_game_set_crossing_actors", GameCrossingActor),
+        ("fast_game_get_crossing_actors", GameCrossingState),
     ):
         fn = getattr(lib, fn_name, None)
         if fn is not None:
             fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(struct_cls), ctypes.c_int]
             fn.restype = ctypes.c_int
+
+    step_batch = getattr(lib, "fast_game_step_batch", None)
+    if step_batch is not None:
+        step_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(fs.SessionCommand),
+            ctypes.c_int,
+            ctypes.POINTER(GameSnapshotStruct),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        step_batch.restype = ctypes.c_int
+
+    extract_obs = getattr(lib, "fast_game_extract_obs", None)
+    if extract_obs is not None:
+        extract_obs.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(GameSnapshotStruct),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        extract_obs.restype = ctypes.c_int
+
+    reset_seed = getattr(lib, "fast_game_reset_seed", None)
+    if reset_seed is not None:
+        reset_seed.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(GameWorldConfig),
+            ctypes.POINTER(GameSnapshotStruct),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        reset_seed.restype = ctypes.c_int
 
     lib.fast_game_destroy.argtypes = [ctypes.c_void_p]
     lib.fast_game_destroy.restype = None
@@ -469,6 +537,7 @@ class FastGameSimulation:
         asphalt_mu: float = 1.0,
         traffic_scenario: int = 0,
         traffic_intensity: float = 0.0,
+        build_initial_snapshot: bool = True,
     ) -> None:
         from vehicle_workspace import validate_controller_profile
 
@@ -503,6 +572,12 @@ class FastGameSimulation:
         self._raw = GameSnapshotStruct()
         self._road_pts_keepalive = None
         self._vehicle_params = None
+        self._created_wind: tuple[float, float, float] | None = None
+        self._batch_cmds_cap = 8
+        self._batch_cmds = (self._fs.SessionCommand * self._batch_cmds_cap)()
+        self._obs_buf = None
+        self._obs_ptr = None
+        self._skip_snapshot_on_reset = not build_initial_snapshot
         self._assist = DriverAssist(self.config, self.input_config)
         self._cached_snapshot: Snapshot | None = None
         self._pending_events: tuple[str, ...] = ()
@@ -512,6 +587,7 @@ class FastGameSimulation:
             )
         )
         self.reset(seed)
+        self._skip_snapshot_on_reset = False
 
     def _destroy_handle(self) -> None:
         if self._handle.value:
@@ -557,21 +633,62 @@ class FastGameSimulation:
             settle_on_create=1 if settle else 0,
         )
 
-    def reset(self, seed: int = 0) -> None:
+    def _ensure_obs_buf(self):
+        if self._obs_buf is None:
+            import numpy as np
+
+            self._obs_buf = np.zeros(48, dtype=np.float32)
+            self._obs_ptr = self._obs_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        return self._obs_buf, self._obs_ptr
+
+    def reset(self, seed: int = 0, *, build_snapshot: bool = True, extract_obs: bool = False):
         if self.closed:
             raise RuntimeError("Simulation is closed")
+        build_snapshot = build_snapshot and (not self._skip_snapshot_on_reset)
         self._pending_events = ()
-        self._destroy_handle()
         self.seed = int(seed)
         self.origin_y = 0.0
         self.contact_epoch = new_contact_epoch()
         self.collision_count = 0
         self.player_collisions = 0
-        self.road = Road(self.track, seed=self.seed, shape=self.road_shape)
         self._assist = DriverAssist(self.config, self.input_config)
 
+        reset_seed_fn = getattr(self._lib, "fast_game_reset_seed", None)
+        can_reuse = (
+            bool(self._handle.value)
+            and reset_seed_fn is not None
+            and self._created_wind == self.wind
+            and self._chassis_controller is None
+        )
+        if can_reuse:
+            # 复用已有 C++20 世界与稳态落车缓存，避免销毁重建与 180 拍重复落车
+            if self.road.curve is not None and hasattr(self.road.curve, "reset_seed"):
+                self.road.curve.reset_seed(self.seed)
+            self.road.seed = self.seed
+            world_cfg = self._make_world_config(settle=True)
+            obs_buf, obs_ptr = self._ensure_obs_buf() if extract_obs else (None, None)
+            rc = reset_seed_fn(
+                self._handle,
+                int(self.seed),
+                ctypes.byref(world_cfg),
+                ctypes.byref(self._raw),
+                obs_ptr,
+            )
+            if rc != 0:
+                raise RuntimeError(f"C++20 游戏物理快速重置失败 (rc={rc})")
+            if self.traffic_scenario != 0 and hasattr(self._lib, "fast_game_set_traffic_scenario"):
+                self._lib.fast_game_set_traffic_scenario(
+                    self._handle, int(self.traffic_scenario), float(self.traffic_intensity)
+                )
+            self._cached_snapshot = self._convert_snapshot(self._raw) if build_snapshot else None
+            self._reset_chassis_controller()
+            return obs_buf.copy() if obs_buf is not None else None
+
+        self._destroy_handle()
+        self.road = Road(self.track, seed=self.seed, shape=self.road_shape)
         self._vehicle_params = self._fs.extract_vehicle_params(self._solver_config)
         self._vehicle_params.wind[:] = self.wind
+        self._created_wind = self.wind
         road_desc, pts_keepalive = _build_road_desc(self.track, self.road_shape, self.seed)
         self._road_pts_keepalive = pts_keepalive
         world_cfg = self._make_world_config(settle=True)
@@ -596,8 +713,15 @@ class FastGameSimulation:
         except RuntimeError:
             self._destroy_handle()
             raise
-        self._cached_snapshot = self._convert_snapshot(self._raw)
+        self._cached_snapshot = self._convert_snapshot(self._raw) if build_snapshot else None
         self._reset_chassis_controller()
+        if extract_obs:
+            extract_fn = getattr(self._lib, "fast_game_extract_obs", None)
+            if extract_fn is not None:
+                obs_buf, obs_ptr = self._ensure_obs_buf()
+                if extract_fn(self._handle, ctypes.byref(self._raw), obs_ptr) == 0:
+                    return obs_buf.copy()
+        return None
 
     def _reset_chassis_controller(self) -> None:
         profile = self.controller_profile
@@ -705,6 +829,42 @@ class FastGameSimulation:
         if rc != 0:
             raise RuntimeError(f"C++20 脚本事件注入失败 (rc={rc})")
 
+    def set_crossing_actors(self, items: list[dict] | tuple[dict, ...]) -> None:
+        """向 C++20 权威世界注入横穿目标（行人鬼探头 / 非机动车 / 无保护路口横向车流）。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_set_crossing_actors"):
+            return
+        n = min(len(items), MAX_CROSSING_ACTORS)
+        if n == 0:
+            self._lib.fast_game_set_crossing_actors(self._handle, None, 0)
+            return
+        arr = (GameCrossingActor * n)()
+        for idx, it in enumerate(items[:n]):
+            arr[idx] = GameCrossingActor(
+                s_station=float(it["s_station"]),
+                d_start=float(it["d_start"]),
+                d_end=float(it["d_end"]),
+                trigger_ego_s=float(it.get("trigger_ego_s", 0.0)),
+                cross_speed_mps=float(it.get("cross_speed_mps", 2.5)),
+                half_width=float(it.get("half_width", 0.40)),
+                half_length=float(it.get("half_length", 0.40)),
+                height=float(it.get("height", 1.70)),
+                kind=int(it.get("kind", 0)),
+                collidable=int(it.get("collidable", 1)),
+            )
+        rc = self._lib.fast_game_set_crossing_actors(self._handle, arr, n)
+        if rc != 0:
+            raise RuntimeError(f"C++20 横穿目标注入失败 (rc={rc})")
+
+    def get_crossing_actors(self) -> list[GameCrossingState]:
+        """读取当前所有横穿目标的 120 Hz 权威世界位置、速度与包围盒。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_get_crossing_actors"):
+            return []
+        buf = (GameCrossingState * MAX_CROSSING_ACTORS)()
+        cnt = int(self._lib.fast_game_get_crossing_actors(self._handle, buf, MAX_CROSSING_ACTORS))
+        if cnt <= 0:
+            return []
+        return [buf[i] for i in range(cnt) if int(buf[i].active)]
+
     def recover_player(self) -> bool:
         """车位安全时，将玩家车停放在当前里程的道路中心。"""
         if self.closed or not self._handle.value:
@@ -762,10 +922,12 @@ class FastGameSimulation:
         control: Control,
         substeps: int = 6,
         dt: float = FIXED_DT,
-    ) -> None:
-        """无头极速多子步推进：在 C++20 中连续推进 substeps 拍，仅末尾读取一次原生快照。
+        *,
+        extract_obs: bool = False,
+    ):
+        """无头极速多子步推进：单次进入 C++20 连续推进 substeps 拍并可选直接提取 48 维 RL 观测。
 
-        供强化学习环境（20 Hz 控制 / 120 Hz 物理）跳过逐拍 Python Snapshot 构造，
+        供强化学习环境（20 Hz 控制 / 120 Hz 物理）跳过逐拍 Python Snapshot 与 ctypes 往返，
         保持与 120 Hz 权威物理及 DriverAssist 完全一致，不修改任何物理参数或容差。
         """
         if self.closed or not self._handle.value:
@@ -774,10 +936,126 @@ class FastGameSimulation:
         if self._chassis_controller is not None:
             for _ in range(steps):
                 self.step(control, dt)
-            return
+            if extract_obs:
+                extract_fn = getattr(self._lib, "fast_game_extract_obs", None)
+                if extract_fn is not None:
+                    obs_buf, obs_ptr = self._ensure_obs_buf()
+                    if extract_fn(self._handle, ctypes.byref(self._raw), obs_ptr) == 0:
+                        return obs_buf.copy()
+            return None
         self._pending_events = ()
         speed = float(self._raw.speed)
         gear = int(self._raw.gear)
+        step_batch_fn = getattr(self._lib, "fast_game_step_batch", None)
+        if step_batch_fn is not None:
+            if steps > self._batch_cmds_cap:
+                self._batch_cmds_cap = steps
+                self._batch_cmds = (self._fs.SessionCommand * steps)()
+            cmds = self._batch_cmds
+            assist = self._assist
+            icfg = assist.input_config
+            # 与 DriverAssist.command 逐位一致，预计算单次 steering_limit 并直接写入预分配缓冲
+            if icfg.speed_sensitive_steering:
+                steer_lim = min(
+                    self.config.steering_degrees,
+                    math.degrees(
+                        math.atan(self.config.wheelbase * icfg.assisted_lateral_acceleration / (speed * speed + 16.0))
+                    ),
+                )
+            else:
+                steer_lim = self.config.steering_degrees
+            steer_deg = control.steering * steer_lim
+            ctrl_brake = control.brake
+            ctrl_throttle = control.throttle
+            target_thr = ctrl_throttle if ctrl_brake == 0 else 0.0
+            progressive = icfg.progressive_pedals
+            auto_rev = icfg.automatic_reverse
+            thr_rise = icfg.throttle_rise * dt
+            thr_rel = icfg.throttle_release * dt
+            brk_rise = icfg.brake_rise * dt
+            brk_rel = icfg.brake_release * dt
+            rev_delay = icfg.reverse_delay
+            thr_state = assist.throttle
+            brk_state = assist.brake
+            rev_wait = assist.reverse_wait
+            last_pedal = 0.0
+            last_brake = 0.0
+            last_dir = control.direction
+            for i in range(steps):
+                if progressive:
+                    d_t = target_thr - thr_state
+                    step_t = thr_rise if target_thr > thr_state else thr_rel
+                    if d_t > step_t:
+                        thr_state += step_t
+                    elif d_t < -step_t:
+                        thr_state -= step_t
+                    else:
+                        thr_state = target_thr
+                    d_b = ctrl_brake - brk_state
+                    step_b = brk_rise if ctrl_brake > brk_state else brk_rel
+                    if d_b > step_b:
+                        brk_state += step_b
+                    elif d_b < -step_b:
+                        brk_state -= step_b
+                    else:
+                        brk_state = ctrl_brake
+                else:
+                    thr_state = target_thr
+                    brk_state = ctrl_brake
+
+                if not auto_rev:
+                    pedal = thr_state
+                    brk = brk_state
+                    direction = control.direction
+                else:
+                    direction = 1 if thr_state > 0.0 else 0
+                    pedal = thr_state
+                    brk = brk_state if gear > 0 else 0.0
+                    if ctrl_brake > 0.0:
+                        direction = 0
+                        if speed > 0.15:
+                            brk = brk_state
+                            rev_wait = 0.0
+                        else:
+                            rev_wait += dt
+                            if rev_wait >= rev_delay:
+                                direction = -1
+                                pedal = brk_state
+                                brk = 0.0
+                            else:
+                                brk = brk_state
+                    elif ctrl_throttle > 0.0:
+                        rev_wait = 0.0
+                        if speed < -0.15:
+                            direction = 0
+                            brk = thr_state
+                    else:
+                        rev_wait = 0.0
+                c = cmds[i]
+                c.steering = steer_deg
+                c.throttle = pedal
+                c.brake = brk
+                c.gear = -2
+                c.direction = direction
+                c.clutch = -1.0
+                c.has_wheel_brakes = 0
+                last_pedal, last_brake, last_dir = pedal, brk, direction
+
+            assist.throttle = thr_state
+            assist.brake = brk_state
+            assist.reverse_wait = rev_wait
+            self.last_vehicle_command = VehicleCommand(
+                steering=steer_deg, throttle=last_pedal, brake=last_brake, direction=last_dir
+            )
+            obs_buf, obs_ptr = self._ensure_obs_buf() if extract_obs else (None, None)
+            rc = step_batch_fn(self._handle, cmds, steps, ctypes.byref(self._raw), obs_ptr)
+            if rc != 0:
+                raise RuntimeError(f"C++20 游戏物理批量步进失败 (rc={rc})")
+            self.collision_count = int(self._raw.collisions)
+            self.player_collisions = int(self._raw.collisions)
+            self._cached_snapshot = None
+            return obs_buf.copy() if obs_buf is not None else None
+
         last_cmd = self.last_vehicle_command
         for _ in range(steps):
             last_cmd = self._assist.command(control, speed, gear, True, dt)
@@ -790,6 +1068,7 @@ class FastGameSimulation:
         self.collision_count = int(self._raw.collisions)
         self.player_collisions = int(self._raw.collisions)
         self._cached_snapshot = None
+        return None
 
     def _read_native_snapshot(self) -> None:
         rc = self._lib.fast_game_snapshot_v2(self._handle, ctypes.byref(self._raw))

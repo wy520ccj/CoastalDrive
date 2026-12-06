@@ -1,0 +1,22 @@
+{
+  "name": "Stage 3C: 6x64x64 BEV-CNN Residual-Frenet PPO on RTX 4060 CUDA",
+  "backend": "sb3",
+  "algo": "ppo",
+  "vec_env": "subproc",
+  "device": "cuda",
+  "scenarios": "procedural_highway_mix,workzone_lane_drop,stalled_double_block,split_mu_emergency_avoid,ghost_pedestrian_occluded,double_merge_squeeze",
+  "eval_scenarios": "workzone_lane_drop,split_mu_emergency_avoid,stalled_double_block,ghost_pedestrian_occluded",
+  "obs_mode": "bev",
+  "action_mode": "residual_frenet",
+  "sensor_mode": "realistic",
+  "latency_steps": 1,
+  "timesteps": 24576,
+  "n_envs": 6,
+  "n_steps": 256,
+  "batch_size": 128,
+  "n_epochs": 5,
+  "eval_freq": 8192,
+  "learning_rate": 0.00025,
+  "gamma": 0.99,
+  "seed": 108
+}

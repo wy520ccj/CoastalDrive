@@ -34,6 +34,14 @@ class HighwayCurve:
         # 缓存随道路实例释放，避免类级缓存保留历史场景。
         self.sample = lru_cache(maxsize=8192)(self.sample)
 
+    def reset_seed(self, seed: int) -> None:
+        """原地切换弯道种子，复用与种子无关的弧长 y_table，避免重复 1000 步数值积分。"""
+        new_seed = int(seed)
+        if self.seed != new_seed:
+            self.seed = new_seed
+            self._signs.clear()
+            self.sample.cache_clear()
+
     def forward_slope(self, t):
         d = slope(t)
         return math.sqrt(1 - (60 * d)**2 - (self.height * d)**2)

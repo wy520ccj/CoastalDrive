@@ -221,7 +221,7 @@ class Session:
 
     def start(self, seed=None, *, countdown=True, mode=None, track=None, settle_initial=False, career_event_id=None,
               challenge_spec=None, build=None, sector_chase=False, practice_sector=None, traffic_count=None,
-              asphalt_mu=1.0, wind=(0.0, 0.0, 0.0), traffic_scenario=0, traffic_intensity=0.0):
+              traffic_span=None, asphalt_mu=1.0, wind=(0.0, 0.0, 0.0), traffic_scenario=0, traffic_intensity=0.0):
         self.stop_clock()
         chosen_track = get_track(track) if track is not None else self.track
         chosen_mode = self.mode if mode is None else mode
@@ -303,13 +303,14 @@ class Session:
             traffic_count = max(0, int(traffic_count))
         if seed is not None:
             self.seed = seed
+        eff_traffic_span = float(density.spawn_span if traffic_span is None else traffic_span)
         if (track != self.simulation.track
                 or self.simulation.config is not self.vehicle_config
                 or self.simulation.input_config is not self.driving_mode.input_config):
             self.simulation.close()
             self.simulation = self._create_simulation(
                 self.seed, track=track, traffic_count=traffic_count,
-                road_shape=self.road_shape, traffic_span=density.spawn_span,
+                road_shape=self.road_shape, traffic_span=eff_traffic_span,
                 asphalt_mu=asphalt_mu, wind=wind,
                 traffic_scenario=traffic_scenario, traffic_intensity=traffic_intensity,
             )
@@ -317,7 +318,7 @@ class Session:
         else:
             self.simulation.road_shape = self.road_shape
             self.simulation.traffic_count = traffic_count
-            self.simulation.traffic_span = density.spawn_span
+            self.simulation.traffic_span = eff_traffic_span
             if self.physics_backend == "fast_cpp":
                 self.simulation.asphalt_mu = max(0.25, min(1.3, float(asphalt_mu)))
                 self.simulation.wind = tuple(float(v) for v in wind)

@@ -1,0 +1,29 @@
+{
+  "id": "apa_perpendicular_park",
+  "name": "90度垂直窄车位自动泊车（APA）",
+  "domain": "apa_parking",
+  "description": "主道右侧设有两辆并排停放边界车夹出的 90 度垂直标准车位（净宽 3.4 米），自车前进借道就位后沿 Ackermann 圆弧倒挡 90 度平稳入库。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 211,
+  "max_duration_s": 36.0,
+  "asphalt_mu": 1.0,
+  "traffic_count": 0,
+  "speed_limit_mps": 8.0,
+  "obstacles": [
+    {"s": 26.8, "d": 4.7, "heading_offset_deg": 90.0, "half_width": 0.90, "half_length": 2.05, "height": 1.45, "kind": "parked_car"},
+    {"s": 33.2, "d": 4.7, "heading_offset_deg": 90.0, "half_width": 0.90, "half_length": 2.05, "height": 1.45, "kind": "parked_car"}
+  ],
+  "goal": {
+    "kind": "parking_slot",
+    "target_s": 30.0,
+    "target_d": 4.5,
+    "target_heading_deg": 90.0,
+    "pos_tol_m": 1.10,
+    "lat_tol_m": 0.85,
+    "heading_tol_deg": 10.0,
+    "max_speed_mps": 0.45
+  }
+}

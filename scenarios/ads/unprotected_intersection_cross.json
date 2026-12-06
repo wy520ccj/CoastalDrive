@@ -1,0 +1,42 @@
+{
+  "id": "unprotected_intersection_cross",
+  "name": "无保护十字路口横向车流冲突博弈",
+  "domain": "urban_crossing",
+  "description": "无信号灯路口（s=185 m 处）两辆横向直行车辆先后以 6.5 m/s 横穿主道，检验多目标预测与 S-T 动态规划礼让/通过决策。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 213,
+  "max_duration_s": 30.0,
+  "asphalt_mu": 0.95,
+  "traffic_count": 2,
+  "speed_limit_mps": 22.0,
+  "crossing_actors": [
+    {
+      "s_station": 185.0,
+      "d_start": -7.5,
+      "d_end": 7.5,
+      "trigger_ego_s": 118.0,
+      "cross_speed_mps": 6.2,
+      "half_width": 2.10,
+      "half_length": 0.95,
+      "height": 1.50,
+      "kind": "cross_vehicle",
+      "collidable": true
+    },
+    {
+      "s_station": 265.0,
+      "d_start": 7.5,
+      "d_end": -7.5,
+      "trigger_ego_s": 200.0,
+      "cross_speed_mps": 5.8,
+      "half_width": 2.10,
+      "half_length": 0.95,
+      "height": 1.50,
+      "kind": "cross_vehicle",
+      "collidable": true
+    }
+  ],
+  "goal": {"kind": "distance", "target_s": 380.0}
+}

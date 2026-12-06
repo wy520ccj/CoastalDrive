@@ -1,0 +1,33 @@
+{
+  "id": "ghost_pedestrian_occluded",
+  "name": "遮挡盲区鬼探头横穿避险",
+  "domain": "urban_crossing",
+  "description": "城市快速路右侧停放厢货车形成视野盲区，自车驶至 125 m 时遮挡盲区后的行人/非机动车突然以 3.2 m/s 横穿主道，考验遮挡感知与 S-T 紧急礼让制动。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 212,
+  "max_duration_s": 28.0,
+  "asphalt_mu": 0.95,
+  "traffic_count": 2,
+  "speed_limit_mps": 20.0,
+  "obstacles": [
+    {"s": 170.0, "d": 4.2, "half_width": 1.15, "half_length": 3.0, "height": 2.3, "kind": "parked_car"}
+  ],
+  "crossing_actors": [
+    {
+      "s_station": 176.5,
+      "d_start": 5.6,
+      "d_end": -6.2,
+      "trigger_ego_s": 122.0,
+      "cross_speed_mps": 3.2,
+      "half_width": 0.45,
+      "half_length": 0.45,
+      "height": 1.72,
+      "kind": "pedestrian",
+      "collidable": true
+    }
+  ],
+  "goal": {"kind": "distance", "target_s": 320.0}
+}

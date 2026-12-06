@@ -172,9 +172,148 @@ public:
         half_step_retry_count_ = 0;
         emergency_damped_count_ = 0;
         last_solver_status_ = 0;
-        reset_player_pose(cfg_);
+
+        if (surface_zones_.empty() && try_restore_settled(cfg_)) {
+            road_.reset_hints();
+        } else {
+            reset_player_pose(cfg_);
+            if (surface_zones_.empty()) {
+                store_settled(cfg_);
+            }
+        }
         init_traffic();
         observe();
+    }
+
+    void reset_with_seed(int road_seed, const GameWorldConfig& cfg, GameSnapshot* out_snap, float* out_obs48) {
+        if (road_.kind() == GameRoadKind::HighwayCurve) {
+            road_.set_seed(road_seed);
+        }
+        reset(cfg);
+        if (out_snap || out_obs48) {
+            GameSnapshot local_snap;
+            GameSnapshot& target = out_snap ? *out_snap : local_snap;
+            snapshot(target);
+            if (out_obs48) extract_rl_obs(target, out_obs48);
+        }
+    }
+
+    int step_batch(const Command* cmds, int count, GameSnapshot* out_snap, float* out_obs48) {
+        if (!cmds || count <= 0) return -1;
+        for (int i = 0; i < count; ++i) {
+            const int rc = step(cmds[i]);
+            if (rc != 0) return rc;
+        }
+        if (out_snap || out_obs48) {
+            GameSnapshot local_snap;
+            GameSnapshot& target = out_snap ? *out_snap : local_snap;
+            snapshot(target);
+            if (out_obs48) extract_rl_obs(target, out_obs48);
+        }
+        return 0;
+    }
+
+    void extract_rl_obs(const GameSnapshot& snap, float out_obs[48]) const {
+        static constexpr double kAsphaltHalfWidth = 6.75;
+        static constexpr double kFrontRangeM = 180.0;
+        static constexpr double kRearRangeM = 100.0;
+        static constexpr double kLaneCenters[3] = {-4.5, 0.0, 4.5};
+        static constexpr double kLookahead[5] = {15.0, 35.0, 65.0, 100.0, 150.0};
+        static constexpr double kCurvature[3] = {25.0, 70.0, 130.0};
+
+        auto wrap_deg = [](double a) -> double {
+            double x = std::fmod(a + 180.0, 360.0);
+            if (x < 0.0) x += 360.0;
+            return x - 180.0;
+        };
+        auto clip_f = [](double value, double limit = 5.0) -> float {
+            if (!std::isfinite(value)) return 0.0f;
+            if (value > limit) return static_cast<float>(limit);
+            if (value < -limit) return static_cast<float>(-limit);
+            return static_cast<float>(value);
+        };
+
+        std::memset(out_obs, 0, sizeof(float) * 48);
+        const double ego_speed = snap.speed;
+        const double ego_s = snap.road_s;
+        const double ego_lat = snap.road_lateral;
+        const double ego_hdg = snap.heading;
+
+        out_obs[0] = clip_f(ego_speed / 50.0);
+        out_obs[1] = clip_f(snap.acceleration / 10.0);
+        out_obs[2] = clip_f(snap.lateral_acceleration / 12.0);
+        out_obs[3] = clip_f(snap.yaw_rate / 1.5);
+        out_obs[4] = clip_f(snap.sideslip / 0.35);
+        out_obs[5] = clip_f(snap.steering, 1.0);
+        out_obs[6] = clip_f(snap.throttle, 1.0);
+        out_obs[7] = clip_f(snap.brake, 1.0);
+        out_obs[8] = snap.on_asphalt ? 1.0f : 0.0f;
+        out_obs[9] = snap.abs_active ? 1.0f : 0.0f;
+        out_obs[10] = snap.tcs_active ? 1.0f : 0.0f;
+        out_obs[11] = snap.esc_active ? 1.0f : 0.0f;
+
+        const double road_hdg = road_.heading_at(ego_s);
+        const double heading_err_rad = wrap_deg(ego_hdg - road_hdg) * radians;
+        const double raw_grade_tan = std::tan(snap.road_grade * radians);
+
+        out_obs[12] = clip_f(ego_lat / kAsphaltHalfWidth);
+        out_obs[13] = clip_f(heading_err_rad / 0.5);
+        out_obs[14] = clip_f(raw_grade_tan / 0.15);
+
+        for (int idx = 0; idx < 5; ++idx) {
+            const double ahead_hdg = road_.heading_at(ego_s + kLookahead[idx]);
+            const double delta_rad = wrap_deg(ahead_hdg - road_hdg) * radians;
+            out_obs[15 + idx] = clip_f(delta_rad / 0.5);
+        }
+        for (int idx = 0; idx < 3; ++idx) {
+            const double h_lo = road_.heading_at(ego_s + kCurvature[idx] - 10.0);
+            const double h_hi = road_.heading_at(ego_s + kCurvature[idx] + 10.0);
+            const double curvature = (wrap_deg(h_hi - h_lo) * radians) / 20.0;
+            out_obs[20 + idx] = clip_f(curvature * 50.0);
+        }
+        const double ahead_grade_tan = std::tan(road_.sample_at(ego_s + 50.0, 0.0).grade * radians);
+        out_obs[23] = clip_f(ahead_grade_tan / 0.15);
+
+        for (int slot = 0; slot < 6; ++slot) {
+            out_obs[24 + slot * 4] = 1.0f;
+        }
+
+        double best_front[3] = {kFrontRangeM + 1.0, kFrontRangeM + 1.0, kFrontRangeM + 1.0};
+        double best_rear[3] = {kRearRangeM + 1.0, kRearRangeM + 1.0, kRearRangeM + 1.0};
+        const bool is_closed = (road_.kind() == GameRoadKind::PolylineClosed) && (road_.total_length() > 1.0);
+        const double road_len = road_.total_length();
+        const double half_len = 0.5 * road_len;
+        const int count = std::min(snap.traffic_count, kMaxGameTraffic);
+
+        for (int i = 0; i < count; ++i) {
+            const auto& car = snap.traffic[i];
+            if (!car.active) continue;
+            const double other_lat = car.lateral;
+            const int lane = (other_lat < -2.25) ? 0 : ((other_lat > 2.25) ? 2 : 1);
+            double ds = car.s - ego_s;
+            if (is_closed) {
+                if (ds > half_len) ds -= road_len;
+                else if (ds < -half_len) ds += road_len;
+            }
+            const double rel_v = (car.speed - ego_speed) / 40.0;
+            const double lat_off = (other_lat - kLaneCenters[lane]) / 4.5;
+            if (ds > 0.0 && ds <= kFrontRangeM && ds < best_front[lane]) {
+                best_front[lane] = ds;
+                const int base = 24 + lane * 8;
+                out_obs[base + 0] = clip_f(ds / kFrontRangeM, 1.0);
+                out_obs[base + 1] = clip_f(rel_v);
+                out_obs[base + 2] = clip_f(lat_off);
+                out_obs[base + 3] = car.braking ? 1.0f : 0.0f;
+            } else if (ds >= -kRearRangeM && ds <= 0.0 && (-ds) < best_rear[lane]) {
+                const double gap = -ds;
+                best_rear[lane] = gap;
+                const int base = 24 + lane * 8 + 4;
+                out_obs[base + 0] = clip_f(gap / kRearRangeM, 1.0);
+                out_obs[base + 1] = clip_f(rel_v);
+                out_obs[base + 2] = clip_f(lat_off);
+                out_obs[base + 3] = (car.signal != 0 || car.hazards != 0) ? 1.0f : 0.0f;
+            }
+        }
     }
 
     int recover_player(const GameWorldConfig& pose, bool check_traffic) {
@@ -194,10 +333,13 @@ public:
 
         const auto k_after = body_.read_kinematics();
         const Vec3 ref_pos = body_.reference_position(k_after);
+        const GameRoadSample player_road = road_.project(ref_pos[0], ref_pos[1]);
+        if (!crossing_actors_.empty()) {
+            step_crossing_actors(player_road.s, ref_pos, k_after);
+        }
         if (!static_obstacles_.empty()) {
             resolve_static_obstacles(ref_pos, k_after);
         }
-        const GameRoadSample player_road = road_.project(ref_pos[0], ref_pos[1]);
         step_traffic(player_road, ref_pos, k_after);
 
         // Compute longitudinal/lateral accelerations in body frame.
@@ -338,6 +480,7 @@ public:
 
     void set_surface_zones(const GameSurfaceZone* items, int count) {
         surface_zones_.clear();
+        settled_cache_.clear();
         if (items && count > 0) {
             const int n = std::min(count, kMaxSurfaceZones);
             surface_zones_.assign(items, items + n);
@@ -349,10 +492,151 @@ public:
         traffic_.set_actor_triggers(items, count);
     }
 
+    void set_crossing_actors(const GameCrossingActor* items, int count) {
+        crossing_actors_.clear();
+        crossing_states_.clear();
+        if (!items || count <= 0) return;
+        const int n = std::min(count, kMaxCrossingActors);
+        crossing_actors_.assign(items, items + n);
+        crossing_states_.resize(n);
+        for (int i = 0; i < n; ++i) {
+            const auto& ca = crossing_actors_[i];
+            auto& st = crossing_states_[i];
+            const auto sp = road_.sample_at(ca.s_station, ca.d_start);
+            st.active = 1;
+            st.triggered = 0;
+            st.kind = ca.kind;
+            st.x = sp.x;
+            st.y = sp.y;
+            st.z = sp.z;
+            st.vx = 0.;
+            st.vy = 0.;
+            const double dir_sign = (ca.d_end >= ca.d_start) ? 1. : -1.;
+            st.heading_deg = sp.heading - dir_sign * 90.;
+            st.s = ca.s_station;
+            st.d = ca.d_start;
+            st.half_width = ca.half_width;
+            st.half_length = ca.half_length;
+            st.height = ca.height;
+        }
+    }
+
+    int get_crossing_actors(GameCrossingState* out_states, int max_count) const {
+        if (!out_states || max_count <= 0) return 0;
+        const int n = std::min(max_count, static_cast<int>(crossing_states_.size()));
+        for (int i = 0; i < n; ++i) out_states[i] = crossing_states_[i];
+        return n;
+    }
+
 private:
     struct CurveBuffer {
         std::vector<double> q, x, m, sq, cb;
     };
+
+    struct SettledKey {
+        int road_seed = 0;
+        double spawn_x = 0., spawn_y = 0., spawn_z = 0.;
+        double spawn_heading_deg = 0., spawn_pitch_deg = 0.;
+        double asphalt_mu = 1., grass_mu = 0.65, grass_rolling_scale = 3.0;
+        int abs_enabled = 0, tcs_enabled = 0, esc_enabled = 0, settle_on_create = 0;
+        bool operator==(const SettledKey& o) const {
+            return road_seed == o.road_seed &&
+                   spawn_x == o.spawn_x && spawn_y == o.spawn_y && spawn_z == o.spawn_z &&
+                   spawn_heading_deg == o.spawn_heading_deg && spawn_pitch_deg == o.spawn_pitch_deg &&
+                   asphalt_mu == o.asphalt_mu && grass_mu == o.grass_mu &&
+                   grass_rolling_scale == o.grass_rolling_scale &&
+                   abs_enabled == o.abs_enabled && tcs_enabled == o.tcs_enabled &&
+                   esc_enabled == o.esc_enabled && settle_on_create == o.settle_on_create;
+        }
+    };
+
+    struct SettledEntry {
+        SettledKey key;
+        RigidBody body;
+        Powertrain drive;
+        SteeringRack steering;
+        Brakes brakes;
+        Traction traction;
+        Stability stability;
+        WheelState wheels[4];
+        std::array<double, 10> port_torques;
+        double engine_torque = 0., drive_torque = 0.;
+        bool wheel_asphalt[4]{true, true, true, true};
+        bool pending = false, esc_active = false;
+        Vec3 previous_velocity{};
+        double last_throttle = 0., last_brake = 0., last_aero_drag = 0., last_rolling_drag = 0.;
+        double last_ax = 0., last_ay = 0., observed_yaw = 0., observed_beta = 0.;
+        int solver_fail_count = 0, half_step_retry_count = 0, emergency_damped_count = 0, last_solver_status = 0;
+    };
+
+    SettledKey make_settled_key(const GameWorldConfig& c) const {
+        return {
+            road_.seed(),
+            c.spawn_x, c.spawn_y, c.spawn_z,
+            c.spawn_heading_deg, c.spawn_pitch_deg,
+            c.asphalt_mu, c.grass_mu, c.grass_rolling_scale,
+            c.abs_enabled, c.tcs_enabled, c.esc_enabled, c.settle_on_create,
+        };
+    }
+
+    bool try_restore_settled(const GameWorldConfig& c) {
+        const SettledKey key = make_settled_key(c);
+        for (const auto& e : settled_cache_) {
+            if (e.key == key) {
+                body_ = e.body;
+                drive_ = e.drive;
+                steering_ = e.steering;
+                brakes_ = e.brakes;
+                traction_ = e.traction;
+                stability_ = e.stability;
+                std::copy_n(e.wheels, 4, wheels_);
+                port_torques_ = e.port_torques;
+                engine_torque_ = e.engine_torque;
+                drive_torque_ = e.drive_torque;
+                std::copy_n(e.wheel_asphalt, 4, wheel_asphalt_);
+                pending_ = e.pending;
+                esc_active_ = e.esc_active;
+                previous_velocity_ = e.previous_velocity;
+                last_throttle_ = e.last_throttle;
+                last_brake_ = e.last_brake;
+                last_aero_drag_ = e.last_aero_drag;
+                last_rolling_drag_ = e.last_rolling_drag;
+                last_ax_ = e.last_ax;
+                last_ay_ = e.last_ay;
+                observed_yaw_ = e.observed_yaw;
+                observed_beta_ = e.observed_beta;
+                solver_fail_count_ = e.solver_fail_count;
+                half_step_retry_count_ = e.half_step_retry_count;
+                emergency_damped_count_ = e.emergency_damped_count;
+                last_solver_status_ = e.last_solver_status;
+                impact_count_ = 0;
+                seed_valid_ = inv_valid_ = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void store_settled(const GameWorldConfig& c) {
+        static constexpr std::size_t kMaxSettledEntries = 128;
+        if (settled_cache_.size() >= kMaxSettledEntries) {
+            settled_cache_.erase(settled_cache_.begin());
+        }
+        SettledEntry e{
+            make_settled_key(c),
+            body_, drive_, steering_, brakes_, traction_, stability_,
+            {wheels_[0], wheels_[1], wheels_[2], wheels_[3]},
+            port_torques_,
+            engine_torque_, drive_torque_,
+            {wheel_asphalt_[0], wheel_asphalt_[1], wheel_asphalt_[2], wheel_asphalt_[3]},
+            pending_, esc_active_,
+            previous_velocity_,
+            last_throttle_, last_brake_, last_aero_drag_, last_rolling_drag_,
+            last_ax_, last_ay_, observed_yaw_, observed_beta_,
+            solver_fail_count_, half_step_retry_count_, emergency_damped_count_, last_solver_status_,
+        };
+        settled_cache_.push_back(std::move(e));
+    }
 
     static void copy_curve(const LabNormalCurve& src, LabNormalCurve& dst, CurveBuffer& buf) {
         dst = src;
@@ -1033,6 +1317,70 @@ private:
         }
     }
 
+    void step_crossing_actors(double ego_s, const Vec3& ref_pos, const Kinematics& pk) {
+        const double fx = pk.rotation[0][1], fy = pk.rotation[1][1];
+        const double rx = pk.rotation[0][0], ry = pk.rotation[1][0];
+        const double p_hw = cfg_.body_half_width > 0. ? cfg_.body_half_width : 0.92;
+        const double p_hl = cfg_.body_half_length > 0. ? cfg_.body_half_length : 2.15;
+        traffic_sim::Obb2D player_obb{ref_pos[0], ref_pos[1], {rx, ry}, {fx, fy}, p_hw, p_hl};
+
+        for (int i = 0; i < static_cast<int>(crossing_actors_.size()); ++i) {
+            const auto& ca = crossing_actors_[i];
+            auto& st = crossing_states_[i];
+            if (!st.active) continue;
+            if (!st.triggered && ego_s >= ca.trigger_ego_s) {
+                st.triggered = 1;
+            }
+            const double prev_x = st.x;
+            const double prev_y = st.y;
+            if (st.triggered) {
+                const double diff = ca.d_end - st.d;
+                const double step_d = std::max(0.0, ca.cross_speed_mps) * tick_dt;
+                if (std::abs(diff) <= step_d) {
+                    st.d = ca.d_end;
+                } else {
+                    st.d += (diff >= 0. ? 1. : -1.) * step_d;
+                }
+            }
+            const auto sp = road_.sample_at(ca.s_station, st.d);
+            st.x = sp.x;
+            st.y = sp.y;
+            st.z = sp.z;
+            st.vx = (st.x - prev_x) / tick_dt;
+            st.vy = (st.y - prev_y) / tick_dt;
+            const double dir_sign = (ca.d_end >= ca.d_start) ? 1. : -1.;
+            st.heading_deg = sp.heading - dir_sign * 90.;
+            if (!ca.collidable || ca.half_width <= 0. || ca.half_length <= 0.) continue;
+
+            const double rad = st.heading_deg * radians;
+            const double orx = std::cos(rad), ory = std::sin(rad);
+            const double ofx = -std::sin(rad), ofy = std::cos(rad);
+            traffic_sim::Obb2D obs_obb{st.x, st.y, {orx, ory}, {ofx, ofy}, ca.half_width, ca.half_length};
+            double nx = 0., ny = 0., depth = 0.;
+            if (!traffic_sim::obb_overlap_2d(player_obb, obs_obb, nx, ny, depth)) continue;
+
+            const double push = depth + 0.004;
+            const double delta[3] = {nx * push, ny * push, 0.};
+            translate_whole_vehicle(delta);
+            player_obb.cx += nx * push;
+            player_obb.cy += ny * push;
+            const double pt[3] = {0.5 * (player_obb.cx + st.x), 0.5 * (player_obb.cy + st.y), ref_pos[2]};
+            const double normal[3] = {nx, ny, 0.};
+            const double vn = (body_.linear_vel[0] - st.vx) * nx + (body_.linear_vel[1] - st.vy) * ny;
+            if (vn < 0.) {
+                const double k_n = effective_inv_mass(pt, normal);
+                const double j_n = -(1. + 0.2) * vn / std::max(1e-9, k_n);
+                const double imp[3] = {j_n * nx, j_n * ny, 0.};
+                apply_body_impulse(pt, imp);
+                push_impact(4, 0, i, -vn, j_n, 0.);
+            }
+            if ((tick_ - last_obstacle_collision_tick_) >= 24) {
+                ++collisions_;
+                last_obstacle_collision_tick_ = tick_;
+            }
+        }
+    }
+
     void resolve_static_obstacles(const Vec3& ref_pos, const Kinematics& pk) {
         const double p_hw = cfg_.body_half_width > 0. ? cfg_.body_half_width : 0.92;
         const double p_hl = cfg_.body_half_length > 0. ? cfg_.body_half_length : 2.15;
@@ -1156,6 +1504,9 @@ private:
     double last_ax_ = 0., last_ay_ = 0., observed_yaw_ = 0., observed_beta_ = 0.;
     std::vector<GameStaticObstacle> static_obstacles_;
     std::vector<GameSurfaceZone> surface_zones_;
+    std::vector<GameCrossingActor> crossing_actors_;
+    std::vector<GameCrossingState> crossing_states_;
+    std::vector<SettledEntry> settled_cache_;
     traffic_sim::TrafficSystem traffic_;
 };
 
@@ -1297,6 +1648,81 @@ FAST_GAME_API int fast_game_set_actor_triggers(
     if (!handle) return -1;
     try {
         static_cast<fast_solver::FastGameWorld*>(handle)->set_actor_triggers(items, count);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_set_crossing_actors(
+    void* handle,
+    const fast_solver::GameCrossingActor* items,
+    int count) {
+    if (!handle) return -1;
+    try {
+        static_cast<fast_solver::FastGameWorld*>(handle)->set_crossing_actors(items, count);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_get_crossing_actors(
+    void* handle,
+    fast_solver::GameCrossingState* out_states,
+    int max_count) {
+    if (!handle) return -1;
+    try {
+        return static_cast<fast_solver::FastGameWorld*>(handle)->get_crossing_actors(out_states, max_count);
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_step_batch(
+    void* handle,
+    const fast_solver::Command* commands,
+    int count,
+    fast_solver::GameSnapshot* out_snapshot,
+    float* out_obs48) {
+    if (!handle || !commands || count <= 0) return -1;
+    try {
+        return static_cast<fast_solver::FastGameWorld*>(handle)->step_batch(commands, count, out_snapshot, out_obs48);
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_extract_obs(
+    void* handle,
+    const fast_solver::GameSnapshot* snapshot_or_null,
+    float* out_obs48) {
+    if (!handle || !out_obs48) return -1;
+    try {
+        const auto* world = static_cast<const fast_solver::FastGameWorld*>(handle);
+        if (snapshot_or_null) {
+            world->extract_rl_obs(*snapshot_or_null, out_obs48);
+        } else {
+            fast_solver::GameSnapshot snap;
+            world->snapshot(snap);
+            world->extract_rl_obs(snap, out_obs48);
+        }
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+FAST_GAME_API int fast_game_reset_seed(
+    void* handle,
+    int road_seed,
+    const fast_solver::GameWorldConfig* world_cfg,
+    fast_solver::GameSnapshot* out_snapshot,
+    float* out_obs48) {
+    if (!handle || !world_cfg) return -1;
+    try {
+        static_cast<fast_solver::FastGameWorld*>(handle)->reset_with_seed(
+            road_seed, *world_cfg, out_snapshot, out_obs48);
         return 0;
     } catch (...) {
         return -2;

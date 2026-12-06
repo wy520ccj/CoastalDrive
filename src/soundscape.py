@@ -2,11 +2,14 @@
 
 import math
 
+from audio.ambient import AmbientAudio
 from audio.cues import CueAudio
 from audio.driving import DrivingAudio
 from audio.engine import EngineAudio
 from audio.impact import ImpactAudio
 from audio.music import MusicAudio
+from audio.vehicle_fx import VehicleFxAudio
+from audio.weather import WeatherAudio
 from paths import resource_root
 
 
@@ -19,6 +22,9 @@ class Soundscape:
         self.impact_audio = ImpactAudio(base, directory)
         self.music = MusicAudio(base, directory, radio_station)
         self.cues = CueAudio(base, directory)
+        self.weather_audio = WeatherAudio(base, directory)
+        self.vehicle_fx = VehicleFxAudio(base, directory)
+        self.ambient_audio = AmbientAudio(base, directory)
         self.master_volume = master_volume / 100
         self.effects_volume = effects_volume / 100
         self.engine_volume = engine_volume / 100
@@ -40,8 +46,16 @@ class Soundscape:
     def set_impact_diagnostic(self, diagnostic):
         self.impact_audio.set_diagnostic(diagnostic)
 
+    def play_horn(self):
+        master = 0.0 if self.muted else self.master_volume
+        self.vehicle_fx.play_horn(master * self.effects_volume)
+
+    def play_ignition(self):
+        master = 0.0 if self.muted else self.master_volume
+        self.vehicle_fx.play_ignition(master * self.effects_volume * self.engine_volume)
+
     def update(self, state, phase, control, audio_dt=None, *, countdown_ticks=0,
-               music_preview=False):
+               music_preview=False, weather=None, scene_context=None, map_id=None):
         dt = audio_dt if audio_dt is not None else (
             1 / 120 if self.last_time is None else state.time - self.last_time)
         dt = max(0, min(0.1, dt))
@@ -55,6 +69,8 @@ class Soundscape:
             self.engine_audio.stop()
             self.driving_audio.stop()
             self.cues.stop()
+            self.weather_audio.stop()
+            self.vehicle_fx.stop()
         if driving:
             self.results_impacts_consumed = False
         accept = value == "driving"
@@ -72,8 +88,27 @@ class Soundscape:
         throttle = state.player.throttle if control is None else control.throttle
         self.engine_audio.update(state.player, throttle, dt, engine_scale * duck, driving)
         self.driving_audio.update(state.player, dt, engine_scale * duck, driving)
-        self.music.update(value, dt, master * self.music_volume,
-                          0.55 if duck < 0.96 else 1.0, preview=music_preview)
+        self.vehicle_fx.update(state, throttle, control, dt, engine_scale * duck, value == "driving")
+        self.weather_audio.update(weather, dt, scale, driving or value == "menu")
+        self.ambient_audio.update(
+            phase_value=value,
+            speed=state.player.speed,
+            offroad=state.player.surface != "asphalt",
+            weather=weather,
+            scene_context=scene_context,
+            map_id=map_id,
+            dt=dt,
+            scale=scale * duck,
+        )
+        self.music.update(
+            value,
+            dt,
+            master * self.music_volume,
+            0.55 if duck < 0.96 else 1.0,
+            preview=music_preview,
+            scene_context=scene_context,
+            map_id=map_id,
+        )
         if value == "countdown":
             second = math.ceil(countdown_ticks / 120)
             if second > 0 and second != self.countdown_second:
@@ -110,8 +145,11 @@ class Soundscape:
         if scale * self.engine_volume == 0:
             self.engine_audio.stop()
             self.driving_audio.stop()
+            self.vehicle_fx.stop()
         if scale == 0:
             self.impact_audio.stop()
+            self.weather_audio.stop()
+            self.ambient_audio.stop()
         if master * self.music_volume == 0:
             self.music.stop(preserve=True)
 
@@ -123,4 +161,7 @@ class Soundscape:
         self.impact_audio.stop()
         self.music.stop()
         self.cues.stop()
+        self.weather_audio.stop()
+        self.vehicle_fx.stop()
+        self.ambient_audio.stop()
         self.closed = True

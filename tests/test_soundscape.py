@@ -74,10 +74,11 @@ def contact(tick=1, *, tangent=8.0, impulse=150, source=1):
                         (0.8, 0, 0.4), (-1, 0, 0), "right", tick)
 
 
-def frame(time, impacts=(), contacts=(), *, epoch=1, rpm=3500, speed=18):
+def frame(time, impacts=(), contacts=(), *, epoch=1, rpm=3500, speed=18, traffic=(), events=()):
     player = CarState((0, 0, 1), throttle=0.5, speed=speed, rpm=rpm)
     return SimpleNamespace(time=time, impacts=impacts, contacts=contacts,
-                           contact_epoch=epoch, player=player, collisions=0)
+                           contact_epoch=epoch, player=player, collisions=0,
+                           traffic=traffic, events=events)
 
 
 def phase(value):

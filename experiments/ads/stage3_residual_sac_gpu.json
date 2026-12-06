@@ -1,0 +1,21 @@
+{
+  "name": "Stage 3B: Off-Policy Residual-Frenet SAC on RTX 4060 CUDA",
+  "backend": "sb3",
+  "algo": "sac",
+  "vec_env": "subproc",
+  "device": "cuda",
+  "scenarios": "procedural_highway_mix,highway_cutin_dry,workzone_lane_drop,split_mu_emergency_avoid,double_merge_squeeze",
+  "eval_scenarios": "highway_cutin_dry,workzone_lane_drop,split_mu_emergency_avoid,convoy_chain_hard_brake",
+  "obs_mode": "vector",
+  "action_mode": "residual_frenet",
+  "sensor_mode": "realistic",
+  "latency_steps": 1,
+  "timesteps": 24576,
+  "n_envs": 6,
+  "buffer_size": 60000,
+  "batch_size": 256,
+  "eval_freq": 8192,
+  "learning_rate": 0.0003,
+  "gamma": 0.99,
+  "seed": 77
+}

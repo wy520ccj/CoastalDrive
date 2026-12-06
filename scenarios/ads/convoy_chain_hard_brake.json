@@ -1,0 +1,23 @@
+{
+  "id": "convoy_chain_hard_brake",
+  "name": "三车编队前车连环急刹避险",
+  "domain": "highway",
+  "description": "高速中道密集车队巡航，自车驶至 110 m 与 220 m 时连续触发前方车辆全力急刹（刹车灯点亮 + 强减速度），检验交互预测与 S-T 避撞规划。",
+  "map_id": "expressway-amber",
+  "track": "endless",
+  "road_shape": "hills",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 214,
+  "max_duration_s": 34.0,
+  "asphalt_mu": 0.92,
+  "wind": [1.5, 0.0, 0.0],
+  "traffic_count": 12,
+  "traffic_scenario": 1,
+  "traffic_intensity": 0.65,
+  "speed_limit_mps": 32.0,
+  "triggers": [
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 110.0, "action_kind": "hard_brake", "action_param": 0.92, "duration_s": 2.6},
+    {"actor_slot": -1, "trigger_kind": "ego_s_reach", "trigger_value": 220.0, "action_kind": "hard_brake", "action_param": 0.95, "duration_s": 2.8}
+  ],
+  "goal": {"kind": "distance", "target_s": 560.0}
+}

@@ -11,17 +11,19 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 
-# Windows 下以 CLI 启动 SB3 训练时需先初始化 PyTorch CUDA 运行时，再加载 C++20 MinGW fast_game_engine.dll
-if __name__ == "__main__" and ("--backend" not in sys.argv or "numpy" not in sys.argv):
+# Windows 下以 CLI 或 SubprocVecEnv 子进程启动 SB3 训练时需先初始化 PyTorch，再加载 C++20 DLL
+if __name__ in ("__main__", "__mp_main__") and ("--backend" not in sys.argv or "numpy" not in sys.argv):
     try:
         import torch as _preload_torch  # noqa: F401
     except ImportError:
@@ -34,25 +36,107 @@ for p in (REPO_ROOT, SRC_DIR):
         sys.path.insert(0, str(p))
 
 from ads.controllers.mpc import LateralMPCController
-from ads.gym_env import ADSUniversalGymEnv, encode_ego_compact, encode_vector_obs
+from ads.evaluator import run_episode
+from ads.gym_env import (
+    ADSUniversalGymEnv,
+    LearnedPolicyADAgent,
+    encode_ego_compact,
+    encode_vector_obs,
+)
 from ads.perception import LIDAR_MAX_RANGE_M, LIDAR_RAYS, SensorConfig, SensorModel
 from ads.planners.frenet_lattice import FrenetLatticePlanner
 from ads.scenario import ADSWorld, load_scenario_catalog
 
 
-class NumpyMLPModel:
-    """零 PyTorch 依赖的两层 Tanh MLP 推理器，兼容 SB3 的 .predict(obs, deterministic=True) 契约。"""
+def _make_ads_env(
+    scenarios: str,
+    sensor_mode: str,
+    latency_steps: int,
+    obs_mode: str,
+    action_mode: str,
+    seed: int,
+) -> ADSUniversalGymEnv:
+    """顶层可 Pickle 环境工厂，支持 Windows SubprocVecEnv 多核并行采样。"""
+    scfg = SensorConfig(
+        mode=sensor_mode,
+        latency_steps=latency_steps,
+        enable_lidar=(obs_mode == "lidar"),
+        enable_bev=(obs_mode == "bev"),
+    )
+    return ADSUniversalGymEnv(
+        scenarios=scenarios,
+        sensor_config=scfg,
+        obs_mode=obs_mode,
+        action_mode=action_mode,
+        seed=seed,
+    )
 
-    def __init__(self, w1: np.ndarray, b1: np.ndarray, w2: np.ndarray, b2: np.ndarray, w3: np.ndarray, b3: np.ndarray) -> None:
+
+def _plot_learning_curve(curve_rows: list[dict], out_png: Path, title: str) -> None:
+    if len(curve_rows) < 2:
+        return
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    steps = [r["timesteps"] for r in curve_rows]
+    scores = [r["mean_score"] for r in curve_rows]
+    pass_rates = [r["pass_rate_pct"] for r in curve_rows]
+    fig, ax1 = plt.subplots(figsize=(7.6, 4.2), dpi=130)
+    ax1.plot(steps, scores, color="#1f77b4", marker="o", linewidth=2.2, label="SIL Mean Score (0-100)")
+    ax1.set_xlabel("Environment Timesteps")
+    ax1.set_ylabel("SIL Mean Score", color="#1f77b4")
+    ax1.set_ylim(0, 105)
+    ax1.grid(True, alpha=0.25)
+
+    ax2 = ax1.twinx()
+    ax2.plot(steps, pass_rates, color="#2ca02c", linestyle="--", marker="s", linewidth=2.0, label="Pass Rate (%)")
+    ax2.set_ylabel("Pass Rate (%)", color="#2ca02c")
+    ax2.set_ylim(0, 105)
+
+    plt.title(title)
+    fig.tight_layout()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png)
+    plt.close(fig)
+
+
+class NumpyMLPModel:
+    """零 PyTorch 依赖的两层 MLP 推理器（支持 Tanh/ReLU 隐层与线性/Tanh 输出），兼容 SB3 .predict() 契约。"""
+
+    def __init__(
+        self,
+        w1: np.ndarray,
+        b1: np.ndarray,
+        w2: np.ndarray,
+        b2: np.ndarray,
+        w3: np.ndarray,
+        b3: np.ndarray,
+        *,
+        squash_output: bool = True,
+        hidden_act: str = "tanh",
+    ) -> None:
         self.w1 = np.asarray(w1, dtype=np.float32)
         self.b1 = np.asarray(b1, dtype=np.float32)
         self.w2 = np.asarray(w2, dtype=np.float32)
         self.b2 = np.asarray(b2, dtype=np.float32)
         self.w3 = np.asarray(w3, dtype=np.float32)
         self.b3 = np.asarray(b3, dtype=np.float32)
+        self.squash_output = bool(squash_output)
+        self.hidden_act = str(hidden_act).lower()
 
     @classmethod
-    def random_init(cls, obs_dim: int, act_dim: int = 2, hidden: int = 64, seed: int = 0) -> NumpyMLPModel:
+    def random_init(
+        cls,
+        obs_dim: int,
+        act_dim: int = 2,
+        hidden: int = 64,
+        seed: int = 0,
+        *,
+        squash_output: bool = True,
+        hidden_act: str = "tanh",
+    ) -> NumpyMLPModel:
         rng = np.random.default_rng(seed)
         return cls(
             w1=rng.normal(0.0, 1.0 / np.sqrt(obs_dim), (hidden, obs_dim)).astype(np.float32),
@@ -61,14 +145,19 @@ class NumpyMLPModel:
             b2=np.zeros(hidden, dtype=np.float32),
             w3=rng.normal(0.0, 0.05, (act_dim, hidden)).astype(np.float32),
             b3=np.zeros(act_dim, dtype=np.float32),
+            squash_output=squash_output,
+            hidden_act=hidden_act,
         )
 
     def predict(self, obs: np.ndarray, deterministic: bool = True) -> tuple[np.ndarray, None]:
         del deterministic
         x = np.asarray(obs, dtype=np.float32).reshape(-1)
-        h1 = np.tanh(self.w1 @ x + self.b1)
-        h2 = np.tanh(self.w2 @ h1 + self.b2)
-        out = np.tanh(self.w3 @ h2 + self.b3)
+        z1 = self.w1 @ x + self.b1
+        h1 = np.maximum(0.0, z1) if self.hidden_act == "relu" else np.tanh(z1)
+        z2 = self.w2 @ h1 + self.b2
+        h2 = np.maximum(0.0, z2) if self.hidden_act == "relu" else np.tanh(z2)
+        z3 = self.w3 @ h2 + self.b3
+        out = np.tanh(z3) if self.squash_output else z3
         return np.clip(out, -1.0, 1.0), None
 
     def to_flat(self) -> np.ndarray:
@@ -82,10 +171,13 @@ class NumpyMLPModel:
             sz = int(np.prod(sh))
             arrs.append(flat[off : off + sz].reshape(sh).astype(np.float32))
             off += sz
-        return NumpyMLPModel(*arrs)
+        return NumpyMLPModel(*arrs, squash_output=self.squash_output, hidden_act=self.hidden_act)
 
     def save_npz(self, path: Path, meta: dict | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        meta_out = dict(meta or {})
+        meta_out["squash_output"] = self.squash_output
+        meta_out["hidden_act"] = self.hidden_act
         np.savez(
             path,
             w1=self.w1,
@@ -94,35 +186,73 @@ class NumpyMLPModel:
             b2=self.b2,
             w3=self.w3,
             b3=self.b3,
-            meta_json=np.array(json.dumps(meta or {}, ensure_ascii=False)),
+            meta_json=np.array(json.dumps(meta_out, ensure_ascii=False)),
         )
 
     @classmethod
     def load_npz(cls, path: Path) -> tuple[NumpyMLPModel, dict]:
         data = np.load(path, allow_pickle=False)
         meta = json.loads(str(data["meta_json"])) if "meta_json" in data else {}
-        return cls(data["w1"], data["b1"], data["w2"], data["b2"], data["w3"], data["b3"]), meta
+        squash = bool(meta.get("squash_output", True))
+        h_act = str(meta.get("hidden_act", "tanh"))
+        return (
+            cls(data["w1"], data["b1"], data["w2"], data["b2"], data["w3"], data["b3"], squash_output=squash, hidden_act=h_act),
+            meta,
+        )
+
+
+def extract_sb3_numpy_actor(model) -> NumpyMLPModel | None:
+    """从 SB3 MlpPolicy（PPO 或 SAC）无损提取纯 NumPy Actor 推理器（单步 < 0.02 ms，零线程锁竞争）。"""
+    try:
+        from torch import nn
+
+        policy = model.policy
+        # 1. PPO MlpPolicy: policy.mlp_extractor.policy_net + linear policy.action_net (无 tanh)
+        if hasattr(policy, "mlp_extractor") and hasattr(policy, "action_net"):
+            net = policy.mlp_extractor.policy_net
+            linears = [m for m in net if isinstance(m, nn.Linear)]
+            act_layer = policy.action_net
+            if len(linears) == 2 and isinstance(act_layer, nn.Linear):
+                is_relu = any(isinstance(m, nn.ReLU) for m in net)
+                return NumpyMLPModel(
+                    linears[0].weight.detach().cpu().numpy(),
+                    linears[0].bias.detach().cpu().numpy(),
+                    linears[1].weight.detach().cpu().numpy(),
+                    linears[1].bias.detach().cpu().numpy(),
+                    act_layer.weight.detach().cpu().numpy(),
+                    act_layer.bias.detach().cpu().numpy(),
+                    squash_output=False,
+                    hidden_act="relu" if is_relu else "tanh",
+                )
+        # 2. SAC MlpPolicy: policy.actor.latent_pi + policy.actor.mu (确定性输出经 tanh 压缩)
+        if hasattr(policy, "actor") and hasattr(policy.actor, "latent_pi") and hasattr(policy.actor, "mu"):
+            net = policy.actor.latent_pi
+            linears = [m for m in net if isinstance(m, nn.Linear)]
+            mu_layer = policy.actor.mu
+            if len(linears) == 2 and isinstance(mu_layer, nn.Linear):
+                is_relu = any(isinstance(m, nn.ReLU) for m in net)
+                return NumpyMLPModel(
+                    linears[0].weight.detach().cpu().numpy(),
+                    linears[0].bias.detach().cpu().numpy(),
+                    linears[1].weight.detach().cpu().numpy(),
+                    linears[1].bias.detach().cpu().numpy(),
+                    mu_layer.weight.detach().cpu().numpy(),
+                    mu_layer.bias.detach().cpu().numpy(),
+                    squash_output=True,
+                    hidden_act="relu" if is_relu else "tanh",
+                )
+        return None
+    except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 def export_sb3_mlp_to_npz(model, out_path: Path, meta: dict) -> bool:
-    """将 SB3 MlpPolicy（PPO）的 actor 线性层无损导出为纯 NumPy .npz 权重。"""
-    try:
-        policy = model.policy
-        net = policy.mlp_extractor.policy_net
-        linear_layers = [m for m in net if hasattr(m, "weight") and hasattr(m, "bias")]
-        act_layer = policy.action_net
-        if len(linear_layers) != 2 or not hasattr(act_layer, "weight"):
-            return False
-        w1 = linear_layers[0].weight.detach().cpu().numpy().astype(np.float32)
-        b1 = linear_layers[0].bias.detach().cpu().numpy().astype(np.float32)
-        w2 = linear_layers[1].weight.detach().cpu().numpy().astype(np.float32)
-        b2 = linear_layers[1].bias.detach().cpu().numpy().astype(np.float32)
-        w3 = act_layer.weight.detach().cpu().numpy().astype(np.float32)
-        b3 = act_layer.bias.detach().cpu().numpy().astype(np.float32)
-        NumpyMLPModel(w1, b1, w2, b2, w3, b3).save_npz(out_path, meta=meta)
-        return True
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+    """将 SB3 MlpPolicy（PPO/SAC）的 actor 层逐位无损导出为纯 NumPy .npz 权重。"""
+    actor = extract_sb3_numpy_actor(model)
+    if actor is None:
         return False
+    actor.save_npz(out_path, meta=meta)
+    return True
 
 
 def collect_expert_demos(
@@ -192,9 +322,59 @@ def collect_expert_demos(
 def _train_sb3(cfg: dict, out_dir: Path) -> dict:
     import torch
     from stable_baselines3 import PPO, SAC, TD3
+    from stable_baselines3.common.callbacks import BaseCallback
     from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-    from stable_baselines3.common.vec_env import DummyVecEnv
+    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
     from torch import nn
+
+    class _SILEvalCallback(BaseCallback):
+        """训练期间定期在留出场景上执行真实 C++20 SIL 评测并保存最佳检查点与曲线。"""
+
+        def __init__(self, eval_specs, eval_sensor: SensorConfig, eval_freq: int) -> None:
+            super().__init__(verbose=0)
+            self.eval_specs = eval_specs
+            self.eval_sensor = eval_sensor
+            self.eval_freq = max(512, int(eval_freq))
+            self.next_eval = self.eval_freq
+            self.best_score = -1.0
+            self.curve: list[dict] = []
+            self.t_start = time.perf_counter()
+
+        def _run_eval(self) -> None:
+            agent = LearnedPolicyADAgent(
+                self.model,
+                name="EvalPolicy",
+                obs_mode=cfg["obs_mode"],
+                action_mode=cfg["action_mode"],
+            )
+            eps = [run_episode(sp, agent, sensor_config=self.eval_sensor, seed=sp.seed + 77) for sp in self.eval_specs]
+            mean_score = round(float(np.mean([e.ads_score for e in eps])), 1)
+            pass_pct = round(100.0 * sum(1 for e in eps if e.passed) / max(1, len(eps)), 1)
+            cols = sum(e.collisions for e in eps)
+            row = {
+                "timesteps": int(self.num_timesteps),
+                "mean_score": mean_score,
+                "pass_rate_pct": pass_pct,
+                "collisions": int(cols),
+                "elapsed_s": round(time.perf_counter() - self.t_start, 1),
+            }
+            self.curve.append(row)
+            print(
+                f"  [Eval @ {self.num_timesteps:6d} steps] pass={pass_pct:5.1f}% score={mean_score:5.1f} col={cols} ({row['elapsed_s']:.1f}s)",
+                flush=True,
+            )
+            if mean_score >= self.best_score:
+                self.best_score = mean_score
+                out_dir.mkdir(parents=True, exist_ok=True)
+                self.model.save(str(out_dir / "best_model.zip"))
+                if cfg["obs_mode"] != "bev" and cfg["algo"].lower() == "ppo":
+                    export_sb3_mlp_to_npz(self.model, out_dir / "best_policy_numpy.npz", {"best_score": mean_score})
+
+        def _on_step(self) -> bool:
+            if self.num_timesteps >= self.next_eval:
+                self._run_eval()
+                self.next_eval += self.eval_freq
+            return True
 
     class BEVCnnExtractor(BaseFeaturesExtractor):
         """针对 6x64x64 鸟瞰栅格 + 16 维自车状态的轻量 CNN-MLP 特征融合网络（RTX 4060 友好）。"""
@@ -229,28 +409,22 @@ def _train_sb3(cfg: dict, out_dir: Path) -> dict:
             ego_feat = self.ego_net(observations["ego"])
             return self.fuse(torch.cat([bev_feat, ego_feat], dim=1))
 
-    sensor_cfg = SensorConfig(
-        mode=cfg["sensor_mode"],
-        latency_steps=int(cfg.get("latency_steps", 0)),
-        enable_lidar=(cfg["obs_mode"] == "lidar"),
-        enable_bev=(cfg["obs_mode"] == "bev"),
-    )
     n_envs = max(1, int(cfg.get("n_envs", 4)))
     seed = int(cfg.get("seed", 42))
-
-    def make_env(idx: int):
-        def _init():
-            return ADSUniversalGymEnv(
-                scenarios=cfg["scenarios"],
-                sensor_config=sensor_cfg,
-                obs_mode=cfg["obs_mode"],
-                action_mode=cfg["action_mode"],
-                seed=seed + idx * 101,
-            )
-
-        return _init
-
-    vec_env = DummyVecEnv([make_env(i) for i in range(n_envs)])
+    env_fns = [
+        partial(
+            _make_ads_env,
+            cfg["scenarios"],
+            cfg["sensor_mode"],
+            int(cfg.get("latency_steps", 0)),
+            cfg["obs_mode"],
+            cfg["action_mode"],
+            seed + i * 101,
+        )
+        for i in range(n_envs)
+    ]
+    vec_mode = str(cfg.get("vec_env", "dummy")).lower()
+    vec_env = SubprocVecEnv(env_fns, start_method="spawn") if (vec_mode == "subproc" and n_envs > 1) else DummyVecEnv(env_fns)
     device = cfg.get("device", "auto")
     if device == "cuda" and not torch.cuda.is_available():
         device = "cpu"
@@ -322,24 +496,43 @@ def _train_sb3(cfg: dict, out_dir: Path) -> dict:
     else:
         raise ValueError(f"不支持的 SB3 算法：{algo_name}")
 
-    # 可选行为克隆预训练热启动
+    # 可选行为克隆预训练热启动（仅在动作空间一致时执行，并与 SB3 PPO 线性输出头对齐）
     bc_path = cfg.get("bc_demos", "")
     if bc_path and obs_mode != "bev" and algo_name == "ppo":
-        demo = np.load(bc_path)
-        obs_t = torch.tensor(demo["obs"], dtype=torch.float32, device=model.device)
-        act_t = torch.tensor(demo["actions"], dtype=torch.float32, device=model.device)
-        opt = torch.optim.Adam(model.policy.parameters(), lr=1e-3)
-        for _ in range(int(cfg.get("bc_epochs", 25))):
-            opt.zero_grad()
-            feat = model.policy.extract_features(obs_t)
-            latent_pi = model.policy.mlp_extractor.forward_actor(feat)
-            pred = torch.tanh(model.policy.action_net(latent_pi))
-            loss = nn.functional.mse_loss(pred, act_t)
-            loss.backward()
-            opt.step()
+        if cfg["action_mode"] != "direct":
+            print(f"[BC] 跳过直接控制示范热启动：当前 action_mode={cfg['action_mode']!r} 与 direct 示范动作语义不一致", flush=True)
+        else:
+            demo = np.load(bc_path)
+            obs_t = torch.tensor(demo["obs"], dtype=torch.float32, device=model.device)
+            act_t = torch.tensor(demo["actions"], dtype=torch.float32, device=model.device)
+            opt = torch.optim.Adam(model.policy.parameters(), lr=1e-3)
+            for _ in range(int(cfg.get("bc_epochs", 25))):
+                opt.zero_grad()
+                feat = model.policy.extract_features(obs_t)
+                latent_pi = model.policy.mlp_extractor.forward_actor(feat)
+                pred = torch.clamp(model.policy.action_net(latent_pi), -1.0, 1.0)
+                loss = nn.functional.mse_loss(pred, act_t)
+                loss.backward()
+                opt.step()
 
     total_steps = int(cfg["timesteps"])
-    model.learn(total_timesteps=total_steps, progress_bar=False)
+    eval_cb = None
+    eval_freq = int(cfg.get("eval_freq", 0))
+    if eval_freq > 0:
+        cat = load_scenario_catalog()
+        eval_ids = [s.strip() for s in str(cfg.get("eval_scenarios", "workzone_lane_drop,split_mu_emergency_avoid,highway_cutin_wet")).split(",") if s.strip() in cat]
+        if eval_ids:
+            eval_scfg = SensorConfig(
+                mode=cfg["sensor_mode"],
+                latency_steps=int(cfg.get("latency_steps", 0)),
+                enable_lidar=(cfg["obs_mode"] == "lidar"),
+                enable_bev=(cfg["obs_mode"] == "bev"),
+            )
+            eval_cb = _SILEvalCallback([cat[sid] for sid in eval_ids], eval_scfg, eval_freq)
+
+    model.learn(total_timesteps=total_steps, callback=eval_cb, progress_bar=False)
+    if eval_cb is not None and (not eval_cb.curve or eval_cb.curve[-1]["timesteps"] < int(model.num_timesteps)):
+        eval_cb._run_eval()
     elapsed = time.perf_counter() - t0
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -351,6 +544,7 @@ def _train_sb3(cfg: dict, out_dir: Path) -> dict:
     meta = {
         "backend": "sb3",
         "algo": algo_name,
+        "vec_env": vec_mode,
         "obs_mode": obs_mode,
         "action_mode": cfg["action_mode"],
         "sensor_mode": cfg["sensor_mode"],
@@ -362,6 +556,16 @@ def _train_sb3(cfg: dict, out_dir: Path) -> dict:
         "steps_per_sec": round(total_steps / max(0.05, elapsed), 1),
         "model_zip": str(zip_path),
     }
+    if eval_cb is not None and eval_cb.curve:
+        meta["best_eval_score"] = eval_cb.best_score
+        meta["best_model_zip"] = str(out_dir / "best_model.zip")
+        meta["eval_curve"] = eval_cb.curve
+        (out_dir / "training_curve.json").write_text(json.dumps(eval_cb.curve, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with (out_dir / "training_curve.csv").open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=["timesteps", "mean_score", "pass_rate_pct", "collisions", "elapsed_s"])
+            w.writeheader()
+            w.writerows(eval_cb.curve)
+        _plot_learning_curve(eval_cb.curve, out_dir / "learning_curve.png", f"{algo_name.upper()} ({obs_mode} / {cfg['action_mode']})")
     if obs_mode != "bev" and algo_name == "ppo":
         npz_exported = export_sb3_mlp_to_npz(model, npz_path, meta)
         if npz_exported:
@@ -479,6 +683,8 @@ def main() -> None:
     parser.add_argument("--sensor-mode", choices=("ideal", "realistic"), default="")
     parser.add_argument("--timesteps", type=int, default=0)
     parser.add_argument("--n-envs", type=int, default=0)
+    parser.add_argument("--vec-env", choices=("dummy", "subproc"), default="")
+    parser.add_argument("--eval-freq", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--bc-demos", default="", help="可选专家示范 .npz 路径")
     parser.add_argument("--collect-demos", default="", help="仅采集 Frenet+MPC 专家示范并保存到该 .npz 路径")
@@ -512,6 +718,7 @@ def main() -> None:
         ("action_mode", args.action_mode),
         ("sensor_mode", args.sensor_mode),
         ("bc_demos", args.bc_demos),
+        ("vec_env", args.vec_env),
     ):
         if v:
             cfg[k] = v
@@ -519,6 +726,8 @@ def main() -> None:
         cfg["timesteps"] = args.timesteps
     if args.n_envs > 0:
         cfg["n_envs"] = args.n_envs
+    if args.eval_freq > 0:
+        cfg["eval_freq"] = args.eval_freq
 
     if args.collect_demos:
         scfg = SensorConfig(mode=cfg["sensor_mode"], enable_lidar=(cfg["obs_mode"] == "lidar"))

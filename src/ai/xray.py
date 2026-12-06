@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from ai.highway_env import action_to_control
+from ai.highway_env import action_to_control, instantaneous_reward_terms
 from ai.observation import (
     ASPHALT_HALF_WIDTH,
     FRONT_RANGE_M,
@@ -27,6 +27,10 @@ def compute_xray_metrics(
     action: np.ndarray,
     reward_cfg: RewardConfig,
     asphalt_mu: float,
+    *,
+    has_traffic: bool = True,
+    steer_delta: float = 0.0,
+    r_overtake: float = 0.0,
 ) -> dict:
     """从统一 48 维观测和 2 维动作解析 AI 当前感知与单步奖励拆分。"""
     speed_mps = max(0.0, float(obs[0]) * 50.0)
@@ -41,7 +45,6 @@ def compute_xray_metrics(
     front_gaps = []
     rear_gaps = []
     min_ttc = 99.0
-    cur_lane = 0 if road_lat < -2.25 else (2 if road_lat > 2.25 else 1)
     for lane in range(3):
         base = 24 + lane * 8
         fg = float(obs[base + 0]) * FRONT_RANGE_M
@@ -49,7 +52,8 @@ def compute_xray_metrics(
         rg = float(obs[base + 4]) * REAR_RANGE_M
         front_gaps.append(fg)
         rear_gaps.append(rg)
-        if lane == cur_lane and fg < FRONT_RANGE_M - 1.0:
+        front_lat = LANE_CENTERS[lane] + float(obs[base + 2]) * 4.5
+        if has_traffic and 0.0 < fg <= 95.0 and abs(front_lat - road_lat) < 2.2:
             closing = -frv
             if closing > 0.5:
                 ttc = max(0.05, (fg - 4.3) / closing)
@@ -59,14 +63,17 @@ def compute_xray_metrics(
     accel = float(np.clip(action[1], -1.0, 1.0))
     rc = reward_cfg.clamped()
 
-    r_speed = min(1.0, (speed_mps / 32.0) * rc.speed_weight)
-    ttc_pen = ((2.2 - min_ttc) / 2.2) ** 2 if min_ttc < 2.2 else 0.0
-    r_safety = max(-1.0, (0.4 if on_asphalt else -0.8) - ttc_pen * rc.safety_weight)
-    lane_off = min(abs(road_lat - c) for c in LANE_CENTERS)
-    r_lane = max(-1.0, 0.35 - 0.16 * (lane_off * lane_off) * rc.lane_weight)
-    excess_ay = max(0.0, abs(ay) - 4.5 * max(0.45, asphalt_mu))
-    r_smooth = max(-1.0, 0.35 - 0.08 * (excess_ay * excess_ay) * rc.smooth_weight)
-    r_overtake = min(1.0, max(0.0, (speed_mps - 20.0) / 18.0) * (0.45 if front_gaps[cur_lane] > 60.0 else 0.15) * rc.overtake_weight)
+    heading_error = float(obs[13]) * 0.5
+    lane_off = min(abs(road_lat - c) for c in LANE_CENTERS) if has_traffic else abs(road_lat)
+    r_safety, r_lane, r_smooth = instantaneous_reward_terms(
+        rc, speed=speed_mps, lat=road_lat, lane_offset=lane_off, heading_err_rad=heading_error,
+        ay=ay, steer_delta=steer_delta, on_asphalt=on_asphalt, min_ttc=min_ttc, asphalt_mu=asphalt_mu,
+        ahead_curv=max(abs(curv_near), abs(curv_mid), abs(curv_far)),
+    )
+    # 单帧观测只能估计进度，无法判断已完成的超车或终止事件。
+    r_speed = 0.14 * speed_mps * 0.05 * math.cos(heading_error) * rc.speed_weight
+    if on_asphalt and speed_mps >= 4.0:
+        r_speed += 0.06 * min(speed_mps / 30.0, 1.35) * rc.speed_weight
 
     return {
         "steer": steer,
@@ -81,7 +88,7 @@ def compute_xray_metrics(
         "r_safety": r_safety,
         "r_lane": r_lane,
         "r_smooth": r_smooth,
-        "r_overtake": r_overtake,
+        "r_overtake": float(r_overtake),
     }
 
 
@@ -94,9 +101,16 @@ def format_ai_xray_packet(
     asphalt_mu: float,
     dagger_frames: int = 0,
     demo_recording: bool = False,
+    *,
+    has_traffic: bool = True,
+    steer_delta: float = 0.0,
+    r_overtake: float = 0.0,
 ) -> str:
     """编码单行 AIXRAY UDP 包，供 UE5 驾驶 HUD 实时呈现 AI 脑内感知与奖励拆分。"""
-    m = compute_xray_metrics(obs, action, reward_cfg, asphalt_mu)
+    m = compute_xray_metrics(
+        obs, action, reward_cfg, asphalt_mu,
+        has_traffic=has_traffic, steer_delta=steer_delta, r_overtake=r_overtake,
+    )
     fg = m["front_gaps"]
     rg = m["rear_gaps"]
     cv = m["curvatures"]
@@ -115,7 +129,71 @@ def format_ai_xray_packet(
     )
 
 
-def record_reference_ghost_lap(
+def compute_neural_short_trajectory(
+    sim,
+    action,
+    *,
+    vehicle_config,
+    input_config,
+    horizon_s: float = 1.65,
+    steps: int = 12,
+) -> tuple[int, list[tuple[float, float, float]]]:
+    """基于自行车运动学短时积分神经网络当前 (steer, accel) 意图，输出真实 3D 预测轨迹点。"""
+    from driver_assist import steering_limit
+
+    if hasattr(sim, "_raw"):
+        raw = sim._raw
+        x = float(raw.ref_position[0])
+        y = float(raw.ref_position[1]) + float(raw.origin_y)
+        z0 = float(raw.ref_position[2]) - float(vehicle_config.center_of_mass_height)
+        hdg_rad = math.radians(float(raw.heading))
+        spd = max(0.0, float(raw.speed))
+        d0 = float(raw.road_lateral)
+    else:
+        snap = sim.snapshot()
+        p = snap.player
+        x = float(p.position[0])
+        y = float(p.position[1]) + float(snap.origin_y)
+        z0 = float(p.position[2]) - float(vehicle_config.center_of_mass_height)
+        hdg_rad = math.radians(float(p.heading))
+        spd = max(0.0, float(p.speed))
+        _, d0 = sim.road.project((float(p.position[0]), float(p.position[1])))
+
+    act_steer = max(-1.0, min(1.0, float(action[0]) if len(action) >= 1 else 0.0))
+    act_accel = max(-1.0, min(1.0, float(action[1]) if len(action) >= 2 else 0.0))
+    dt = max(0.05, float(horizon_s) / max(1, int(steps)))
+    wheelbase = max(1.8, float(vehicle_config.wheelbase))
+    v_sim = max(3.5, spd)
+    ax = (3.8 * act_accel) if act_accel >= 0.0 else (7.5 * act_accel)
+    # 沿用 CoastalDrive 坐标系：heading=0 朝 +Y，heading 逆时针（CCW）为正，正 steer 向右（减小 heading）
+    pts: list[tuple[float, float, float]] = []
+    for k in range(1, int(steps) + 1):
+        decay = max(0.35, 1.0 - 0.55 * (k / max(1, int(steps))))
+        limit_deg = max(2.0, float(steering_limit(v_sim, vehicle_config, input_config)))
+        delta_rad = math.radians(-act_steer * decay * limit_deg)
+        yaw_rate = (v_sim / wheelbase) * math.tan(max(-0.55, min(0.55, delta_rad)))
+        hdg_rad += yaw_rate * dt
+        v_sim = max(2.0, min(55.0, v_sim + ax * dt))
+        x += (-math.sin(hdg_rad)) * v_sim * dt
+        y += math.cos(hdg_rad) * v_sim * dt
+        # 贴合道路纵断面高程（将预测点投影回当前道路取路面 Z，防止上下坡浮空或穿地）
+        try:
+            s_p, d_p = sim.road.project((x, y))
+            road_pt = (
+                sim.road.sample_lateral(s_p, d_p)
+                if hasattr(sim.road, "sample_lateral")
+                else sim.road.curve.sample(s_p, d_p)
+            )
+            pz = float(road_pt.z)
+        except (AttributeError, ValueError, RuntimeError):
+            pz = z0
+        pts.append((x, y, pz))
+
+    traj_mode = 2 if act_accel < -0.35 else (1 if abs(act_steer) > 0.16 or abs(d0) > 2.4 else 0)
+    return traj_mode, pts
+
+
+def record_reference_ghost_with_meta(
     policy: MLPPolicyRuntime | RuleBaselinePolicy,
     *,
     map_id: str,
@@ -132,8 +210,8 @@ def record_reference_ghost_lap(
     input_config,
     controller_profile=None,
     duration_s: float = 30.0,
-) -> UE5GhostLap | None:
-    """在纯 C++20 无头物理中快速录制对比策略幽灵车（耗时约 0.15-0.3 秒），供 UE5 试跑同屏竞速。"""
+) -> tuple[UE5GhostLap | None, dict]:
+    """无头录制对比策略幽灵车，同时返回精确结束时刻、原因与里程曲线，供试跑 HUD 实时差值对比。"""
     sim = FastGameSimulation(
         seed=seed,
         track=track,
@@ -153,10 +231,24 @@ def record_reference_ghost_lap(
     steps_20hz = max(40, round(duration_s * 20.0))
     wheel_r = float(vehicle_config.wheel_radius)
     com_h = float(vehicle_config.center_of_mass_height)
+    progress_m = 0.0
+    prev_s = float(sim._raw.road_s)
+    ended_s = 0.0
+    ended_reason = "completed"
+    progress_times: list[float] = []
+    progress_vals: list[float] = []
     try:
         for step_idx in range(steps_20hz):
             raw = sim._raw
             t_now = step_idx * 0.05
+            cur_s = float(raw.road_s)
+            if step_idx > 0:
+                delta_s = float(sim.road.delta(cur_s, prev_s)) if track == "coastal" else (cur_s - prev_s)
+                progress_m += delta_s
+            prev_s = cur_s
+            progress_times.append(t_now)
+            progress_vals.append(max(0.0, progress_m))
+            ended_s = t_now
             wx = float(raw.ref_position[0])
             wy = float(raw.ref_position[1]) + float(raw.origin_y)
             wz = (sum(float(raw.wheel_pos[i][2]) for i in range(4)) / 4.0) - wheel_r
@@ -177,15 +269,68 @@ def record_reference_ghost_lap(
             action, _ = policy.predict(obs, dt=0.05)
             sim.step_fast_control(action_to_control(action), substeps=6, dt=FIXED_DT)
             if int(sim._raw.collisions) > 0:
+                ended_reason = "collision"
+                ended_s = t_now + 0.05
                 break
-        return recorder.build(
+        # 幽灵时长使用真实有效运行秒数，避免提前碰撞后幽灵在原处长时间静止占位
+        lap = recorder.build(
             key=f"ai-trial-{map_id}",
             map_id=map_id,
             run_mode="endless",
             event_id="ai-trial-compare",
             design_id=vehicle_design_id,
             physics_version="ai-trial-ghost",
-            seconds=duration_s,
+            seconds=max(0.1, ended_s),
         )
+        meta = {
+            "ended_s": round(ended_s, 2),
+            "ended_reason": ended_reason,
+            "ended_distance_m": round(max(0.0, progress_m), 1),
+            "progress_times": progress_times,
+            "progress_vals": progress_vals,
+        }
+        return lap, meta
     finally:
         sim.close()
+
+
+def record_reference_ghost_lap(
+    policy: MLPPolicyRuntime | RuleBaselinePolicy,
+    *,
+    map_id: str,
+    track: str,
+    road_shape: str,
+    seed: int,
+    traffic_count: int,
+    asphalt_mu: float,
+    wind: tuple[float, float, float],
+    traffic_scenario: int,
+    traffic_intensity: float,
+    vehicle_design_id: str,
+    vehicle_config,
+    input_config,
+    controller_profile=None,
+    duration_s: float = 30.0,
+    meta_out: dict | None = None,
+) -> UE5GhostLap | None:
+    """在纯 C++20 无头物理中快速录制对比策略幽灵车（耗时约 0.15-0.3 秒），供 UE5 试跑同屏竞速。"""
+    lap, meta = record_reference_ghost_with_meta(
+        policy,
+        map_id=map_id,
+        track=track,
+        road_shape=road_shape,
+        seed=seed,
+        traffic_count=traffic_count,
+        asphalt_mu=asphalt_mu,
+        wind=wind,
+        traffic_scenario=traffic_scenario,
+        traffic_intensity=traffic_intensity,
+        vehicle_design_id=vehicle_design_id,
+        vehicle_config=vehicle_config,
+        input_config=input_config,
+        controller_profile=controller_profile,
+        duration_s=duration_s,
+    )
+    if meta_out is not None:
+        meta_out.update(meta)
+    return lap

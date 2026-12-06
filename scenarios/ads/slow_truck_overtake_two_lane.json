@@ -1,0 +1,23 @@
+{
+  "id": "slow_truck_overtake_two_lane",
+  "name": "双车道故障慢车借道超车",
+  "domain": "highway",
+  "description": "仅开放左中双车道（右道封闭），中道前方停放双闪慢障车且左道存在动态车流，考验寻找安全空隙借道超车并及时回归车道。",
+  "map_id": "expressway-morning",
+  "track": "endless",
+  "road_shape": "straight",
+  "vehicle_id": "gr86-2022-premium-6mt",
+  "seed": 217,
+  "max_duration_s": 32.0,
+  "asphalt_mu": 0.95,
+  "traffic_count": 6,
+  "speed_limit_mps": 28.0,
+  "surface_zones": [
+    {"s_start": 40.0, "s_end": 520.0, "lat_min": 2.25, "lat_max": 6.8, "mu": 0.95, "kind": "closed_lane"}
+  ],
+  "obstacles": [
+    {"s": 165.0, "d": 0.0, "half_width": 1.05, "half_length": 2.6, "height": 1.9, "kind": "parked_car"},
+    {"s": 335.0, "d": 0.0, "half_width": 1.05, "half_length": 2.6, "height": 1.9, "kind": "parked_car"}
+  ],
+  "goal": {"kind": "distance", "target_s": 500.0}
+}

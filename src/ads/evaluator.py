@@ -63,18 +63,27 @@ class EpisodeMetrics:
         return d
 
 
-def _min_ttc_and_clearance(ego: EgoState, obstacles: tuple[ObstacleObject, ...]) -> tuple[float, float]:
+def _min_ttc_and_clearance(
+    ego: EgoState,
+    obstacles: tuple[ObstacleObject, ...],
+    semantics=None,
+) -> tuple[float, float]:
     min_ttc = 99.0
     min_clear = 99.0
     for ob in obstacles:
-        ds = ob.s - ego.s
+        ds = semantics.delta_s(ob.s, ego.s) if semantics is not None else (ob.s - ego.s)
         dd = abs(ob.d - ego.d)
-        clear = math.hypot(max(0.0, abs(ds) - 2.15 - ob.half_length), max(0.0, dd - 0.94 - ob.half_width))
+        is_crossing = ob.kind in ("pedestrian", "cyclist", "cross_vehicle")
+        ob_hw = ob.half_length if is_crossing else ob.half_width
+        ob_hl = ob.half_width if is_crossing else ob.half_length
+        clear = math.hypot(max(0.0, abs(ds) - 2.15 - ob_hl), max(0.0, dd - 0.94 - ob_hw))
         min_clear = min(min_clear, clear)
-        if 0.0 < ds <= 120.0 and dd < (0.94 + ob.half_width + 0.5):
-            closing = ego.speed_mps - ob.speed_mps
+        if 0.0 < ds <= 120.0 and dd < (0.94 + ob_hw + 0.5):
+            # 横穿目标沿道路纵向速度为 0，不能误用其横向速度抵消接近速度
+            ob_vs = 0.0 if (ob.is_static or is_crossing) else ob.speed_mps
+            closing = ego.speed_mps - ob_vs
             if closing > 0.4:
-                ttc = max(0.05, (ds - 2.15 - ob.half_length) / closing)
+                ttc = max(0.05, (ds - 2.15 - ob_hl) / closing)
                 min_ttc = min(min_ttc, ttc)
     return min_ttc, min_clear
 
@@ -182,7 +191,7 @@ def run_episode(
             prev_d = ego.d
             prev_s = ego.s
 
-            ttc_now, clear_now = _min_ttc_and_clearance(ego, truth.obstacles)
+            ttc_now, clear_now = _min_ttc_and_clearance(ego, truth.obstacles, world.semantics)
             min_ttc = min(min_ttc, ttc_now)
             min_clear = min(min_clear, clear_now)
 
@@ -338,8 +347,24 @@ def run_benchmark_suite(
 
     def _run_job(job: tuple[ScenarioSpec, str, callable]) -> EpisodeMetrics:
         sc, name, factory = job
+        ag = factory()
+        # 仅在算法真正需要 LiDAR/BEV 栅格时才开启对应传感器渲染，避免拖慢纯向量/规控算法评测
+        ag_obs = getattr(ag, "obs_mode", "vector")
+        eff_scfg = SensorConfig(
+            mode=s_cfg.mode,
+            max_range_m=s_cfg.max_range_m,
+            pos_noise_std_m=s_cfg.pos_noise_std_m,
+            vel_noise_std_mps=s_cfg.vel_noise_std_mps,
+            latency_steps=s_cfg.latency_steps,
+            dropout_prob=s_cfg.dropout_prob,
+            enable_occlusion=s_cfg.enable_occlusion,
+            enable_lidar=(s_cfg.enable_lidar and ag_obs == "lidar"),
+            enable_bev=(s_cfg.enable_bev and ag_obs == "bev"),
+            prediction_horizon_s=s_cfg.prediction_horizon_s,
+            prediction_dt_s=s_cfg.prediction_dt_s,
+        )
         lab_dir = (output_dir / "lab_records" / f"{name}-{sc.id}") if (export_lab and output_dir) else None
-        return run_episode(sc, factory(), sensor_config=s_cfg, export_lab_dir=lab_dir)
+        return run_episode(sc, ag, sensor_config=eff_scfg, export_lab_dir=lab_dir)
 
     max_w = max(1, min(len(jobs), int(workers)))
     if max_w > 1:

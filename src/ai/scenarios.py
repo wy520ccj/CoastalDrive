@@ -110,7 +110,7 @@ TRAINING_SCENARIOS: tuple[TrainingScenarioSpec, ...] = (
         target_distance_m=880.0,
         validation_steps=700,
         trial_seconds=35,
-        validation_seeds=(17, 23),
+        validation_seeds=(117, 123),
     ),
     TrainingScenarioSpec(
         id="ridge-club",
@@ -125,7 +125,7 @@ TRAINING_SCENARIOS: tuple[TrainingScenarioSpec, ...] = (
         target_distance_m=960.0,
         validation_steps=800,
         trial_seconds=40,
-        validation_seeds=(0, 11),
+        validation_seeds=(111, 119),
     ),
     TrainingScenarioSpec(
         id="coastal-loop",
@@ -140,7 +140,7 @@ TRAINING_SCENARIOS: tuple[TrainingScenarioSpec, ...] = (
         target_distance_m=1320.0,
         validation_steps=900,
         trial_seconds=45,
-        validation_seeds=(0, 7),
+        validation_seeds=(103, 109),
     ),
     TrainingScenarioSpec(
         id="adversarial-amber",
@@ -181,6 +181,238 @@ REWARD_PRESET_LABELS: dict[str, str] = {
     "racer": "赛道刷圈",
     "weaver": "高速穿插",
 }
+REWARD_PRESET_DESCS: dict[str, str] = {
+    "balanced": "兼顾速度与安全，适合日常综合练车",
+    "cautious": "提早弯前减速、拉大跟车距、严守车道中心",
+    "racer": "高目标巡航与强势出弯油门，主打极限速度",
+    "weaver": "遇慢车主动寻缝变道抽头，主打高频超车",
+}
+
+
+@dataclass(frozen=True)
+class StyleBehaviorSpec:
+    """将驾驶风格显式映射为可感知的高层驾驶意图偏置，避免短训时风格差异肉眼难辨。"""
+
+    id: str
+    label: str
+    target_speed_kmh: float
+    curve_caution: float
+    lane_pull: float
+    overtake_gap_m: float
+    overtake_bias: float
+    throttle_bias: float
+
+
+STYLE_BEHAVIORS: dict[str, StyleBehaviorSpec] = {
+    "balanced": StyleBehaviorSpec("balanced", "均衡巡航", 112.0, 1.00, 0.08, 28.0, 0.12, 0.00),
+    "cautious": StyleBehaviorSpec("cautious", "稳健守法", 90.0, 1.48, 0.22, 16.0, 0.00, -0.14),
+    "racer": StyleBehaviorSpec("racer", "赛道刷圈", 142.0, 0.72, 0.02, 34.0, 0.22, 0.20),
+    "weaver": StyleBehaviorSpec("weaver", "高速穿插", 128.0, 0.88, 0.03, 52.0, 0.42, 0.12),
+}
+
+# 赛道内 B-Spec 实时教练指令（0=跟随车手风格，1~4=现场强制覆盖战术意图）
+TACTICAL_COMMANDS: dict[int, tuple[str, str]] = {
+    0: ("自主发挥", "按当前车手性格自由驾驶"),
+    1: ("稳健保胎", "压低车速、提前收油、严守车道零冒险"),
+    2: ("正常节奏", "按标准高速节奏均衡推进"),
+    3: ("全力提速", "拉高目标速度、全力出弯冲刺"),
+    4: ("伺机超车", "主动寻缝变道抽头，果断超越前车"),
+}
+
+
+@dataclass(frozen=True)
+class ChallengeSpec:
+    """面向玩家的短平快 AI 闯关课题（10~25 秒红/绿明确裁决）。"""
+
+    id: str
+    order: int
+    title: str
+    short_title: str
+    subtitle: str
+    scenario_id: str
+    surface_id: str
+    traffic: int
+    target_distance_m: float
+    max_seconds: float
+    min_speed_kmh: float = 0.0
+    min_overtakes: int = 0
+    max_collisions: int = 0
+    default_init_mode: str = "continue"
+    recommended_style: str = "balanced"
+    beat_rule: bool = False
+    seed: int = 101
+
+
+AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
+    ChallengeSpec(
+        id="ch_first_curve",
+        order=1,
+        title="初出茅庐 · 弯道生存",
+        short_title="1. 弯道生存",
+        subtitle="零基础白板起步，34 秒内零碰冲过 400m 连续弯光门",
+        scenario_id="coast-club",
+        surface_id="dry",
+        traffic=0,
+        target_distance_m=400.0,
+        max_seconds=34.0,
+        min_speed_kmh=42.0,
+        default_init_mode="scratch",
+        recommended_style="balanced",
+        seed=117,
+    ),
+    ChallengeSpec(
+        id="ch_coast_apex",
+        order=2,
+        title="海风 S 弯 · 贴线疾驰",
+        short_title="2. 贴线 S 弯",
+        subtitle="均速 48+ km/h 零碰撞通过 600m 沿海组合弯",
+        scenario_id="coast-club",
+        surface_id="dry",
+        traffic=0,
+        target_distance_m=600.0,
+        max_seconds=46.0,
+        min_speed_kmh=48.0,
+        default_init_mode="continue",
+        recommended_style="racer",
+        seed=117,
+    ),
+    ChallengeSpec(
+        id="ch_traffic_weave",
+        order=3,
+        title="车流缝隙 · 连续超车",
+        short_title="3. 车流连超",
+        subtitle="12 车车流中 26 秒零碰推进 520m 并连超 3 辆慢车",
+        scenario_id="expressway-morning",
+        surface_id="dry",
+        traffic=12,
+        target_distance_m=520.0,
+        max_seconds=26.0,
+        min_speed_kmh=72.0,
+        min_overtakes=3,
+        default_init_mode="continue",
+        recommended_style="weaver",
+        seed=101,
+    ),
+    ChallengeSpec(
+        id="ch_rain_hazard",
+        order=4,
+        title="雨夜惊魂 · 急刹避险",
+        short_title="4. 雨战避险",
+        subtitle="湿地 μ0.68 下躲过前车急刹与加塞，零碰推进 520m",
+        scenario_id="adversarial-amber",
+        surface_id="wet",
+        traffic=12,
+        target_distance_m=520.0,
+        max_seconds=26.0,
+        min_speed_kmh=68.0,
+        default_init_mode="continue",
+        recommended_style="cautious",
+        seed=101,
+    ),
+    ChallengeSpec(
+        id="ch_ridge_hairpin",
+        order=5,
+        title="山脊发卡 · 极限重刹",
+        short_title="5. 山脊发卡",
+        subtitle="驯服下坡双回头弯，56 秒内零碰撞冲过 750m 终点门",
+        scenario_id="ridge-club",
+        surface_id="dry",
+        traffic=0,
+        target_distance_m=750.0,
+        max_seconds=56.0,
+        min_speed_kmh=46.0,
+        default_init_mode="continue",
+        recommended_style="balanced",
+        seed=111,
+    ),
+    ChallengeSpec(
+        id="ch_loop_duel",
+        order=6,
+        title="环岛决战 · 击败规则大师",
+        short_title="6. 环岛决战",
+        subtitle="碧海环岛 1.32 km 零碰完赛，冲线速度击败规则车手",
+        scenario_id="coastal-loop",
+        surface_id="dry",
+        traffic=0,
+        target_distance_m=1320.0,
+        max_seconds=98.0,
+        min_speed_kmh=46.0,
+        default_init_mode="continue",
+        recommended_style="racer",
+        beat_rule=True,
+        seed=103,
+    ),
+)
+CHALLENGE_BY_ID: dict[str, ChallengeSpec] = {c.id: c for c in AI_CHALLENGES}
+
+
+def evaluate_challenge_outcome(
+    challenge: ChallengeSpec,
+    *,
+    distance_m: float,
+    elapsed_s: float,
+    avg_speed_kmh: float,
+    collisions: int,
+    overtakes: int,
+    solver_issues: int = 0,
+    rule_time_s: float | None = None,
+) -> dict:
+    """统一裁决 AI 闯关课题是否通关，并给出直白原因与完成度。"""
+    dist = max(0.0, float(distance_m))
+    progress_pct = min(100.0, 100.0 * dist / max(1.0, float(challenge.target_distance_m)))
+    reasons: list[str] = []
+    if int(solver_issues) > 0:
+        reasons.append(f"求解器异常 {solver_issues} 次")
+    if int(collisions) > int(challenge.max_collisions):
+        reasons.append(f"碰撞 {collisions} 次")
+    if dist < float(challenge.target_distance_m):
+        reasons.append(f"里程 {dist:.0f}/{challenge.target_distance_m:.0f}m")
+    if float(elapsed_s) > float(challenge.max_seconds) + 0.15:
+        reasons.append(f"超时 {elapsed_s:.1f}/{challenge.max_seconds:.0f}s")
+    if float(challenge.min_speed_kmh) > 0.0 and float(avg_speed_kmh) < float(challenge.min_speed_kmh):
+        reasons.append(f"均速 {avg_speed_kmh:.0f}<{challenge.min_speed_kmh:.0f} km/h")
+    if int(challenge.min_overtakes) > 0 and int(overtakes) < int(challenge.min_overtakes):
+        reasons.append(f"超车 {overtakes}/{challenge.min_overtakes}")
+    if challenge.beat_rule and rule_time_s is not None and float(elapsed_s) > float(rule_time_s):
+        reasons.append(f"慢于规则 {elapsed_s - rule_time_s:+.1f}s")
+    passed = not reasons
+    summary = (
+        f"通关「{challenge.title}」（{dist:.0f}m · {avg_speed_kmh:.0f} km/h · 超车 {overtakes}）"
+        if passed
+        else f"未达标：{' / '.join(reasons)}"
+    )
+    return {
+        "challenge_id": challenge.id,
+        "passed": passed,
+        "progress_pct": round(progress_pct, 1),
+        "failed_reason": "" if passed else " / ".join(reasons),
+        "summary": summary,
+    }
+
+
+def challenge_catalog_payload(cleared_ids: set[str] | list[str] | tuple[str, ...] = ()) -> list[dict]:
+    cleared = set(cleared_ids)
+    return [
+        {
+            "id": c.id,
+            "order": c.order,
+            "title": c.title,
+            "short_title": c.short_title,
+            "subtitle": c.subtitle,
+            "scenario_id": c.scenario_id,
+            "surface_id": c.surface_id,
+            "traffic": c.traffic,
+            "target_distance_m": c.target_distance_m,
+            "max_seconds": c.max_seconds,
+            "min_speed_kmh": c.min_speed_kmh,
+            "min_overtakes": c.min_overtakes,
+            "default_init_mode": c.default_init_mode,
+            "recommended_style": c.recommended_style,
+            "beat_rule": c.beat_rule,
+            "cleared": c.id in cleared,
+        }
+        for c in AI_CHALLENGES
+    ]
 
 
 @dataclass(frozen=True)
@@ -213,13 +445,22 @@ class LicenseExamItem:
     seeds: tuple[int, ...]
     steps: int
     target_distance_m: float
+    asphalt_mu_override: float | None = None
+    wind_override: tuple[float, float, float] | None = None
 
 
 LICENSE_EXAM_SUITE: tuple[LicenseExamItem, ...] = (
     LicenseExamItem("highway_dry", "干地高速 12 车", "expressway-amber", "dry", 12, (210, 211), 600, 720.0),
     LicenseExamItem("highway_wet", "湿滑高速 6 车", "expressway-amber", "wet", 6, (212, 213), 600, 650.0),
-    LicenseExamItem("coast_s", "沿海连续 S 弯", "coast-club", "dry", 0, (17,), 700, 680.0),
-    LicenseExamItem("ridge_hairpin", "山脊双回头弯", "ridge-club", "dry", 0, (0,), 800, 650.0),
+    # 固定赛段考场注入独立的湿滑附着与侧风组合，确保盲测与常规训练工况物理有差异
+    LicenseExamItem(
+        "coast_s", "湿滑侧风沿海 S 弯", "coast-club", "wet", 0, (217,), 700, 680.0,
+        asphalt_mu_override=0.62, wind_override=(6.5, 0.0, 0.0),
+    ),
+    LicenseExamItem(
+        "ridge_hairpin", "湿滑逆风山脊双回头弯", "ridge-club", "wet", 0, (219,), 800, 650.0,
+        asphalt_mu_override=0.64, wind_override=(-5.5, 0.0, 0.0),
+    ),
     LicenseExamItem("adversarial", "突发急刹与加塞", "adversarial-amber", "dry", 12, (214, 215), 600, 640.0),
 )
 

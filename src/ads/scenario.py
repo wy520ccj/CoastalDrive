@@ -23,6 +23,8 @@ from vehicle_state import FIXED_DT, Control
 
 DEFAULT_SCENARIO_DIR = Path(__file__).resolve().parents[2] / "scenarios" / "ads"
 OBSTACLE_KIND_TO_INT = {"cone": 0, "barrier": 1, "parked_car": 2, "workzone_block": 3}
+CROSSING_KIND_TO_INT = {"pedestrian": 0, "cyclist": 1, "cross_vehicle": 2}
+INT_TO_CROSSING_KIND = {0: "pedestrian", 1: "cyclist", 2: "cross_vehicle"}
 TRIGGER_KIND_TO_INT = {"ego_s_reach": 0, "ttc_below": 1, "time_reach": 2}
 ACTION_KIND_TO_INT = {"hard_brake": 0, "cut_in_ego_lane": 1, "stall_hazard": 2, "merge_center": 3}
 
@@ -47,6 +49,20 @@ class ActorTriggerDef:
     action_kind: str = "hard_brake"
     action_param: float = 0.8
     duration_s: float = 2.5
+
+
+@dataclass(frozen=True)
+class CrossingActorDef:
+    s_station: float
+    d_start: float
+    d_end: float
+    trigger_ego_s: float
+    cross_speed_mps: float = 2.5
+    half_width: float = 0.40
+    half_length: float = 0.40
+    height: float = 1.70
+    kind: str = "pedestrian"
+    collidable: bool = True
 
 
 @dataclass(frozen=True)
@@ -92,6 +108,7 @@ class ScenarioSpec:
     obstacles: tuple[StaticObstacleDef, ...] = ()
     surface_zones: tuple[SurfaceZoneSpec, ...] = ()
     triggers: tuple[ActorTriggerDef, ...] = ()
+    crossing_actors: tuple[CrossingActorDef, ...] = ()
     traffic_light: TrafficLightDef | None = None
     solid_line_s_ranges: tuple[tuple[float, float], ...] = ()
     goal: GoalSpec = field(default_factory=GoalSpec)
@@ -134,6 +151,21 @@ class ScenarioSpec:
                 duration_s=float(tr.get("duration_s", 2.5)),
             )
             for tr in data.get("triggers", ())
+        )
+        crossing_actors = tuple(
+            CrossingActorDef(
+                s_station=float(ca["s_station"]),
+                d_start=float(ca["d_start"]),
+                d_end=float(ca["d_end"]),
+                trigger_ego_s=float(ca.get("trigger_ego_s", 0.0)),
+                cross_speed_mps=float(ca.get("cross_speed_mps", 2.5)),
+                half_width=float(ca.get("half_width", 0.40)),
+                half_length=float(ca.get("half_length", 0.40)),
+                height=float(ca.get("height", 1.70)),
+                kind=str(ca.get("kind", "pedestrian")),
+                collidable=bool(ca.get("collidable", True)),
+            )
+            for ca in data.get("crossing_actors", ())
         )
         tl_raw = data.get("traffic_light")
         tl = (
@@ -184,6 +216,7 @@ class ScenarioSpec:
             obstacles=obstacles,
             surface_zones=zones,
             triggers=triggers,
+            crossing_actors=crossing_actors,
             traffic_light=tl,
             solid_line_s_ranges=solid_ranges,
             goal=goal,
@@ -354,6 +387,23 @@ class ADSWorld:
         ]
         self.sim.set_actor_triggers(c_triggers)
 
+        c_cross = [
+            {
+                "s_station": ca.s_station,
+                "d_start": ca.d_start,
+                "d_end": ca.d_end,
+                "trigger_ego_s": ca.trigger_ego_s,
+                "cross_speed_mps": ca.cross_speed_mps,
+                "half_width": ca.half_width,
+                "half_length": ca.half_length,
+                "height": ca.height,
+                "kind": CROSSING_KIND_TO_INT.get(ca.kind, 0),
+                "collidable": 1 if ca.collidable else 0,
+            }
+            for ca in self.spec.crossing_actors
+        ]
+        self.sim.set_crossing_actors(c_cross)
+
         raw = self.sim._raw
         self._start_s = float(raw.road_s)
         self._prev_s = self._start_s
@@ -440,6 +490,27 @@ class ADSWorld:
                     braking=bool(int(car.braking)),
                     signal=int(car.signal),
                     hazards=bool(int(car.hazards)),
+                    is_static=False,
+                )
+            )
+
+        for idx, cst in enumerate(self.sim.get_crossing_actors()):
+            spd_c = math.hypot(float(cst.vx), float(cst.vy))
+            obstacles.append(
+                ObstacleObject(
+                    obj_id=2000 + idx,
+                    kind=INT_TO_CROSSING_KIND.get(int(cst.kind), "pedestrian"),
+                    x=float(cst.x),
+                    y=float(cst.y) + float(raw.origin_y),
+                    s=float(cst.s),
+                    d=float(cst.d),
+                    vx=float(cst.vx),
+                    vy=float(cst.vy),
+                    speed_mps=spd_c,
+                    heading_deg=float(cst.heading_deg),
+                    half_width=float(cst.half_width),
+                    half_length=float(cst.half_length),
+                    height=float(cst.height),
                     is_static=False,
                 )
             )

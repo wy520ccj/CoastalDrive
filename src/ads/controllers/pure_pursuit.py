@@ -19,19 +19,20 @@ class PurePursuitTracker:
 
     name = "PurePursuit"
 
-    def __init__(self, *, lookahead_gain: float = 0.55, min_lookahead_m: float = 4.5) -> None:
+    def __init__(self, *, lookahead_gain: float = 0.50, min_lookahead_m: float = 4.2) -> None:
         self.lookahead_gain = float(lookahead_gain)
         self.min_lookahead_m = float(min_lookahead_m)
         self.vehicle_config = CAR
         self.input_config = GAME_INPUT
         self._prev_direction = 1
+        self._prev_steer_cmd = 0.0
 
     def reset(self, vehicle_config) -> None:
         self.vehicle_config = vehicle_config
         self._prev_direction = 1
+        self._prev_steer_cmd = 0.0
 
     def compute(self, ego: EgoState, trajectory: PlannedTrajectory, dt: float) -> Control:
-        del dt
         if not trajectory.points:
             return Control(steering=0.0, throttle=0.0, brake=0.8, direction=1)
 
@@ -44,9 +45,10 @@ class PurePursuitTracker:
         lookahead = 2.8 if (is_parking or abs(speed) < 4.5) else max(self.min_lookahead_m, self.min_lookahead_m + abs(speed) * self.lookahead_gain)
         _, target_pt, _ = _nearest_and_preview_point(ego, trajectory, lookahead)
         if desired_dir != self._prev_direction and abs(speed) > 0.25:
+            self._prev_steer_cmd *= 0.8
             if speed > 0.25:
-                return Control(steering=0.0, throttle=0.0, brake=0.80, direction=1)
-            return Control(steering=0.0, throttle=0.80, brake=0.0, direction=-1)
+                return Control(steering=self._prev_steer_cmd, throttle=0.0, brake=0.80, direction=1)
+            return Control(steering=self._prev_steer_cmd, throttle=0.80, brake=0.0, direction=-1)
         self._prev_direction = desired_dir
 
         ego_rad = math.radians(ego.heading_deg)
@@ -63,19 +65,25 @@ class PurePursuitTracker:
         else:
             alpha = math.atan2(-lx, max(0.5, ly))
             nominal_yaw = 2.0 * abs(speed) * math.sin(alpha) / ld
-            track_err = alpha + 0.08 * (nominal_yaw - float(ego.yaw_rate_radps))
+            # 按车辆真实二阶转向齿条响应时间做精确滞后补偿（与 RuleBaselinePolicy 同源）
+            rack_lead = min(0.32, 2.0 / max(4.0, float(self.vehicle_config.steering_response)))
+            track_err = alpha + rack_lead * (nominal_yaw - float(ego.yaw_rate_radps))
             hdg_align = math.radians(wrap_angle_deg(near_pt.heading_deg - ego.heading_deg)) if is_parking else 0.0
             delta_rad = math.atan2(2.0 * wb * math.sin(track_err), ld) + 0.65 * hdg_align
 
         max_lim = max(1.0, float(steering_limit(abs(speed), self.vehicle_config, self.input_config)))
-        steer_cmd = float(np.clip(-math.degrees(delta_rad) / max_lim, -1.0, 1.0))
+        raw_steer = float(np.clip(-math.degrees(delta_rad) / max_lim, -1.0, 1.0))
+        eff_rate = 3.6 if is_parking else 2.6
+        max_delta = eff_rate * max(0.01, float(dt))
+        steer_cmd = float(np.clip(raw_steer, self._prev_steer_cmd - max_delta, self._prev_steer_cmd + max_delta))
+        self._prev_steer_cmd = steer_cmd
 
         target_v = max(0.0, float(long_pt.speed_mps))
         cur_v = max(0.0, speed * desired_dir)
         v_err = target_v - cur_v
         if target_v < 0.22 and abs(speed) < 0.35:
             return Control(steering=steer_cmd, throttle=0.0, brake=0.0, direction=desired_dir)
-        desired_acc = float(long_pt.accel_mps2) * 0.55 + 1.35 * v_err + 9.81 * float(ego.road_grade_tan) * (1.0 if desired_dir > 0 else -1.0)
+        desired_acc = float(long_pt.accel_mps2) * 0.55 + 1.45 * v_err + 9.81 * float(ego.road_grade_tan) * (1.0 if desired_dir > 0 else -1.0)
         if trajectory.is_emergency:
             desired_acc = min(desired_acc, -6.5)
         if desired_dir > 0:

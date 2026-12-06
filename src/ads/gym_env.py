@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from threading import Lock
 from typing import ClassVar
 
 import gymnasium as gym
@@ -18,7 +19,9 @@ from ads.perception import (
     SensorConfig,
     SensorModel,
 )
+from ads.perception_tracker import KalmanMOTTracker
 from ads.planners.frenet_lattice import FrenetLatticePlanner
+from ads.planners.hybrid_astar import HybridAStarPlanner
 from ads.scenario import ADSWorld, ScenarioSpec, load_scenario_catalog
 from ads.types import AgentOutput, PerceptionFrame, PlannedTrajectory, TrajectoryPoint
 from ads.world_map import RoadSemantics, wrap_angle_deg
@@ -86,14 +89,16 @@ def encode_vector_obs(frame: PerceptionFrame, spec: ScenarioSpec, semantics: Roa
             obs[base + 0] = 1.0
             continue
         ob = ranked[slot]
-        ds = ob.s - ego.s
+        ds = semantics.delta_s(ob.s, ego.s)
         dd = ob.d - ego.d
+        is_crossing = ob.kind in ("pedestrian", "cyclist", "cross_vehicle")
+        ob_vs = 0.0 if (ob.is_static or is_crossing) else ob.speed_mps
         obs[base + 0] = float(np.clip(ds / 140.0, -1.0, 1.0))
         obs[base + 1] = float(np.clip(dd / 9.0, -2.0, 2.0))
-        obs[base + 2] = float(np.clip((ob.speed_mps - ego.speed_mps) / 40.0, -2.0, 2.0))
+        obs[base + 2] = float(np.clip((ob_vs - ego.speed_mps) / 40.0, -2.0, 2.0))
         obs[base + 3] = float(np.clip(ob.half_width / 2.0, 0.0, 2.0))
         obs[base + 4] = float(np.clip(ob.half_length / 4.0, 0.0, 2.0))
-        obs[base + 5] = 1.0 if (ob.is_static or ob.braking or ob.hazards) else 0.0
+        obs[base + 5] = 1.0 if (ob.is_static or is_crossing or ob.braking or ob.hazards) else 0.0
     return np.clip(obs, -5.0, 5.0)
 
 
@@ -158,12 +163,15 @@ class ADSUniversalGymEnv(gym.Env):
         self._rng = np.random.default_rng(int(seed))
         self.world: ADSWorld | None = None
         self.sensor = SensorModel(self.sensor_config, seed=seed)
+        self._tracker = KalmanMOTTracker()
         self._planner = FrenetLatticePlanner()
         self._controller = LateralMPCController()
         self._active_spec: ScenarioSpec = self.scenarios[0]
         self._last_frame: PerceptionFrame | None = None
+        self._last_kin_map = None
         self._prev_progress = 0.0
         self._prev_steer = 0.0
+        self._prev_solver_issues = 0
         self._steps = 0
         self._max_steps = 600
 
@@ -203,6 +211,7 @@ class ADSUniversalGymEnv(gym.Env):
         self.world = ADSWorld(self._active_spec, seed=ep_seed, substeps=6)
         assert self.world.semantics is not None
         self.sensor.reset(ep_seed)
+        self._tracker.reset()
         self._planner.reset(self._active_spec, self.world.semantics)
         self._controller.reset(self.world.vehicle_config)
         self._prev_progress = 0.0
@@ -210,7 +219,9 @@ class ADSUniversalGymEnv(gym.Env):
         self._steps = 0
         self._max_steps = max(40, round(self._active_spec.max_duration_s / 0.05))
         truth = self.world.read_truth()
-        self._last_frame = self.sensor.sense(truth, self.world.semantics)
+        self._prev_solver_issues = int(truth.ego.solver_fail_count + truth.ego.solver_emergency_count)
+        raw_frame = self.sensor.sense(truth, self.world.semantics)
+        self._last_frame, self._last_kin_map = self._tracker.update(raw_frame, self.world.semantics, dt_fallback=0.05)
         return self._encode_obs(self._last_frame), {"scenario_id": self._active_spec.id, "seed": ep_seed}
 
     def _action_to_control(self, action: np.ndarray) -> Control:
@@ -221,7 +232,13 @@ class ADSUniversalGymEnv(gym.Env):
         if self.action_mode == "residual_frenet":
             res_d = float(act[0]) * 3.0
             spd_scale = 0.90 + float(act[1]) * 0.35
-            traj = self._planner.plan(self._last_frame, self.world.semantics, residual_d=res_d, speed_scale=spd_scale)
+            traj = self._planner.plan(
+                self._last_frame,
+                self.world.semantics,
+                residual_d=res_d,
+                speed_scale=spd_scale,
+                track_kinematics=self._last_kin_map,
+            )
             return self._controller.compute(self._last_frame.ego, traj, 0.05)
         # high_level：动作直接给定期望横向位置 d 与速度比例，由 MPC 跟踪执行
         ego = self._last_frame.ego
@@ -248,7 +265,7 @@ class ADSUniversalGymEnv(gym.Env):
         delta_prog = self.world.progress_m - self._prev_progress
         self._prev_progress = self.world.progress_m
 
-        # 物理对齐综合奖励
+        # 物理对齐综合奖励（含求解器异常惩罚，避免 RL 学出触发底层应急步的极端动作）
         steer_d = ctrl.steering - self._prev_steer
         self._prev_steer = ctrl.steering
         reward = 0.14 * delta_prog
@@ -259,6 +276,10 @@ class ADSUniversalGymEnv(gym.Env):
             reward -= 0.35
         if abs(ego.speed_mps) > truth.speed_limit_mps + 1.5:
             reward -= 0.08
+        cur_solver_issues = int(ego.solver_fail_count + ego.solver_emergency_count)
+        if cur_solver_issues > self._prev_solver_issues:
+            reward -= 4.0 * (cur_solver_issues - self._prev_solver_issues)
+            self._prev_solver_issues = cur_solver_issues
 
         red_viol = (
             truth.traffic_light is not None
@@ -290,7 +311,8 @@ class ADSUniversalGymEnv(gym.Env):
                 truncated = True
                 reason = "time_limit"
 
-        self._last_frame = self.sensor.sense(truth, self.world.semantics)
+        raw_frame = self.sensor.sense(truth, self.world.semantics)
+        self._last_frame, self._last_kin_map = self._tracker.update(raw_frame, self.world.semantics, dt_fallback=0.05)
         info = {
             "scenario_id": self._active_spec.id,
             "progress_m": self.world.progress_m,
@@ -309,7 +331,7 @@ class ADSUniversalGymEnv(gym.Env):
 
 
 class LearnedPolicyADAgent:
-    """将 SB3 (.zip) 或纯 NumPy 导出模型接入统一 ADAgent 契约，直接参与 SIL 评测与 UE5 实景回放。"""
+    """将 SB3 (.zip) 或纯 NumPy 导出模型接入统一 ADAgent 契约（含 Kalman MOT、泊车域切换与全动作模式支持）。"""
 
     def __init__(
         self,
@@ -318,51 +340,117 @@ class LearnedPolicyADAgent:
         name: str = "LearnedPolicy",
         obs_mode: str = "vector",
         action_mode: str = "residual_frenet",
+        use_tracker: bool = True,
+        predict_lock: Lock | None = None,
     ) -> None:
         self.model = model
         self.name = name
         self.obs_mode = obs_mode
         self.action_mode = action_mode
+        self._tracker = KalmanMOTTracker() if use_tracker else None
         self._planner = FrenetLatticePlanner()
+        self._park_planner = HybridAStarPlanner()
         self._controller = LateralMPCController()
+        self._predict_lock = predict_lock
+        self._is_parking = False
         self._scenario: ScenarioSpec | None = None
 
     def reset(self, scenario: ScenarioSpec, semantics: RoadSemantics, vehicle_config) -> None:
         self._scenario = scenario
-        self._planner.reset(scenario, semantics)
+        self._is_parking = scenario.goal.kind == "parking_slot"
+        if self._tracker is not None:
+            self._tracker.reset()
+        if self._is_parking:
+            self._park_planner.reset(scenario, semantics)
+        else:
+            self._planner.reset(scenario, semantics)
         self._controller.reset(vehicle_config)
+
+    def _predict_action(self, obs) -> np.ndarray:
+        if self._predict_lock is not None:
+            with self._predict_lock:
+                act, _ = self.model.predict(obs, deterministic=True)
+        else:
+            act, _ = self.model.predict(obs, deterministic=True)
+        return np.clip(np.asarray(act, dtype=np.float32).reshape(2), -1.0, 1.0)
 
     def step(self, frame: PerceptionFrame, semantics: RoadSemantics, dt: float) -> AgentOutput:
         assert self._scenario is not None
+        # 自动泊车域安全切换至 Hybrid A* 泊车规划器，避免高速 RL 策略直冲驶过车位
+        if self._is_parking:
+            traj = self._park_planner.plan(frame, semantics)
+            ctrl = self._controller.compute(frame.ego, traj, dt)
+            return AgentOutput(
+                control=ctrl,
+                trajectory=traj,
+                debug={"mode": "apa_hybrid_astar", "behavior": traj.behavior_label},
+            )
+
+        eff_frame = frame
+        kin_map = None
+        if self._tracker is not None:
+            eff_frame, kin_map = self._tracker.update(frame, semantics, dt_fallback=dt)
+
         if self.obs_mode == "vector":
-            obs = encode_vector_obs(frame, self._scenario, semantics)
+            obs = encode_vector_obs(eff_frame, self._scenario, semantics)
         elif self.obs_mode == "lidar":
-            ego_vec = encode_ego_compact(frame, self._scenario, semantics)
+            ego_vec = encode_ego_compact(eff_frame, self._scenario, semantics)
             lidar = (
-                frame.lidar_ranges / LIDAR_MAX_RANGE_M
-                if frame.lidar_ranges is not None
+                eff_frame.lidar_ranges / LIDAR_MAX_RANGE_M
+                if eff_frame.lidar_ranges is not None
                 else np.ones(LIDAR_RAYS, dtype=np.float32)
             )
             obs = np.clip(np.concatenate([ego_vec, lidar.astype(np.float32)]), -5.0, 5.0)
         else:
-            ego_vec = encode_ego_compact(frame, self._scenario, semantics)
+            ego_vec = encode_ego_compact(eff_frame, self._scenario, semantics)
             bev = (
-                frame.bev_grid
-                if frame.bev_grid is not None
+                eff_frame.bev_grid
+                if eff_frame.bev_grid is not None
                 else np.zeros((BEV_CHANNELS, BEV_SIZE, BEV_SIZE), dtype=np.float32)
             )
             obs = {"bev": np.clip(bev, -2.0, 2.0), "ego": np.clip(ego_vec, -5.0, 5.0)}
 
-        act, _ = self.model.predict(obs, deterministic=True)
-        act = np.clip(np.asarray(act, dtype=np.float32).reshape(2), -1.0, 1.0)
+        act = self._predict_action(obs)
         if self.action_mode == "direct":
             return AgentOutput(control=action_to_control(act), trajectory=None, debug={"mode": "direct_rl"})
+        if self.action_mode == "high_level":
+            ego = eff_frame.ego
+            d_lo, d_hi = semantics.drivable_bounds_at(ego.s + 20.0)
+            target_d = float(np.clip(act[0] * 4.8, d_lo + 1.0, d_hi - 1.0))
+            target_v = max(0.0, (0.55 + 0.55 * float(act[1])) * eff_frame.speed_limit_mps)
+            pts = []
+            s_cur = ego.s
+            for k in range(8):
+                s_cur += max(2.5, target_v) * 0.25
+                d_k = ego.d + (target_d - ego.d) * min(1.0, (k + 1) / 5.0)
+                wx, wy, rh, _ = semantics.frenet_to_world(s_cur, d_k)
+                pts.append(TrajectoryPoint(k * 0.25, wx, wy, s_cur, d_k, target_v, 0.0, rh, semantics.curvature_at(s_cur), 1))
+            traj = PlannedTrajectory(tuple(pts), planner_name="HighLevelRL", behavior_label="高层 RL 引导")
+            ctrl = self._controller.compute(ego, traj, dt)
+            return AgentOutput(
+                control=ctrl,
+                trajectory=traj,
+                debug={"mode": "high_level_rl", "target_d": round(target_d, 2), "target_v": round(target_v, 2)},
+            )
+
         res_d = float(act[0]) * 3.0
         spd_scale = 0.90 + float(act[1]) * 0.35
-        traj = self._planner.plan(frame, semantics, residual_d=res_d, speed_scale=spd_scale)
-        ctrl = self._controller.compute(frame.ego, traj, dt)
+        traj = self._planner.plan(
+            eff_frame,
+            semantics,
+            residual_d=res_d,
+            speed_scale=spd_scale,
+            track_kinematics=kin_map,
+        )
+        ctrl = self._controller.compute(eff_frame.ego, traj, dt)
         return AgentOutput(
             control=ctrl,
             trajectory=traj,
-            debug={"mode": "residual_rl", "res_d": round(res_d, 2), "spd_scale": round(spd_scale, 2)},
+            debug={
+                "mode": "residual_rl",
+                "behavior": traj.behavior_label,
+                "res_d": round(res_d, 2),
+                "spd_scale": round(spd_scale, 2),
+                "predictions": self._planner.last_predictions,
+            },
         )

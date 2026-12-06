@@ -219,20 +219,130 @@
     {
       "path": "music/sunset-run.wav",
       "sha256": "3e24ed636cdd354dd5687bef67abc0e56c21132888dabc0cae19817e11b5fe38",
-      "duration": 283.3502040816326
+      "duration": 283.35
     },
     {
       "path": "music/midnight-circuit.wav",
       "sha256": "abe4e2f76e8667ae8b7f34b2db7c98e1f1a67d32322958a7734186e33c7bf949",
-      "duration": 217.02530612244897
+      "duration": 217.025
     },
     {
       "path": "music/home-coast.wav",
       "sha256": "c0a3a3cf5a528286bad98fea1104d5a68279e0f2c14e0db765d54703e44fbf0f",
-      "duration": 73.84614512471656
+      "duration": 73.846
+    },
+    {
+      "path": "music/samba-isobel.ogg",
+      "sha256": "484e79735c7f37d26aa1e5fdbf123165aaf18ccaf47ebf4807d8dfde99e1e85e",
+      "duration": 250.2
+    },
+    {
+      "path": "music/bossa-bossa.ogg",
+      "sha256": "044c0b3dd7ff0880d0fa9770b11fd4e65ea85fa7f29ce0ff58a9daf76e01b215",
+      "duration": 167.3
+    },
+    {
+      "path": "music/beachfront-celebration.ogg",
+      "sha256": "3b7eef620749924ae2e89f478f7e33c8c865b6f7a5555905fa1771afab786455",
+      "duration": 187.298
+    },
+    {
+      "path": "music/newer-wave.ogg",
+      "sha256": "a9d7c26e932ea2a844f08d13516fb930615de7a93420a80047d4e834826315b3",
+      "duration": 174.602
+    },
+    {
+      "path": "music/miami-nights.ogg",
+      "sha256": "469a668157bbd7543adf1eb472b39c7306d6764acfa9cb0d8cc11792ead97367",
+      "duration": 201.2
+    },
+    {
+      "path": "music/night-prowler.ogg",
+      "sha256": "f7229b16af1f203c45f06dce9cbb659650900510fd25b4736e871604af209037",
+      "duration": 152.724
+    },
+    {
+      "path": "music/nonstop.ogg",
+      "sha256": "c1a4b8765d9febb048e0bd8b42c70ecbcbd82ce8287e756f9a92953b585d4d84",
+      "duration": 191.4
+    },
+    {
+      "path": "music/cool-rock.ogg",
+      "sha256": "0bf81e91adb8afa6a8f68e5c9007f5b52e98cbf0e024b4c4d0edb64115ea803a",
+      "duration": 209.4
+    },
+    {
+      "path": "music/awake-megawall.ogg",
+      "sha256": "0d21361d1139ff6b503a3c5c706de79d9715eb3eeb1b0ac8d1238b40fa65fed1",
+      "duration": 57.313
+    },
+    {
+      "path": "music/neon-runner.ogg",
+      "sha256": "8b8af1bbcb78280bfbde2223b3438fe2455316dba0ac6b79f468d1f08d986e09",
+      "duration": 109.5
+    },
+    {
+      "path": "music/porch-swing-days.ogg",
+      "sha256": "b71945c612dff2247869fb7bfe4d66c7b4b1a10c228cc20667510dac4c74a8c7",
+      "duration": 216.288
+    },
+    {
+      "path": "music/montauk-point.ogg",
+      "sha256": "3875134f12c5ebae138ffd86b32af0d62d23bdac0ccade4eed1d74b880242f51",
+      "duration": 219.8
+    },
+    {
+      "path": "music/summer-day.ogg",
+      "sha256": "41aa71ee5f554c561e7a25340b53190640a489863ca47b2c677d85f27aea7752",
+      "duration": 198.1
+    },
+    {
+      "path": "music/clear-air.ogg",
+      "sha256": "b3bc19e4c636e2aa38fb82c0795a47db919d81334e21781fcb1ad30f31e17d6e",
+      "duration": 183.8
+    },
+    {
+      "path": "music/backbay-lounge.ogg",
+      "sha256": "f4a569270fef6e45c83a976df53effc661fa78fb23af59ee9f945e82c9e45eb2",
+      "duration": 266.6
+    },
+    {
+      "path": "music/night-in-venice.ogg",
+      "sha256": "ca143deab744f033f2aa3c61259f3200fbd93fbf223cbae04349e71cca033bd2",
+      "duration": 218.149
+    },
+    {
+      "path": "music/chill-lofi.ogg",
+      "sha256": "b9715ea972416765428fdb2b9565a5b1e6b8fc8a29fd51500d9c3958e886e990",
+      "duration": 123.2
+    },
+    {
+      "path": "music/study-and-relax.ogg",
+      "sha256": "62fcfcbd0886e90e64bb3ae8a83d162647912f53571c5e0d905ed37f6792bf59",
+      "duration": 223.4
+    },
+    {
+      "path": "music/late-night-radio.ogg",
+      "sha256": "c48b4f6d72c12dd72a8f910c7e41912cf3f1fd513238e1f7254df275ebb449ca",
+      "duration": 263.602
+    },
+    {
+      "path": "music/chill-wave.ogg",
+      "sha256": "65821000ec7b1742fdcb98b43f6bf4727d1850b54335e9a5a1fa8507bf20e100",
+      "duration": 240.065
+    },
+    {
+      "path": "music/floating-cities.ogg",
+      "sha256": "fb3c9e64892bced22cd3f0ed6fa07b0847a55841a2d74a1923b14508f378bc7b",
+      "duration": 184.1
+    },
+    {
+      "path": "music/inspired.ogg",
+      "sha256": "1efd6175945be0edbd943162908044d0f91368bb5561330e7270c75b7c17ed1f",
+      "duration": 286.067
     }
   ],
-  "authorship": "Recorded engine CC0 derivatives; original textures, cues and home BGM; CC BY 4.0 radio music",
+  "authorship": "Recorded engine CC0 derivatives; original textures, cues and home BGM; CC0 1.0 & CC BY 4.0 radio/scene music library (25 tracks)",
   "generator": "tools/audio/prepare_upgrade.py",
   "engine_sources": {
     "mini-cooper": {
