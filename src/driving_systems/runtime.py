@@ -49,7 +49,7 @@ def action_to_control(action: np.ndarray) -> Control:
     if not np.all(np.isfinite((steer, accel))):
         raise ValueError("策略动作含 NaN/Inf")
     steering, signed_pedal = (float(value) for value in np.clip((steer, accel), -1.0, 1.0))
-    return Control(steering, max(0.0, signed_pedal), max(0.0, -signed_pedal))
+    return Control(steering, max(0.0, signed_pedal), max(0.0, -signed_pedal), allow_auto_reverse=False)
 
 
 class FlagshipRoadSemanticsAdapter(RoadSemantics):
@@ -70,6 +70,9 @@ class FlagshipRoadSemanticsAdapter(RoadSemantics):
         from types import SimpleNamespace
 
         return self.road.locate(SimpleNamespace(position=(x, y - self.road.origin_y)))
+
+    def is_solid_line_crossing(self, s: float, prev_d: float, cur_d: float) -> bool:
+        return super().is_solid_line_crossing(s % self.length if self.is_closed else s, prev_d, cur_d)
 
     def drivable_bounds_at(self, s: float) -> tuple[float, float]:
         width = road_asphalt_half_width(self.road, s)
@@ -97,6 +100,7 @@ class DrivingSystemRuntime:
         self.takeover = TakeoverStateMachine()
         self.blocked_reason = ""
         self.policy_name = ""
+        self.entry = None
         self.policy = None
         self.planner = None
         self.tracker = None
@@ -119,18 +123,24 @@ class DrivingSystemRuntime:
         return not self.blocked_reason and (self.policy is not None or self.planner is not None)
 
     @property
+    def has_current_decision(self) -> bool:
+        return self._last_obs is not None
+
+    @property
     def ai_label(self) -> str:
         return self._label or self.policy_name
 
     def bind(self, sim, *, vehicle_id: str, map_id: str, ai_allowed: bool, native: bool = True) -> None:
         self._sim = sim
         self.takeover = TakeoverStateMachine(ai_allowed=ai_allowed)
+        self.entry = self.catalog.strategies.get(self.profile.driver_policy_id)
         self.validation = validate_profile_compatibility(self.profile, self.catalog, vehicle_id=vehicle_id, map_id=map_id)
         self.blocked_reason = "；".join(self.validation.errors)
         self.policy = self.planner = self.tracker = None
         self.semantics = self.scenario = None
         self.policy_name = ""
         self._manifest = {}
+        self._pending_failure = ""
         self._clear_decision()
         if not native:
             self.blocked_reason = self.blocked_reason or "驾驶策略与局部辅助需要 C++20 游戏物理"
@@ -143,7 +153,7 @@ class DrivingSystemRuntime:
             self.blocked_reason = "请先装配驾驶策略"
             return
 
-        entry = self.catalog.strategies[self.profile.driver_policy_id]
+        entry = self.entry
         self._manifest = entry.manifest
         self.policy_name = entry.display_name
         try:
@@ -220,7 +230,7 @@ class DrivingSystemRuntime:
 
     def _observe(self) -> np.ndarray:
         sim = self._sim
-        return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.asphalt_mu)
+        return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.effective_asphalt_mu())
 
     def _decide(self) -> Control:
         frame = self.semantics.frame(self._sim) if self.planner is not None or self._manifest.get(
@@ -266,7 +276,8 @@ class DrivingSystemRuntime:
     def step(self, human: Control, dt: float, *, keyboard_override: bool = False) -> Control:
         machine = self.takeover
         self.assist_active = False
-        if machine.hard_override(human, keyboard_override=keyboard_override):
+        reversing = machine.ai_enabled and self._sim._raw.speed < -0.2
+        if machine.hard_override(human, keyboard_override=keyboard_override or reversing):
             self._clear_decision()
             self._pending_failure = ""
             return machine.step(human, self._held, dt)
@@ -278,15 +289,16 @@ class DrivingSystemRuntime:
         if state in ("BLENDING_TO_AI", "AI_ACTIVE", "SHADOW"):
             self._decision_clock += dt
             if self._last_obs is None or self._decision_clock >= POLICY_DT - 1e-9:
-                self._decision_clock = 0.0 if self._last_obs is None else max(0.0, self._decision_clock - POLICY_DT)
+                self._decision_clock = 0.0 if self._last_obs is None else max(
+                    0.0, (self._decision_clock + 1e-9) % POLICY_DT - 1e-9,
+                )
                 try:
                     self._held = self._decide()
                     if not all(math.isfinite(v) for v in (self._held.steering, self._held.throttle, self._held.brake)):
                         raise ValueError("策略控制含 NaN/Inf")
-                except Exception as exc:  # noqa: BLE001 - 策略执行边界
+                except (ArithmeticError, RuntimeError, ValueError) as exc:
                     self._clear_decision()
-                    safe = machine.fail(str(exc))
-                    return human if state == "SHADOW" else safe
+                    return machine.fail(str(exc), human=human if state == "SHADOW" else None)
             if state == "SHADOW":
                 self.shadow_control = self._held
         if (
@@ -294,7 +306,7 @@ class DrivingSystemRuntime:
             and self.profile.assist_mode != "none" and human.direction > 0
         ):
             assisted = self._manual_assist(human, dt, keyboard_override=keyboard_override)
-            self.assist_active = assisted != human
+            self.assist_active = assisted != replace(human, allow_auto_reverse=assisted.allow_auto_reverse)
             human = assisted
         control = machine.step(human, self._held, dt, keyboard_override=keyboard_override)
         if machine.state == "MANUAL" and state != "MANUAL":
@@ -313,15 +325,18 @@ class DrivingSystemRuntime:
                 return human
             target = sem.speed_limit_at(s)
             for t in raw.traffic[:raw.traffic_count]:
-                gap = sem.delta_s(t.s, s) - 4.3
-                if t.active and -4.3 < gap < 100.0 and abs(t.lateral - d) < 1.9:
+                distance = sem.delta_s(t.s, s)
+                if t.active and 0.0 <= distance < 104.3 and abs(t.lateral - d) < 1.9:
+                    gap = distance - 4.3
                     target = min(target, t.speed + (gap - 5.0 - 1.5 * v) / 1.5)
             for ahead in (12.0, 28.0, 55.0):
                 curve = max(0.001, abs(sem.curvature_at(s + ahead)))
-                target = min(target, math.sqrt(2.4 * min(1.0, sim.asphalt_mu) / curve + 3.0 * ahead))
+                target = min(target, math.sqrt(2.4 * min(1.0, sim.effective_asphalt_mu()) / curve + 3.0 * ahead))
             accel = (max(0.0, target) - v) * 0.8 + 9.81 * math.tan(math.radians(raw.road_grade))
+            if target <= 0.0:
+                accel = min(accel, 0.0)
             return replace(human, throttle=min(0.55, max(0.0, accel / 2.8)),
-                           brake=min(0.65, max(0.0, -accel / 7.5)))
+                           brake=min(0.65, max(0.0, -accel / 7.5)), allow_auto_reverse=False)
         heading_error = wrap_angle_deg(raw.heading - sem.heading_at(s))
         if keyboard_override or abs(human.steering) > 0.25 or v < 2.0 or abs(heading_error) > 50:
             return human
@@ -377,11 +392,11 @@ class DrivingSystemRuntime:
         ttc = min(99.0, max(0.0, (gaps[1] - 4.3) / closing)) if closing > 0.5 else 99.0
         rear_gap = float(obs[40]) * REAR_RANGE_M
         curvature = tuple(float(obs[i]) / 50.0 for i in (23, 24, 25))
-        label, name = (text.replace("|", "/").replace("\n", " ") for text in (self.ai_label, map_name))
+        label, name = (" ".join(text.replace("|", "/").split()) for text in (self.ai_label, map_name))
         # 协议保留原字段位置供前端解析，旧训练字段统一填零。
         return (
             f"AIXRAY {mode} {ctrl.steering:.3f} {ctrl.throttle - ctrl.brake:.3f} "
-            f"{float(obs[0]) * 180.0:.1f} {self._sim.asphalt_mu:.2f} {ttc:.2f} "
+            f"{float(obs[0]) * 180.0:.1f} {float(obs[27]):.2f} {ttc:.2f} "
             f"{gaps[0]:.1f} {gaps[1]:.1f} {gaps[2]:.1f} {REAR_RANGE_M:.1f} {rear_gap:.1f} {REAR_RANGE_M:.1f} "
             f"0 0 0 0 0 {curvature[0]:.4f} {curvature[1]:.4f} {curvature[2]:.4f} 0 {label}|{name}\n"
         )

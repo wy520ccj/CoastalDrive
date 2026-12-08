@@ -790,10 +790,14 @@ def collect_lab_demos(dataset_id: str, cfg: dict, *, root: Path = lab_registry.L
 def fit_bc(obs, actions, cfg: dict, *, parent: NumpyMLPModel | None = None) -> tuple[NumpyMLPModel, float]:
     from ai.ppo_training import _Adam, _init_mlp, _mlp_backward, _mlp_forward_cache
 
-    if parent is None or parent.obs_mean is None:
+    if parent is None:
         mean = obs.mean(axis=0, dtype=np.float64).astype(np.float32)
         std = np.maximum(obs.std(axis=0, dtype=np.float64), 0.05).astype(np.float32)
         clip, count = cfg["clip_obs"], float(len(obs))
+    elif parent.obs_mean is None:
+        mean = np.zeros(obs.shape[1], dtype=np.float32)
+        std = np.ones(obs.shape[1], dtype=np.float32)
+        clip, count = None, float(len(obs))
     else:
         mean, std, clip, count = parent.obs_mean, parent.obs_std, parent.obs_clip, parent.obs_count
     keys = ("W0", "b0", "W1", "b1", "W2", "b2")
@@ -954,8 +958,10 @@ def run_experiment(*, algo: str | None = None, exp_id: str | None = None, preset
                 _configure_source_contract(data_meta, cfg, overrides)
             else:
                 _matches_contract(data_meta, cfg)
-            if algo in SB3_ALGOS and parent is None:
-                parent, _ = fit_bc(data["obs"], data["actions"], cfg | {"learning_rate": cfg["bc_learning_rate"]})
+            if algo in SB3_ALGOS:
+                parent, _ = fit_bc(
+                    data["obs"], data["actions"], cfg | {"learning_rate": cfg["bc_learning_rate"]}, parent=parent,
+                )
         lineage["dataset_id"] = dataset_id or lineage["dataset_id"]
         exp_id = exp_id or f"{algo}-{datetime.now(UTC):%Y%m%d-%H%M%S-%f}"
         if cfg["device"] == "auto":
@@ -980,29 +986,26 @@ def run_experiment(*, algo: str | None = None, exp_id: str | None = None, preset
         raise ValueError("训练步数、环境数、回合数和迭代数须为正数")
     print(json.dumps(cfg, ensure_ascii=False, indent=2), flush=True)
     output = folder if output is None else Path(output)
-    lock = folder / ".training"
-    lock.mkdir()
-    try:
+    with lab_registry.training_lock(folder):
         if checkpoint is not None and checkpoint != lab_registry.latest_checkpoint(exp_id, root=root):
             raise ValueError("实验已有更新的检查点")
         lab_registry.update_experiment(exp_id, root=root, status="training")
-        if cfg["algo"] in SB3_ALGOS:
-            result = _train_sb3(cfg, output, exp_id=exp_id, root=root, resume=checkpoint, parent=parent)
-            return Path(result["checkpoint"])
-        if cfg["algo"] in ("bc", "dagger"):
-            return _train_imitation(cfg, exp_id, root, dataset_id, parent)
-        result = _train_numpy_es(cfg, output, parent=parent)
-        weight = Path(result["policy_numpy"])
-        return lab_registry.save_checkpoint(
-            exp_id, result["timesteps"], backend="numpy", root=root,
-            save_artifacts=lambda pending: (pending / "weights.npz").write_bytes(weight.read_bytes()),
-            rng_state=result["rng_state"], metrics={"best_reward": result["best_reward"]},
-        )
-    except Exception:
-        lab_registry.update_experiment(exp_id, root=root, status="failed")
-        raise
-    finally:
-        lock.rmdir()
+        try:
+            if cfg["algo"] in SB3_ALGOS:
+                result = _train_sb3(cfg, output, exp_id=exp_id, root=root, resume=checkpoint, parent=parent)
+                return Path(result["checkpoint"])
+            if cfg["algo"] in ("bc", "dagger"):
+                return _train_imitation(cfg, exp_id, root, dataset_id, parent)
+            result = _train_numpy_es(cfg, output, parent=parent)
+            weight = Path(result["policy_numpy"])
+            return lab_registry.save_checkpoint(
+                exp_id, result["timesteps"], backend="numpy", root=root,
+                save_artifacts=lambda pending: (pending / "weights.npz").write_bytes(weight.read_bytes()),
+                rng_state=result["rng_state"], metrics={"best_reward": result["best_reward"]},
+            )
+        except Exception:
+            lab_registry.update_experiment(exp_id, root=root, status="failed")
+            raise
 
 
 def main() -> None:

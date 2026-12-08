@@ -1154,7 +1154,7 @@ def test_shadow_adtraj_cleanup_and_state_datagram_budget(open_host):
         assert host.session.last_control.throttle == 1.0
         assert not host._ai_assisted_run
         host._send_snapshot()
-        packet = client.receive(b"DRVSYS ").split()
+        packet = client.receive(b"DRVSYS SHADOW ").split()
         assert packet[1] == b"SHADOW" and len(packet) == 8
         client.receive(b"AIXRAY 2 ")
         client.receive(b"ADTRAJ ")
@@ -1346,3 +1346,144 @@ def test_driving_system_custom_click_xray_no_flicker_and_coord_guard(open_host):
 
 
 
+
+
+@pytest.mark.parametrize("op", ["pause", "recover"])
+def test_drive_interruption_clears_ai_and_held_analog(open_host, op):
+    with open_host() as (host, client):
+        client.command("apply_driving_preset", preset="ai_cruise")
+        client.command("start_free_drive", traffic_count=0)
+        client.command("toggle_ai")
+        client.send(b"CTRLA 0.8 0 0 0 0 0\n")
+        client.pump()
+        host._step_driving_ticks(FIXED_DT)
+        assert host.driving.takeover.ai_enabled
+        assert host.session.simulation.last_vehicle_command.throttle > 0.0
+        state = client.command(op)
+        assert state["driving_status"]["control_state"] == "MANUAL"
+        if op == "pause":
+            client.command("resume")
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.throttle == 0.0
+        assert host.session.simulation.last_vehicle_command.throttle == 0.0
+
+
+def test_catalog_refresh_preserves_manual_with_default_shadow(open_host):
+    with open_host() as (host, client):
+        profile = VehicleDrivingSystemProfile(driver_policy_id="rule_highway_v1", shadow_mode_default=True)
+        client.command("set_driving_system", driving_system=profile.to_dict())
+        client.command("start_time_trial", map_id="mountain-touge")
+        complete_countdown(host)
+        assert client.command("toggle_ai_shadow")["driving_status"]["control_state"] == "MANUAL"
+        assert client.command("refresh_driving_catalog")["driving_status"]["control_state"] == "MANUAL"
+
+
+def test_restore_tune_keeps_latest_driving_configuration(open_host):
+    with open_host() as (host, client):
+        client.command("set_setup", key="power_pct", value=110)
+        profile = VehicleDrivingSystemProfile(
+            driver_policy_id="rule_highway_v1", chassis=ChassisConfig(abs_enabled=False),
+        )
+        client.command("set_driving_system", driving_system=profile.to_dict())
+        state = client.command("restore_stock")
+        assert state["driving_system"] == profile.to_dict()
+        assert host.vehicle.config.torque_curve == vehicle_design(host.vehicle.design_id).config.torque_curve
+        assert not host.vehicle.config.braking.abs_enabled
+
+
+def test_garage_cli_and_blending_hud_contract():
+    from pathlib import Path
+
+    source = (Path(bridge.__file__).resolve().parents[2] /
+              "ue5/Source/CoastalCareerUE/CareerBridgeGameMode.cpp").read_text(encoding="utf-8")
+    assert 'InitGarageTab <= 4' in source
+    parser = source.split("void ACareerBridgeGameMode::ParseDrvSysPacket", 1)[1].split(
+        "void ACareerBridgeGameMode::ParseAiXrayPacket", 1,
+    )[0]
+    assert 'TEXT("BLENDING_TO_MANUAL")' in parser
+
+
+def test_oversized_state_preserves_entire_utf8_catalog(open_host, monkeypatch):
+    with open_host() as (host, client):
+        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
+        expected = [{"id": f"lab-{i}", "display_name": "闭环评测" * 120} for i in range(80)]
+        monkeypatch.setattr(host.driving_catalog, "to_dict", lambda: {"policies": expected})
+        host._send_state()
+        parts = {}
+        revision = None
+        while True:
+            packet = client.receive(b"STATEPART ")
+            assert len(packet) <= 32100
+            header, body = packet[:-1].split(b"|", 1)
+            _, current, index, count = header.split()
+            revision = current if revision is None else revision
+            assert current == revision
+            parts[int(index)] = body
+            if len(parts) == int(count):
+                break
+        state = json.loads(b"".join(parts[index] for index in range(int(count))))
+        assert state["driving_catalog"]["policies"] == expected
+        assert not host._state_dirty
+
+
+def test_wet_track_mu_matches_policy_and_exported_telemetry(open_host):
+    with open_host() as (host, client):
+        client.command("apply_driving_preset", preset="ai_cruise")
+        client.command("start_free_drive", traffic_count=0)
+        client.command("toggle_ai_shadow")
+        client.command("toggle_telemetry")
+        host._apply_weather_surface_friction(0.61)
+        host._step_driving_ticks(2 * FIXED_DT)
+        assert host.driving._last_obs[27] == pytest.approx(0.61)
+        assert host.driving.build_xray_packet("test").split()[5] == "0.61"
+        record = host._telemetry_recorder.build_record()
+        assert record.metadata["drive_context"]["asphalt_mu"] == [0.61, 0.61]
+        host._telemetry_recorder = None
+        host._telemetry_recording = False
+
+
+def test_legacy_tuning_backup_survives_profile_migration(open_host):
+    from dataclasses import asdict
+    from hashlib import sha256
+
+    with open_host() as (host, client):
+        data = asdict(host.vehicle)
+        data.pop("driving_system")
+        data["controller_profile"] = None
+        digest = sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        folder = host.workspace_path.parent / "tuning-backups"
+        folder.mkdir()
+        backup = folder / f"{digest}.json"
+        backup.write_text(json.dumps({
+            "schema": "coastal-workspace-vehicle-v1", "vehicle_config": data.pop("config"),
+            **{key: value for key, value in data.items() if key != "controller_profile"},
+        }), encoding="utf-8")
+        tuned = replace(host.vehicle, config=replace(host.vehicle.config, mass=host.vehicle.config.mass + 10),
+                        parameter_metadata={"tuning_previous": backup.name})
+        tuned.save(host.workspace_path)
+        client.command("reload_workspace_vehicle")
+        client.command("apply_driving_preset", preset="ai_cruise")
+        restored = client.command("restore_stock")
+        assert host.vehicle.config.mass == vehicle_design(host.vehicle.design_id).config.mass
+        assert restored["driving_system"]["driver_policy_id"] == "ppo_highway_44d_v1"
+
+
+def test_keyboard_and_analog_override_respect_thresholds(open_host):
+    with open_host() as (host, client):
+        client.command("apply_driving_preset", preset="ai_cruise")
+        client.command("start_free_drive", traffic_count=0)
+        client.command("toggle_ai")
+        client.send(b"CTRLA 0.12 0.01 0.04 0 0 0\n")
+        client.pump()
+        assert host.driving.takeover.ai_enabled
+        client.send(b"CTRLA 0 0 0.35 0 0 0\n")
+        client.pump()
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.steering == 0.35
+        assert host.driving.takeover.state == "MANUAL"
+        client.control(keys=0)
+        client.command("toggle_ai")
+        client.control(keys=2)
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.brake == 1
+        assert host.driving.takeover.state == "MANUAL"

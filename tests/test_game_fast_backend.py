@@ -543,3 +543,39 @@ def test_coordinated_chassis_yaw_intervention_without_driver_brake():
         assert sim._c_cmd.has_wheel_brakes == 1
     finally:
         sim.close()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_automated_brake_at_rest_cannot_become_reverse(batch):
+    sim = FastGameSimulation(track="endless", traffic_count=0)
+    try:
+        held = Control(brake=0.8, allow_auto_reverse=False)
+        if batch:
+            sim.step_fast_control(held, substeps=60)
+        else:
+            for _ in range(60):
+                sim.step(held)
+        assert sim.last_vehicle_command.direction == 0
+        assert sim.last_vehicle_command.throttle == 0
+        assert sim.last_vehicle_command.brake == pytest.approx(0.8)
+    finally:
+        sim.close()
+
+
+def test_coordinated_abs_resets_pressure_caps_after_pedal_release():
+    sim = FastGameSimulation(track="endless", traffic_count=0, controller_profile={"mode": "coord_abs_dyc"})
+    try:
+        for _ in range(160):
+            sim.step(Control(throttle=1.0))
+        sim.step(VehicleCommand(brake=0.7))
+        controller = sim._chassis_controller
+        assert sim._coord_braking
+        controller.abs_limiter.caps[:] = [0.1] * 4
+        controller._yaw_int = 0.24
+        sim.step(VehicleCommand())
+        assert not sim._coord_braking and controller.abs_limiter.caps == [1.0] * 4
+        assert sim._coord_wheel_abs == (False,) * 4
+        sim.step(VehicleCommand(brake=0.7))
+        assert abs(controller._yaw_int) < 0.01
+    finally:
+        sim.close()

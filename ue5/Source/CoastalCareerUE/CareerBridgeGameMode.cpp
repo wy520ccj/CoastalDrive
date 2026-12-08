@@ -1096,12 +1096,6 @@ const FDrivingPolicyOption* ACareerBridgeGameMode::FindDrivingPolicyById(const F
 
 void ACareerBridgeGameMode::SendDrivingSystemConfig(const FVehicleDrivingSystemConfig& Cfg)
 {
-    DrivingSystem = Cfg;
-    bAbsEnabled = Cfg.bAbsEnabled;
-    bTcsEnabled = Cfg.bTcsEnabled;
-    bEscEnabled = Cfg.bEscEnabled;
-    DrivingModeStr = Cfg.HandlingMode;
-
     const auto Esc = [](const FString& In) -> FString
     {
         FString Out = In;
@@ -1125,7 +1119,6 @@ void ACareerBridgeGameMode::SendDrivingSystemConfig(const FVehicleDrivingSystemC
         Cfg.bTcsEnabled ? TEXT("true") : TEXT("false"),
         Cfg.bEscEnabled ? TEXT("true") : TEXT("false"));
     SendJsonCommand(Json);
-    ++StateRevision;
 }
 
 void ACareerBridgeGameMode::NavigateBack()
@@ -2611,7 +2604,7 @@ void ACareerBridgeGameMode::InitUdpBridge()
 
     UdpSocket->SetNonBlocking(true);
     UdpSocket->SetReuseAddr(true);
-    int32 RecvSize = 131072;
+    int32 RecvSize = 1048576;
     UdpSocket->SetReceiveBufferSize(RecvSize, RecvSize);
 
     TSharedRef<FInternetAddr> LocalAddr = Sub->CreateInternetAddr();
@@ -3430,11 +3423,63 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     }
 }
 
+void ACareerBridgeGameMode::ReadStatePart(const ANSICHAR* Packet, int32 Length)
+{
+    const ANSICHAR* Delimiter = FCStringAnsi::Strchr(Packet, '|');
+    if (!Delimiter || Delimiter + 1 >= Packet + Length || Packet[Length - 1] != '\n')
+    {
+        return;
+    }
+    const FUTF8ToTCHAR Converted(Packet, int32(Delimiter - Packet));
+    const FString Header(Converted.Length(), Converted.Get());
+    TArray<FString> Fields;
+    Header.ParseIntoArrayWS(Fields);
+    int64 Revision = 0;
+    int32 Index = 0;
+    int32 Count = 0;
+    if (Fields.Num() != 4 || !LexTryParseString(Revision, *Fields[1])
+        || !LexTryParseString(Index, *Fields[2]) || !LexTryParseString(Count, *Fields[3])
+        || Revision < StatePartRevision || Count < 2 || Count > 256 || Index < 0 || Index >= Count)
+    {
+        return;
+    }
+    if (Revision > StatePartRevision)
+    {
+        StatePartRevision = Revision;
+        StateParts.Reset();
+        StateParts.SetNum(Count);
+        StatePartsReceived = 0;
+        StatePartsDeadline = FPlatformTime::Seconds() + 0.5;
+    }
+    if (StateParts.Num() != Count || !StateParts[Index].IsEmpty())
+    {
+        return;
+    }
+    StateParts[Index].Append(reinterpret_cast<const uint8*>(Delimiter + 1),
+        int32(Packet + Length - Delimiter - 2));
+    if (++StatePartsReceived == Count)
+    {
+        TArray<uint8> Json;
+        for (const TArray<uint8>& Part : StateParts)
+        {
+            Json.Append(Part);
+        }
+        Json.Add(0);
+        StateParts.Reset();
+        ParseStateJson(FString(UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Json.GetData()))));
+    }
+}
+
 bool ACareerBridgeGameMode::PollHostPackets()
 {
     if (!UdpSocket)
     {
         return false;
+    }
+    if (!StateParts.IsEmpty() && FPlatformTime::Seconds() >= StatePartsDeadline)
+    {
+        StateParts.Reset();
+        SendSimpleCommand(TEXT("sync_state"));
     }
     bool bGotAny = false;
     int32 BytesRead = 0;
@@ -3452,6 +3497,13 @@ bool ACareerBridgeGameMode::PollHostPackets()
             PythonAddr->SetPort(SenderPort);
         }
 
+        if (FCStringAnsi::Strnicmp(Packet, "STATEPART ", 10) == 0)
+        {
+            bBridgeConnected = true;
+            LastSnapshotTime = FPlatformTime::Seconds();
+            ReadStatePart(Packet, BytesRead - int32(Packet - reinterpret_cast<const ANSICHAR*>(UdpRecvBuf.GetData())));
+            continue;
+        }
         const bool bSnapshot = FCStringAnsi::Strnicmp(Packet, "SNAP ", 5) == 0;
         const bool bTraffic = FCStringAnsi::Strnicmp(Packet, "TRAF ", 5) == 0;
         const bool bGhost = FCStringAnsi::Strnicmp(Packet, "GHOST ", 6) == 0;
@@ -3473,6 +3525,7 @@ bool ACareerBridgeGameMode::PollHostPackets()
             {
                 bBridgeConnected = true;
                 LastSnapshotTime = FPlatformTime::Seconds();
+                StateParts.Reset();
                 ParseStateJson(Line.Mid(6));
             }
             else if (Line.StartsWith(TEXT("DRVSYS ")))
@@ -3574,6 +3627,12 @@ bool ACareerBridgeGameMode::PollHostPackets()
                         bLaunchingRun = false;
                     }
                     RacePhaseCode = NewPhase;
+                    if (NewPhase != 2)
+                    {
+                        AiXray.bActive = false;
+                        AdsTrajWorldPtsCm.Reset();
+                        AdsTrajRecvSec = -10.0;
+                    }
                     ++StateRevision;
                 }
                 CountdownNumber = FCString::Strtoi(Parts[14], nullptr, 10);
@@ -4100,7 +4159,8 @@ void ACareerBridgeGameMode::ParseDrvSysPacket(const FString& Payload)
     DrivingStatus.bAiAllowed = FCString::Atoi(*Tokens[6]) != 0;
     DrivingStatus.bShadowActive = (DrivingStatus.ControlState == TEXT("SHADOW"));
     bAiDrivingEnabled = (DrivingStatus.ControlState == TEXT("AI_ACTIVE")
-        || DrivingStatus.ControlState == TEXT("BLENDING_TO_AI"));
+        || DrivingStatus.ControlState == TEXT("BLENDING_TO_AI")
+        || DrivingStatus.ControlState == TEXT("BLENDING_TO_MANUAL"));
 }
 
 void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
@@ -4185,29 +4245,33 @@ void ACareerBridgeGameMode::ParseAdTrajPacket(const FString& Payload)
     }
     AdsTrajMode = FMath::Clamp(FCString::Atoi(*HeadToks[0]), 0, 2);
     const int32 Count = FCString::Atoi(*HeadToks[1]);
-    if (Count <= 0 || Body.IsEmpty())
+    if (Count <= 0 || Count > 28 || Body.IsEmpty())
     {
         AdsTrajRecvSec = -10.0;
         return;
     }
     TArray<FString> Entries;
     Body.ParseIntoArray(Entries, TEXT(";"), true);
+    AdsTrajRecvSec = -10.0;
+    if (Entries.Num() != Count)
+    {
+        return;
+    }
+    TArray<FVector> Points;
+    Points.Reserve(Count);
     for (const FString& Entry : Entries)
     {
-        if (AdsTrajWorldPtsCm.Num() >= 28)
-        {
-            break;
-        }
         TArray<FString> Coords;
-        Entry.ParseIntoArray(Coords, TEXT(","), true);
-        if (Coords.Num() >= 3)
+        Entry.ParseIntoArray(Coords, TEXT(","), false);
+        double X = 0.0, Y = 0.0, Z = 0.0;
+        if (Coords.Num() != 3 || !LexTryParseString(X, *Coords[0]) || !LexTryParseString(Y, *Coords[1])
+            || !LexTryParseString(Z, *Coords[2]) || !FMath::IsFinite(X) || !FMath::IsFinite(Y) || !FMath::IsFinite(Z))
         {
-            AdsTrajWorldPtsCm.Add(CdToUeLocation(
-                FCString::Atod(*Coords[0]),
-                FCString::Atod(*Coords[1]),
-                FCString::Atod(*Coords[2])));
+            return;
         }
+        Points.Add(CdToUeLocation(X, Y, Z));
     }
+    AdsTrajWorldPtsCm = MoveTemp(Points);
     AdsTrajRecvSec = FPlatformTime::Seconds();
 }
 
@@ -7343,7 +7407,7 @@ void ACareerBridgeGameMode::BeginPlay()
         SmoothOrbitDeg = InitGarageOrbit;
     }
     int32 InitGarageTab = -1;
-    if (FParse::Value(CmdLine, TEXT("GarageTab="), InitGarageTab) && InitGarageTab >= 0 && InitGarageTab <= 3)
+    if (FParse::Value(CmdLine, TEXT("GarageTab="), InitGarageTab) && InitGarageTab >= 0 && InitGarageTab <= 4)
     {
         GarageSubTab = InitGarageTab;
     }

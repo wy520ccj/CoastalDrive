@@ -144,9 +144,8 @@ class WorkspaceVehicle:
                 or re.fullmatch(r"[0-9a-f]{32}", scheme_id) is None):
             raise ValueError("车辆方案编号无效")
         driving_system = document.get("driving_system")
-        profile = (
-            validate_controller_profile(document.get("controller_profile"))
-            if driving_system is None
-            else VehicleDrivingSystemProfile.from_dict(driving_system).chassis.controller_profile()
-        )
+        if "driving_system" in document:
+            profile = VehicleDrivingSystemProfile.from_dict(driving_system).chassis.controller_profile()
+        else:
+            profile = validate_controller_profile(document.get("controller_profile"))
         return cls(design.id, config, metadata, report, receipt, scheme_id, profile, driving_system)

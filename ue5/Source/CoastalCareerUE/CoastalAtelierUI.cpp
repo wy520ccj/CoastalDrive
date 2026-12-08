@@ -6233,7 +6233,6 @@ namespace
                     {
                         if (!GM.IsValid()) return;
                         const FString Next = (GM->DrivingModeStr == TEXT("simulation")) ? TEXT("game") : TEXT("simulation");
-                        GM->DrivingModeStr = Next;
                         GM->SendJsonCommand(FString::Printf(TEXT("{\"op\":\"set_driving_mode\",\"mode\":\"%s\"}"), *Next));
                     });
 
@@ -6249,7 +6248,6 @@ namespace
                     [this]()
                     {
                         if (!GM.IsValid()) return;
-                        if (GM->DrivingSystem.ChassisMode != TEXT("coord_abs_dyc")) GM->bAbsEnabled = !GM->bAbsEnabled;
                         GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"abs\"}"));
                     });
 
@@ -6257,7 +6255,7 @@ namespace
                     [this]() { return (GM.IsValid() && GM->bTcsEnabled) ? TEXT("开启") : TEXT("关闭"); },
                     TEXT("加速打滑瞬间平顺控制驱动力，减少大马力后驱车出弯甩尾风险。"),
                     TEXT("默认：开启  ·  随当前车辆保存"),
-                    [this]() { if (GM.IsValid()) { GM->bTcsEnabled = !GM->bTcsEnabled; GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"tcs\"}")); } });
+                    [this]() { if (GM.IsValid()) { GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"tcs\"}")); } });
 
                 AddToggleSettingRow(TEXT("ESC 车身稳定控制"), TEXT("监测车身偏摆并分轮纠偏"),
                     [this]()
@@ -6271,7 +6269,6 @@ namespace
                     [this]()
                     {
                         if (!GM.IsValid()) return;
-                        if (GM->DrivingSystem.ChassisMode != TEXT("coord_abs_dyc")) GM->bEscEnabled = !GM->bEscEnabled;
                         GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"esc\"}"));
                     });
 

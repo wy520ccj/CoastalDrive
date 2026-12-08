@@ -130,16 +130,20 @@ class TakeoverStateMachine:
         self.notice = notice
 
     def hard_override(self, human: Control, *, keyboard_override: bool = False) -> bool:
-        if self.ai_enabled and (abs(human.steering) > 0.25 or human.brake > 0.20 or keyboard_override):
+        if self.ai_enabled and (
+            human.direction < 0 or abs(human.steering) > 0.25 or human.brake > 0.20 or keyboard_override
+        ):
             self.cancel("人工已接管驾驶")
             return True
         return False
 
-    def fail(self, reason: str) -> Control:
+    def fail(self, reason: str, *, human: Control | None = None) -> Control:
         self.state = "FAILSAFE"
         self.blend_alpha = 0.0
         self.notice = f"驾驶策略运行失败：{reason}"
-        self._last = Control(steering=self._last.steering, brake=0.15)
+        self._last = human if human is not None else Control(
+            steering=self._last.steering, brake=0.15, allow_auto_reverse=False,
+        )
         return self._last
 
     def step(self, human: Control, ai: Control, dt: float, *, keyboard_override: bool = False) -> Control:
@@ -149,6 +153,8 @@ class TakeoverStateMachine:
         if not self.ai_enabled:
             self._last = human
             return human
+        if dt == 0:
+            return self._last
 
         self._elapsed += dt
         exiting = self.state == "BLENDING_TO_MANUAL"
@@ -167,7 +173,8 @@ class TakeoverStateMachine:
         accel_start = start.throttle - start.brake
         accel_target = target.throttle - target.brake
         accel = accel_start + fraction * (accel_target - accel_start)
-        self._last = Control(steering, max(0.0, accel), max(0.0, -accel), target.direction)
+        self._last = Control(steering, max(0.0, accel), max(0.0, -accel), target.direction,
+                             allow_auto_reverse=exiting and fraction == 1.0 and target.allow_auto_reverse)
         if fraction == 1.0:
             if not exiting:
                 self.state = "AI_ACTIVE"

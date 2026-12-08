@@ -2,9 +2,12 @@
 
 import csv
 import json
+import os
 import re
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import file_digest
+from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -29,6 +32,29 @@ def checked_id(value: str) -> str:
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def _valid_digest(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+@contextmanager
+def training_lock(folder: Path):
+    """操作系统在训练进程退出时释放锁，包括非正常退出。"""
+    with (folder / ".training.lock").open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError(f"无法独占实验训练锁：{folder}") from exc
+        yield
 
 
 def read_json(path: Path, schema: str | None = None) -> dict:
@@ -95,7 +121,8 @@ def load_dataset(dataset_id: str, *, root: Path = LAB_ROOT) -> tuple[dict, dict[
     folder = Path(root) / "datasets" / checked_id(dataset_id)
     meta = read_json(folder / "dataset.json", DATASET_SCHEMA)
     path = folder / "transitions.npz"
-    if meta["dataset_id"] != dataset_id or digest(path) != meta["sha256"]:
+    if (meta["dataset_id"] != dataset_id or not _valid_digest(meta["sha256"])
+            or path.is_symlink() or digest(path) != meta["sha256"].lower()):
         raise ValueError(f"数据集编号或 SHA-256 不匹配：{folder}")
     with np.load(path, allow_pickle=False) as archive:
         arrays = dict(archive)
@@ -206,24 +233,35 @@ def load_checkpoint_meta(folder: Path, *, staged: bool = False) -> dict:
     files = meta["files"]
     replay = backend == "sb3" and meta["algorithm"] in ("SAC", "TD3")
     if (weights not in files or "rng_state.json" not in files
-            or files[weights] != meta["weights_sha256"]
+            or not _valid_digest(files[weights]) or not _valid_digest(meta["weights_sha256"])
+            or files[weights].lower() != meta["weights_sha256"].lower()
             or meta["has_vec_normalize"] != ("vec_normalize.pkl" in files)
             or meta["has_replay_buffer"] != ("replay_buffer.pkl" in files)
             or meta["has_replay_buffer"] != replay):
         raise ValueError(f"检查点文件清单不完整：{folder}")
     for name, expected in files.items():
-        if not re.fullmatch(r"[a-z_]+\.(npz|zip|pkl|json)", name) or digest(folder / name) != expected:
-            raise ValueError(f"检查点文件名或 SHA-256 无效：{folder / name}")
+        path = folder / name
+        if (not re.fullmatch(r"[a-z_]+\.(npz|zip|pkl|json)", name) or not _valid_digest(expected)
+                or path.is_symlink() or digest(path) != expected.lower()):
+            raise ValueError(f"检查点文件名或 SHA-256 无效：{path}")
     return meta
 
 
 def latest_checkpoint(exp_id: str | Path, *, root: Path = LAB_ROOT) -> Path:
     folder = exp_id if isinstance(exp_id, Path) else Path(root) / "experiments" / checked_id(exp_id)
     meta = load_experiment(folder)
-    name = f"step_{meta['total_timesteps']}"
-    if meta["latest_checkpoint"] != name:
+    parent = folder.parent.parent / "checkpoints" / meta["exp_id"]
+    candidates = [
+        (int(path.name[5:]), path) for path in parent.glob("step_*")
+        if path.is_dir() and re.fullmatch(r"step_[1-9][0-9]*", path.name)
+    ]
+    if not candidates:
         raise ValueError(f"实验缺少有效的最新检查点：{folder}")
-    path = folder.parent.parent / "checkpoints" / meta["exp_id"] / name
+    timesteps, path = max(candidates)
+    if timesteps < meta["total_timesteps"] or (
+        timesteps == meta["total_timesteps"] and meta["latest_checkpoint"] != path.name
+    ):
+        raise ValueError(f"最新检查点与实验清单不符：{folder}")
     load_checkpoint_meta(path)
     return path
 
@@ -248,6 +286,9 @@ def convert_telemetry_to_dataset(record_path: Path, dataset_id: str, *, root: Pa
     meta = record.metadata
     if meta["mode"] != "ue5_live_drive" or meta["physics_hz"] != 120 or len(record.snapshots) < 2:
         raise ValueError("需要至少两拍连续的 UE5 120 Hz 实驾记录")
+    if any(after.tick != before.tick + 1 or after.contact_epoch != before.contact_epoch
+           for before, after in pairwise(record.snapshots)):
+        raise ValueError("遥测包含不连续的物理拍或车辆复位")
     context = meta["drive_context"]
     map_id = context["map_id"]
     geometry = context.get("road")
@@ -266,6 +307,9 @@ def convert_telemetry_to_dataset(record_path: Path, dataset_id: str, *, root: Pa
     surface_mu = context.get("asphalt_mu", config.road_friction)
     if isinstance(surface_mu, list) and len(surface_mu) != len(record.snapshots):
         raise ValueError("遥测路面附着与快照数量不符")
+    if any(type(value) not in (int, float) or not np.isfinite(value) or value <= 0
+           for value in (surface_mu if isinstance(surface_mu, list) else [surface_mu])):
+        raise ValueError("遥测路面附着须为有限正数")
     for index, snapshot in enumerate(record.snapshots):
         road.origin_y = snapshot.origin_y
         samples.append(extract_observation_from_snapshot(

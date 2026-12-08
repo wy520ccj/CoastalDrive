@@ -443,3 +443,92 @@ def test_coord_abs_dyc_reports_active_intervention_in_snapshot():
         assert saw_abs or saw_dyc
     finally:
         sim.close()
+
+
+def test_reverse_overrides_ai_and_zero_dt_freezes_blend():
+    machine = TakeoverStateMachine()
+    machine.request_engage()
+    assert machine.step(Control(), Control(throttle=1), 0.0) == Control()
+    assert machine.blend_alpha == 0.0
+    reverse = Control(throttle=0.5, direction=-1)
+    assert machine.step(reverse, Control(throttle=1), FIXED_DT) == reverse
+    assert machine.state == "MANUAL" and machine.last_control == reverse
+
+
+def test_catalog_requires_scalar_ui_metadata_and_reserves_manual_id(catalog):
+    entry = catalog.strategies[RULE]
+    write_package(catalog.published_dir, dict(entry.manifest, eval_summary={"score": 98}))
+    write_package(catalog.published_dir, dict(entry.manifest, id="none"))
+    catalog.refresh()
+    assert not catalog.strategies[RULE].compatible
+    assert [item["id"] for item in catalog.to_dict()["policies"]].count("none") == 1
+
+
+def test_acc_waits_behind_overlapping_stationary_lead(catalog, live_sim):
+    runtime = DrivingSystemRuntime(VehicleDrivingSystemProfile(assist_mode="acc"), catalog)
+    runtime.bind(live_sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+    raw = live_sim._raw
+    raw.on_asphalt, raw.speed, raw.road_grade, raw.traffic_count = 1, 0, 0, 1
+    lead = raw.traffic[0]
+    lead.active, lead.s, lead.lateral, lead.speed = 1, raw.road_s, raw.road_lateral, 0
+    assert runtime.step(Control(), FIXED_DT).throttle == 0
+
+
+@pytest.mark.parametrize("std", [np.complex64(1 + 1j), np.float64(1e-100), np.float64(1e100)])
+def test_catalog_rejects_normalization_values_lost_in_runtime_dtype(catalog, std):
+    from io import BytesIO
+
+    builtin = catalog.strategies[PPO]
+    with np.load(builtin.folder / "weights.npz", allow_pickle=False) as weights:
+        tensors = dict(weights)
+    tensors["obs_mean"] = np.zeros(44, dtype=np.float32)
+    tensors["obs_std"] = np.full(44, std)
+    payload = BytesIO()
+    np.savez(payload, **tensors)
+    blob = payload.getvalue()
+    write_package(catalog.published_dir, dict(builtin.manifest, weights_sha256=sha256(blob).hexdigest().upper()), blob)
+    catalog.refresh()
+    assert not catalog.strategies[PPO].compatible
+    assert "obs_mean / obs_std" in catalog.strategies[PPO].incompatible_reason
+
+
+def test_mountain_solid_line_is_enforced_on_both_sides_of_seam():
+    from driving_systems.runtime import FlagshipRoadSemanticsAdapter
+    from traffic import Road
+
+    road = Road("coastal", seed=11, shape="mountain-touge")
+    sem = FlagshipRoadSemanticsAdapter(road, "mountain-touge")
+    assert road.closed
+    assert sem.is_solid_line_crossing(road.length + 1, -2.0, 2.0)
+    assert sem.is_solid_line_crossing(-1, -2.0, 2.0)
+    before = sem.sample(road.length + 1, 0.4)
+    road.origin_y = 2000
+    assert sem.sample(1, 0.4).y == pytest.approx(before.y)
+
+
+def test_workspace_rejects_explicit_null_driving_system(tmp_path):
+    path = tmp_path / "vehicle.json"
+    WorkspaceVehicle(CAR_ID, vehicle_design(CAR_ID).config).save(path)
+    content = json.loads(path.read_text(encoding="utf-8"))
+    content["driving_system"] = None
+    path.write_text(json.dumps(content), encoding="utf-8")
+    with pytest.raises(TypeError, match="须为对象"):
+        WorkspaceVehicle.load(path)
+
+
+def test_shadow_failure_keeps_reported_last_control_and_recovers(catalog, live_sim, monkeypatch):
+    runtime = DrivingSystemRuntime(replace(PRESETS["ai_cruise"], shadow_mode_default=True), catalog)
+    runtime.bind(live_sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+    decide = runtime._decide
+    with monkeypatch.context() as m:
+        def fail():
+            raise ValueError("shadow failure")
+
+        m.setattr(runtime, "_decide", fail)
+        human = Control(steering=0.2, throttle=0.3)
+        assert runtime.step(human, FIXED_DT) == runtime.takeover.last_control == human
+        assert runtime.takeover.state == "FAILSAFE"
+    assert runtime._decide == decide
+    assert runtime.toggle_ai()
+    next_control = runtime.step(Control(), FIXED_DT)
+    assert next_control.throttle > 0.25 and runtime.takeover.state == "BLENDING_TO_AI"

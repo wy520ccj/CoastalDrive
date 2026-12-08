@@ -79,7 +79,7 @@ class DriverAssist:
                 brake = self.brake
                 self.reverse_wait = 0.0
             else:
-                self.reverse_wait += dt
+                self.reverse_wait = self.reverse_wait + dt if control.allow_auto_reverse else 0.0
                 if reverse_enabled and self.reverse_wait >= config.reverse_delay:
                     direction = -1
                     pedal = self.brake

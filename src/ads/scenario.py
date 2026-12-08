@@ -246,7 +246,7 @@ def read_game_ego_and_traffic(sim, sem: RoadSemantics) -> tuple[EgoState, tuple[
     road_hdg = sem.heading_at(ego_s)
     hdg_err_rad = math.radians(wrap_angle_deg(float(raw.heading) - road_hdg))
     diag = sim.solver_diagnostics
-    local_mu = sem.local_mu_at(ego_s, ego_d, sim.asphalt_mu)
+    local_mu = sim.effective_asphalt_mu()
     ego = EgoState(
         time_s=float(raw.time),
         x=float(raw.ref_position[0]),

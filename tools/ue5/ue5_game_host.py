@@ -498,6 +498,7 @@ class UE5GameHost:
         self._ai_xray_enabled = False
         self._ai_xray_was_visible = False
         self._adtraj_was_visible = False
+        self._last_drvsys_signature = None
         self._last_drvsys_t = 0.0
         self._keyboard_override = False
         self._hard_override_pending = False
@@ -522,6 +523,7 @@ class UE5GameHost:
         self._last_tick_t = time.perf_counter()
         self._last_hello_t = 0.0
         self._last_state_t = 0.0
+        self._state_packet_revision = 0
         self._last_snap_t = 0.0
         self._last_traf_send_t = 0.0
         self._last_traf_sig: tuple[int, int] = (-1, -1)
@@ -555,16 +557,30 @@ class UE5GameHost:
             except OSError:
                 pass
 
-    def _bind_driving_runtime(self, profile: VehicleDrivingSystemProfile | None = None) -> None:
+    def _bind_driving_runtime(
+        self, profile: VehicleDrivingSystemProfile | None = None, *, start_shadow: bool = False,
+    ) -> None:
         self.driving = DrivingSystemRuntime(profile or self.vehicle.driving_profile, self.driving_catalog)
         self.driving.bind(
             self.session.simulation, vehicle_id=self.vehicle.design_id, map_id=self.active_map.id,
-            ai_allowed=self.run_mode != "career", native=self.session.physics_backend == "fast_cpp",
+            ai_allowed=self.session.phase == Phase.MENU or self.run_mode != "career",
+            native=self.session.physics_backend == "fast_cpp",
         )
-        if self.session.phase == Phase.MENU:
-            self.driving.cancel()
-        else:
+        self.driving.cancel()
+        if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED):
             self.driving.takeover.step(self.session.last_control, Control(), 0.0)
+            if start_shadow and self.driving.profile.shadow_mode_default and self.driving.ai_ready:
+                self.driving.toggle_shadow()
+
+    def _clear_driving_input(self) -> None:
+        self.driving.cancel()
+        self.driving.takeover.step(Control(), Control(), 0.0)
+        self.session.last_control = Control()
+        self.session.keyboard.clear()
+        self._analog_controller.clear()
+        self._human_controller = self.session.keyboard
+        self._keyboard_override = False
+        self._hard_override_pending = False
 
     def _apply_vehicle_settings(self) -> None:
         profile = self.vehicle.driving_profile
@@ -617,6 +633,14 @@ class UE5GameHost:
             self._emit_toast("请先发车进入驾驶")
             return
         prior = self.driving.takeover.state
+        human = self._human_controller.sample(self.session.current, 0.0)
+        if not shadow and prior not in ("BLENDING_TO_AI", "AI_ACTIVE"):
+            if human.direction < 0 or self.session.current.player.speed < -0.2:
+                self._emit_toast("倒车时无法启用 AI 驾驶")
+                return
+            if self._keyboard_override or abs(human.steering) > 0.25 or human.brake > 0.20:
+                self._emit_toast("请松开转向或制动后再启用 AI 驾驶")
+                return
         accepted = self.driving.toggle_shadow() if shadow else self.driving.toggle_ai()
         if not accepted:
             self._emit_toast(self.driving.takeover.notice)
@@ -704,8 +728,14 @@ class UE5GameHost:
 
     def _switch_menu_world(self, map_spec: UE5MapSpec) -> None:
         """在菜单态同步物理世界到目标地图，供车库展台与后续起步使用。"""
+        if self._telemetry_recording:
+            self._stop_and_export_telemetry(emit_toast=False)
         self.active_map = map_spec
         session = self._create_menu_session()
+        self._clear_driving_input()
+        self._ai_assisted_run = False
+        self._active_ghost = None
+        self._ghost_recorder = None
         self.session.close()
         self.session = session
         self._human_controller = session.keyboard
@@ -1093,13 +1123,21 @@ class UE5GameHost:
         }
 
     def _send_state(self) -> None:
-        payload = self._build_state_payload()
-
-        def encode() -> bytes:
-            return ("STATE " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-
-        raw = encode()
-        self._state_dirty = len(raw) > 58000 or not self._send_bytes(raw)
+        payload = json.dumps(self._build_state_payload(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) + 7 <= 48000:
+            sent = self._send_bytes(b"STATE " + payload + b"\n")
+        else:
+            size = 32000
+            count = (len(payload) + size - 1) // size
+            self._state_packet_revision += 1
+            sent = all(
+                self._send_bytes(
+                    f"STATEPART {self._state_packet_revision} {index} {count}|".encode("ascii")
+                    + payload[index * size:(index + 1) * size] + b"\n"
+                )
+                for index in range(count)
+            )
+        self._state_dirty = not sent
         self._last_state_t = time.perf_counter()
 
     def _phase_code(self) -> int:
@@ -1459,8 +1497,12 @@ class UE5GameHost:
             self._ghost_was_visible = False
 
     def _send_driving_status(self, now: float) -> None:
-        if now - self._last_drvsys_t < 0.05:
+        machine = self.driving.takeover
+        signature = (self.session.phase, self.active_map.id, self._ai_xray_enabled, machine.state,
+                     self.driving.ai_ready, machine.ai_allowed, self.driving.has_current_decision)
+        if now - self._last_drvsys_t < 0.05 and signature == self._last_drvsys_signature:
             return
+        self._last_drvsys_signature = signature
         self._last_drvsys_t = now
         status = self.driving.status()
         self._send_bytes((
@@ -1649,7 +1691,7 @@ class UE5GameHost:
         self._analog_controller.clear()
         self._human_controller = self.session.keyboard
         self._keyboard_override = False
-        self._bind_driving_runtime()
+        self._bind_driving_runtime(start_shadow=self.run_mode != "career")
         self.session.controller = self
         self._hard_override_pending = False
         if self.run_mode in ("career", "time_trial"):
@@ -1684,8 +1726,9 @@ class UE5GameHost:
         self._start_run(self.run_mode)
 
     def _pause(self) -> None:
-        self._analog_controller.clear()
-        self._keyboard_override = False
+        self._clear_driving_input()
+        if self.session.physics_backend == "fast_cpp":
+            self.session.simulation.clear_driver_input()
         self.session.pause()
         self._accum = 0.0
         self._play_cue("select")
@@ -1710,6 +1753,8 @@ class UE5GameHost:
         if blocked:
             self._emit_toast(self.session.notice or "附近暂时没有安全空位，请稍后再试")
         else:
+            self._clear_driving_input()
+            self._accum = 0.0
             if self._ghost_recorder is not None:
                 self._ghost_recorder.invalidate()
             self._emit_toast(self.session.notice or "已复位至当前路段中心")
@@ -1721,10 +1766,8 @@ class UE5GameHost:
     def _return_to_menu(self) -> None:
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
-        self.driving.cancel()
+        self._clear_driving_input()
         self._ai_assisted_run = False
-        self.session.keyboard.clear()
-        self._analog_controller.clear()
         self.session.controller = self.session.keyboard
         self._active_ghost = None
         self._ghost_recorder = None
@@ -1786,9 +1829,7 @@ class UE5GameHost:
         ai_assisted = bool(self._ai_assisted_run)
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
-        self.driving.cancel()
-        self.session.keyboard.clear()
-        self._analog_controller.clear()
+        self._clear_driving_input()
         self.session.controller = self.session.keyboard
         self._accum = 0.0
 
@@ -1975,25 +2016,28 @@ class UE5GameHost:
                 profile = apply_preset(cmd["preset"], self.vehicle.driving_profile)
                 self._save_driving_profile(profile)
             elif op == "refresh_driving_catalog":
-                self.driving_catalog.refresh()
                 previous = self.driving
-                self._bind_driving_runtime(previous.profile)
-                if previous.takeover.ai_enabled or previous.takeover.state == "SHADOW":
-                    if not self.driving.ai_ready:
-                        self.driving.takeover = previous.takeover
-                        if previous.takeover.ai_enabled:
-                            self.driving.fail_next_tick(self.driving.blocked_reason)
-                        else:
-                            self.driving.cancel(self.driving.blocked_reason)
+                key = previous.profile.driver_policy_id
+                self.driving_catalog.refresh()
+                if previous.entry != self.driving_catalog.strategies.get(key):
+                    self._bind_driving_runtime(previous.profile)
+                    machine = previous.takeover
+                    if machine.ai_enabled and not self.driving.ai_ready:
+                        self.driving.takeover = machine
+                        self.driving.fail_next_tick(self.driving.blocked_reason)
+                    elif machine.state == "BLENDING_TO_MANUAL":
+                        self.driving.takeover = machine
+                    elif machine.ai_enabled:
+                        self.driving.toggle_ai()
+                    elif machine.state == "SHADOW" and self.driving.ai_ready:
+                        self.driving.toggle_shadow()
+                    if not self.driving.ai_ready and (machine.ai_enabled or machine.state == "SHADOW"):
                         self._emit_toast(self.driving.blocked_reason)
-                    elif previous.takeover.state == "SHADOW":
-                        self.driving.takeover.request_shadow()
-                    else:
-                        self.driving.takeover = previous.takeover
                 self._state_dirty = True
             elif op == "toggle_ai_xray":
-                self._ai_xray_enabled = not self._ai_xray_enabled
-                self._state_dirty = True
+                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
+                    self._ai_xray_enabled = not self._ai_xray_enabled
+                    self._state_dirty = True
             elif op == "toggle_ai_shadow":
                 self._toggle_ai(shadow=True)
             elif op == "cycle_weather":
@@ -2313,6 +2357,7 @@ class UE5GameHost:
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self._emit_toast(f"操作失败：{exc}")
         self._send_state()
+        self._send_driving_status(time.perf_counter())
 
     def _audio_radio_payload(self) -> dict[str, str]:
         if isinstance(self.soundscape, Soundscape):
@@ -2434,7 +2479,7 @@ class UE5GameHost:
                 kb.direction = -1
             if keys_mask & 32:
                 kb.direction = 1
-            self._override_ai(keys_mask)
+            self._override_ai(keys_mask, kb.sample(self.session.current, 0.0))
 
     def _apply_analog_control(
         self,
@@ -2467,7 +2512,7 @@ class UE5GameHost:
             self._override_ai(keys_mask, self._analog_controller.sample(self.session.current, 0.0))
 
     def _override_ai(self, keys_mask: int, human: Control | None = None) -> None:
-        self._keyboard_override = bool(keys_mask & 14)
+        self._keyboard_override = bool(keys_mask & 30)
         if self.driving.takeover.hard_override(human or Control(), keyboard_override=self._keyboard_override):
             self.driving.cancel("人工已接管驾驶")
             self._hard_override_pending = True
@@ -2557,7 +2602,7 @@ class UE5GameHost:
                         snap,
                         getattr(self.session.simulation, "last_vehicle_command", None),
                         policy_control=self.session.last_control,
-                        asphalt_mu=(self.session.simulation.asphalt_mu
+                        asphalt_mu=(self.session.simulation.effective_asphalt_mu()
                                     if self.session.physics_backend == "fast_cpp" else None),
                         control_source=(
                             f"ai_{self.driving.profile.driver_policy_id}" if self.driving.takeover.ai_enabled

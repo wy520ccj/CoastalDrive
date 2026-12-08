@@ -78,7 +78,8 @@ def _excluded_seeds(exp: dict, meta: dict, root: Path) -> set[int]:
             return
         visited.add(key)
         seed, cfg = experiment["seed"], experiment["hyperparams"]
-        excluded.update(seed + index * 101 for index in range(cfg.get("n_envs", 1)))
+        # SB3 首次 reset 用 VecEnv.seed 的 seed + 下标，后续回合由环境在 [0, 10000) 采样。
+        excluded.update(seed + index for index in range(cfg.get("n_envs", 1)))
         excluded.update(cfg.get("parent_training_seeds", ()))
         if experiment["algorithm"] == "ES":
             excluded.update(seed + gen * 17 for gen in range(cfg["generations"]))
@@ -113,6 +114,8 @@ def publish_strategy(*, strategy_id: str, display_name: str, version: str, check
     if any(chr(code) in display_name + version for code in (0x2022, 0x25CF, 0x25AA)):
         raise ValueError("策略名称和版本含不支持的字符")
     key = lab_registry.checked_id(strategy_id)
+    if key == "none":
+        raise ValueError("none 为人工驾驶保留编号")
     folder = Path(checkpoint).resolve() if checkpoint is not None else lab_registry.latest_checkpoint(Path(experiment).resolve())
     meta = lab_registry.load_checkpoint_meta(folder)
     root = folder.parents[2]

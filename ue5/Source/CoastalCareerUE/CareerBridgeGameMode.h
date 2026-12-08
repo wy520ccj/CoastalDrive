@@ -1008,6 +1008,10 @@ private:
     TSharedPtr<FInternetAddr> PythonAddr;
     TSharedPtr<FInternetAddr> UdpSenderAddr;
     TArray<uint8> UdpRecvBuf;
+    TArray<TArray<uint8>> StateParts;
+    int64 StatePartRevision = 0;
+    int32 StatePartsReceived = 0;
+    double StatePartsDeadline = 0.0;
     TArray<TCHAR> UdpNumericText;
     int32 LocalUdpPort = 0;
 
@@ -1231,6 +1235,7 @@ private:
     void SendAnalogControlPacket(double Throttle, double Brake, double Steer, int32 ActionFlag, int32 KeysMask);
     bool PollHostPackets();
     void ParseStateJson(const FString& JsonText);
+    void ReadStatePart(const ANSICHAR* Packet, int32 Length);
     void ParseDrvSysPacket(const FString& Payload);
     void ParseAiXrayPacket(const FString& Payload);
     void ParseWeatherPacket(const FString& Payload);

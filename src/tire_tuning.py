@@ -68,7 +68,16 @@ def restore(vehicle, workspace_path):
     previous = WorkspaceVehicle.load(path)
     if previous is None:
         raise FileNotFoundError('原车副本不存在：'+str(path))
-    if vehicle_digest(previous)+'.json' != path.name or previous.design_id != vehicle.design_id:
+    if previous.design_id != vehicle.design_id:
         raise ValueError('原车副本内容或车型不匹配，当前车辆保留')
+    if vehicle_digest(previous)+'.json' != path.name:
+        document = json.loads(path.read_text(encoding='utf-8'))
+        legacy = asdict(previous)
+        del legacy['driving_system']
+        legacy['controller_profile'] = document.get('controller_profile')
+        digest = hashlib.sha256(json.dumps(legacy, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if 'driving_system' in document or digest+'.json' != path.name:
+            raise ValueError('原车副本内容或车型不匹配，当前车辆保留')
+    previous = previous.with_driving_system(vehicle.driving_profile)
     previous.save(workspace_path)
     return previous

@@ -93,3 +93,20 @@
 3. **验证与实拍**：
    1. 三旗舰图 × 7 套驾驶组合（`ppo_direct` / `rule_direct` / `frenet_mpc` / `frenet_pp` / `frenet_stanley` / `manual_acc` / `manual_lka`）真实车流压测 **21/21 零碰撞、`emerg=0`**。
    2. 改动范围 Ruff `0 errors`；新增回归后 8 套核心测试 **188/188 passed**；UE 5.8 Shipping 独立版重编打包 `BUILD SUCCESSFUL`（`4m 0s`，`ISOLATED_SIM_OK`，三图 `0.114–0.190 ms/tick`、`emerg=0`）；已逐张审验新拍 4 组 `1600×900` 截屏（`logs/driving-systems-visual-verify/05_p2_home.png` 至 `08_p2_drive_shadow.png`），全部达标。
+
+## 两笔提交对抗排错（Codex `gpt-6.2-sol` high 审计与修复，2026-12-08，基线 `ff92ef0e`）
+
+1. **接管与输入**：零步长保持混合状态，倒车请求或倒车运动触发人工接管，自动制动请求（AI / ACC / FAILSAFE）显式禁用自动倒车（单拍与批量步进全覆盖）；暂停与成功复位清除接管与输入，暂停同时清除渐进踏板记忆；策略库刷新保留人工和未变策略状态，替换有效策略时重新混合，损坏策略按故障路径回交；影子策略故障保留该拍人工控制。
+2. **道路与底盘**：ACC 对齐同弧长前车并抑制停车目标上的上坡补油；山路跨零点仍遵守实线限制；雨雪空间附着区通过 `effective_asphalt_mu()` 同步进入策略观测、诊断与实驾遥测；协调 ABS-DYC 在踏板制动与滑行切换时释放旧限幅和积分状态，并修复侧偏阈值度/弧度单位混用。
+3. **车库与 Lab**：修复恢复调校回滚驾驶装配以及旧备份摘要迁移失败；Lab 换车试驾时恢复目标车型策略并保存被替换车辆的当前装配；显式非法驾驶配置、归一化张量和策略清单字段按错误报告。
+4. **Lab 训练与发布**：完整检查点可在清单更新中断后重新发现，进程退出即释放训练锁；父策略无归一化时继承原始观测尺度，SB3 同时指定父策略和示范数据时实际使用该数据；发布留出种子排除采用 SB3 各环境的实际首回合种子；遥测导入核对拍号、复位边界和附着值。
+5. **UE5 协议与交互**：大 `STATE` 分片按 UTF-8 字节拼装（`STATEPART`），前端超时自动补请求；`DRVSYS` 在接管或显隐变化时及时推送，退出驾驶时清理诊断与轨迹；修复第 5 页命令行入口（`GarageTab=4`）、`BLENDING_TO_MANUAL` 混合回交 HUD、轨迹点数与有限值校验，以及车库与设置页去掉过早乐观改写改由服务端权威同步。
+
+| 验证 | 结果 |
+|---|---|
+| 改动 Python 文件 Ruff 与 `git diff --check` | `0 errors` |
+| 全仓 `pytest --collect-only` | `3,528 tests collected`，零错误 |
+| 11 套核心回归（含 `test_tire_tuning.py`） | **249 passed**（`135.79 s`） |
+| `tools/validate.py T1 --area ai --area gameplay --area vehicle` | 全仓 Ruff 在 5 个未改文件的 8 条既有问题处停止，见 `logs/driving-systems-audit/t1/ruff.log` |
+| UE 5.8 Shipping 独立版完整重编与打包 | `BUILD SUCCESSFUL`（`4m 0s`，`939 packages`，`SimBundle 309.4 MB`） |
+| `SimBundle` 隔离校验 | `ISOLATED_SIM_OK`（`coastal-corridor 0.233`、`mountain-touge 0.122`、`metro-interchange 0.120 ms/tick`，`emerg=0`，无 Torch/SB3/Gymnasium/SciPy） |

@@ -644,6 +644,7 @@ class FastGameSimulation:
         self.last_vehicle_command: VehicleCommand = VehicleCommand()
         self.wind = wind
         self.asphalt_mu = max(0.25, min(1.3, float(asphalt_mu)))
+        self._surface_grip_zones: tuple[tuple[float, float, float, float, float], ...] = ()
         self.traffic_scenario = int(traffic_scenario)
         self.traffic_intensity = max(0.0, min(1.0, float(traffic_intensity)))
         self.track = track
@@ -814,6 +815,7 @@ class FastGameSimulation:
 
         self._destroy_handle()
         self.road = Road(self.track, seed=eff_road_seed, shape=self.road_shape)
+        self._surface_grip_zones = ()
         self._vehicle_params = self._fs.extract_vehicle_params(self._solver_config)
         self._vehicle_params.wind[:] = self.wind
         self._created_wind = self.wind
@@ -871,8 +873,9 @@ class FastGameSimulation:
         self._coast_yaw_int = 0.0
         self._coord_wheel_abs = (False, False, False, False)
         self._coord_dyc_active = False
+        self._coord_braking = False
         profile = self.controller_profile
-        if profile is None or profile.get("mode") != "coord_abs_dyc":
+        if profile is None or profile["mode"] != "coord_abs_dyc":
             self._chassis_controller = None
             return
         from chassis_controllers import make_course_controller
@@ -944,6 +947,8 @@ class FastGameSimulation:
         self._coast_beta = inp.beta_rad
         # 实际横摆跟随参考值时不因过弯本身加刹车。
         if abs(moment) < 1e-6:
+            if any(self._coord_wheel_abs):
+                controller.abs_limiter.reset()
             self._coord_wheel_abs = (False, False, False, False)
             self._coord_dyc_active = False
             return command
@@ -1006,7 +1011,10 @@ class FastGameSimulation:
             return
         n = min(len(items), MAX_SURFACE_ZONES)
         if n == 0:
-            self._lib.fast_game_set_surface_zones(self._handle, None, 0)
+            rc = self._lib.fast_game_set_surface_zones(self._handle, None, 0)
+            if rc != 0:
+                raise RuntimeError(f"C++20 空间表面区清除失败 (rc={rc})")
+            self._surface_grip_zones = ()
             return
         arr = (GameSurfaceZone * n)()
         for idx, it in enumerate(items[:n]):
@@ -1022,6 +1030,16 @@ class FastGameSimulation:
         rc = self._lib.fast_game_set_surface_zones(self._handle, arr, n)
         if rc != 0:
             raise RuntimeError(f"C++20 空间表面区注入失败 (rc={rc})")
+        self._surface_grip_zones = tuple(
+            (zone.s_start, zone.s_end, zone.lat_min, zone.lat_max, zone.mu) for zone in arr if zone.kind == 0
+        )
+
+    def effective_asphalt_mu(self) -> float:
+        s, d = self._raw.road_s, self._raw.road_lateral
+        for start, end, left, right, mu in self._surface_grip_zones:
+            if start <= s <= end and left <= d <= right:
+                return max(0.12, min(1.4, mu))
+        return self.asphalt_mu
 
     def set_actor_triggers(self, items: list[dict] | tuple[dict, ...]) -> None:
         """向 C++20 交通系统注入确定性脚本事件触发器（按自车弧长/TTC/时刻触发急刹/加塞/故障/汇入）。"""
@@ -1170,6 +1188,9 @@ class FastGameSimulation:
         self._reset_chassis_controller()
         return True
 
+    def clear_driver_input(self) -> None:
+        self._assist = DriverAssist(self.config, self.input_config)
+
     def step(self, control: Control | VehicleCommand, dt: float = FIXED_DT) -> None:
         if self.closed or not self._handle.value:
             raise RuntimeError("Simulation is closed")
@@ -1192,9 +1213,16 @@ class FastGameSimulation:
                 measurement = self._chassis_sensor.sample_snapshot(self.snapshot(), pressures, dt)
                 estimate = self._chassis_estimator.step(measurement, dt)
             controller.set_estimate(estimate)
-            unstable = abs(self._raw.yaw_rate) > 0.18 or abs(self._raw.sideslip) > 0.06
-            if self._raw.speed > 1.5 and (cmd.brake > 0.05 or unstable):
-                if cmd.brake <= 0.05:
+            braking = self._raw.speed > 1.5 and cmd.brake > 0.05
+            if braking != self._coord_braking:
+                if braking:
+                    controller.reset(self.config, controller.options, self.snapshot())
+                else:
+                    controller.abs_limiter.reset()
+                self._coord_braking = braking
+            unstable = abs(self._raw.yaw_rate) > 0.18 or abs(math.radians(self._raw.sideslip)) > 0.06
+            if self._raw.speed > 1.5 and (braking or unstable):
+                if not braking:
                     cmd = self._coasting_yaw_control(self.snapshot(), cmd, estimate, dt)
                 else:
                     self._coast_beta = None
@@ -1209,6 +1237,8 @@ class FastGameSimulation:
                     )
                     self._coord_dyc_active = abs(float(telem.get("mz_alloc_delta_nm", 0.0))) > 60.0
             else:
+                if any(self._coord_wheel_abs):
+                    controller.abs_limiter.reset()
                 self._coast_beta = None
                 self._coast_yaw_int = 0.0
                 self._coord_wheel_abs = (False, False, False, False)
@@ -1340,7 +1370,7 @@ class FastGameSimulation:
                             brk = brk_state
                             rev_wait = 0.0
                         else:
-                            rev_wait += dt
+                            rev_wait = rev_wait + dt if control.allow_auto_reverse else 0.0
                             if rev_wait >= rev_delay:
                                 direction = -1
                                 pedal = brk_state

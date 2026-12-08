@@ -21,6 +21,7 @@ class Control:
     throttle: float = 0.0
     brake: float = 0.0
     direction: int = 1
+    allow_auto_reverse: bool = True
 
     def __post_init__(self):
         if not (-1 <= self.steering <= 1 and 0 <= self.throttle <= 1 and 0 <= self.brake <= 1):

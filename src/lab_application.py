@@ -18,6 +18,7 @@ from direct.showbase.DirectObject import DirectObject
 from direct.showbase.ShowBase import ShowBase
 from panda3d.core import GraphicsWindow, TextNode, TransparencyAttrib, loadPrcFileData
 
+from career_garage import saved_vehicle, select_vehicle
 from driving_systems.catalog import StrategyCatalog
 from driving_systems.profile import VehicleDrivingSystemProfile
 from lab_experiment import ENGINEERING_PRESETS, MANEUVERS, LabExperiment, LabOptions
@@ -927,17 +928,23 @@ class VehicleLab(DirectObject):
         return [entry.to_dict() for entry in catalog.strategies.values() if entry.source == "published"]
 
     def save_test_drive_vehicle(self, vehicle, controller_profile, report):
-        """同车型保留游戏装配，底盘更新为本次试验的配置。"""
-        path = workspace_vehicle_path() if self.workspace_path is None else self.workspace_path
+        """按车型保留游戏装配，底盘更新为本次试验的配置。"""
+        default_path = workspace_vehicle_path()
+        path = default_path if self.workspace_path is None else self.workspace_path
+        garage_dir = default_path.parent.parent / "career-garage"
         previous = WorkspaceVehicle.load(path) if path.is_file() else self.workspace_vehicle
-        profile = previous.driving_profile if previous is not None and previous.design_id == vehicle.design_id else (
-            vehicle.driving_profile
-        )
+        if previous is not None:
+            profile = saved_vehicle(previous, vehicle.design_id, garage_dir).driving_profile
+        else:
+            saved = WorkspaceVehicle.load(garage_dir / f"{vehicle.design_id}.json")
+            profile = vehicle.driving_profile if saved is None else saved.driving_profile
         chassis = VehicleDrivingSystemProfile.from_legacy(vehicle.config, controller_profile).chassis
         updated = replace(vehicle, report_path=str(report)).with_driving_system(
             replace(profile, preset_name="lab_custom" if chassis != profile.chassis else profile.preset_name,
                     chassis=chassis)
         )
+        if previous is not None and previous.design_id != vehicle.design_id:
+            return select_vehicle(previous, updated, garage_dir, path)
         updated.save(path)
         return updated
 

@@ -80,6 +80,9 @@ def _validate_manifest(entry: StrategyEntry) -> None:
     for key in ("display_name", "algorithm", "version", "runtime_format", "action_contract"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise ValueError(f"策略字段 {key} 无效")
+    for key in ("eval_summary", "requires_planner"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError(f"???? {key} ?????")
     fmt, action = data["runtime_format"], data["action_contract"]
     if action not in ACTION_KINDS or fmt not in (*WEIGHT_FORMATS, "builtin_rule", "builtin_planner_stack"):
         raise ValueError(f"未知策略运行或动作契约：{fmt} / {action}")
@@ -89,6 +92,8 @@ def _validate_manifest(entry: StrategyEntry) -> None:
         raise ValueError("规则巡航仅支持直接控制")
     for key in ("supported_vehicles", "supported_maps"):
         _string_list(data, key, ["*"])
+    if action == "direct-2d-v1" and data.get("requires_planner", "none") != "none":
+        raise ValueError("?????????????")
     if action != "direct-2d-v1":
         trackers = _string_list(data, "compatible_trackers", [])
         if data.get("requires_planner") != "frenet_lattice" or not trackers or any(
@@ -132,6 +137,12 @@ def load_model(entry: StrategyEntry) -> MLPPolicyRuntime | NumpyMLPModel:
     try:
         with np.load(BytesIO(payload), allow_pickle=False) as arrays:
             mean, std = arrays.get("obs_mean"), arrays.get("obs_std")
+            if mean is not None and std is not None:
+                if mean.dtype.kind not in "iuf" or std.dtype.kind not in "iuf":
+                    raise ValueError("obs_mean / obs_std 须为实数数组")
+                if data["runtime_format"] == "numpy_mlp_v2":
+                    with np.errstate(over="ignore", under="ignore"):
+                        mean, std = mean.astype(np.float32), std.astype(np.float32)
             if (mean is None) != (std is None) or (
                 mean is not None and (
                     mean.shape != (obs_dim,) or std.shape != (obs_dim,)
@@ -142,28 +153,32 @@ def load_model(entry: StrategyEntry) -> MLPPolicyRuntime | NumpyMLPModel:
             if data["runtime_format"] == "numpy_mlp_v2":
                 keys = ("W0", "b0", "W1", "b1", "W2", "b2")
                 shapes = ((obs_dim, h1), (h1,), (h1, h2), (h2,), (h2, 2), (2,))
+            else:
+                keys = ("w1", "b1", "w2", "b2", "w3", "b3")
+                shapes = ((h1, obs_dim), (h1,), (h2, h1), (h2,), (2, h2), (2,))
+            tensors = {key: arrays[key] for key in keys}
+            for key, shape in zip(keys, shapes, strict=True):
+                array = tensors[key]
+                if array.dtype.kind not in "iuf" or array.shape != shape or not np.all(np.isfinite(array)):
+                    raise ValueError(f"{key} 类型、形状或数值与策略清单不符")
+            if data["runtime_format"] == "numpy_mlp_v2":
                 metadata = json.loads(arrays["metadata_json"].item()) if "metadata_json" in arrays else {}
                 version = OBS_VERSION if obs_dim == OBS_DIM else 1
                 if metadata.get("obs_dim", obs_dim) != obs_dim or metadata.get("obs_version", version) != version:
                     raise ValueError("权重内部观测版本或维数与契约不符")
                 model = MLPPolicyRuntime(
-                    **{key: arrays[key] for key in keys}, obs_mean=mean, obs_std=std,
+                    **tensors, obs_mean=mean, obs_std=std,
                     obs_dim=obs_dim, metadata=metadata,
                 )
             else:
-                keys = ("w1", "b1", "w2", "b2", "w3", "b3")
-                shapes = ((h1, obs_dim), (h1,), (h2, h1), (h2,), (2, h2), (2,))
                 model, metadata = NumpyMLPModel.from_arrays(arrays)
                 if model.hidden_act not in ("relu", "tanh") or type(model.squash_output) is not bool:
                     raise ValueError("未知 MLP 激活函数")
                 if metadata.get("obs_dim", obs_dim) != obs_dim:
                     raise ValueError("权重内部观测维数与契约不符")
             clip = model.obs_clip
-            if clip is not None and (not np.isfinite(clip) or clip <= 0):
+            if clip is not None and (type(clip) not in (int, float) or not np.isfinite(clip) or clip <= 0):
                 raise ValueError("obs_clip 须为有限正数")
-            for key, shape in zip(keys, shapes, strict=True):
-                if arrays[key].shape != shape or not np.all(np.isfinite(arrays[key])):
-                    raise ValueError(f"{key} 形状或数值与策略清单不符")
             return model
     except (AttributeError, BadZipFile, EOFError, KeyError, OSError, TypeError, ValueError) as exc:
         raise ValueError(f"策略权重 {name} 无效：{exc}") from exc
@@ -182,7 +197,7 @@ class StrategyCatalog:
             ids = {p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")} if root.exists() else set()
             if source == "builtin":
                 ids.update(BUILTIN_IDS)
-            for key in sorted(ids):
+            for key in sorted(ids - {"none"}):
                 entry = StrategyEntry(key, source, root / key)
                 try:
                     raw = json.loads((entry.folder / "strategy.json").read_text(encoding="utf-8"))

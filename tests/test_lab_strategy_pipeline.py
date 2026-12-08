@@ -324,3 +324,83 @@ def test_lab_handoff_preserves_same_car_game_configuration(tmp_path):
     assert saved.driver_policy_id == profile.driver_policy_id and saved.tracker_id == profile.tracker_id
     assert saved.chassis.controller_profile() == {"mode": "coord_abs_dyc", "version": "v3.0", "feedback": "observer"}
 
+
+
+def test_publish_excludes_actual_sb3_first_reset_seeds(tmp_path):
+    from tools.ads.publish_strategy import _excluded_seeds
+
+    lineage = dict.fromkeys(lab_registry.LINEAGE_FIELDS)
+    exp = {"exp_id": "test", "algorithm": "PPO", "seed": 47320, "hyperparams": {"n_envs": 2}}
+    assert 47321 in _excluded_seeds(exp, {"lineage": lineage, "metrics": {}}, tmp_path)
+
+
+def test_latest_checkpoint_recovers_after_interrupted_manifest_update(tmp_path, monkeypatch):
+    lab_registry.create_experiment(
+        "audit", algorithm="BC", preset="fast", hyperparams={}, obs_contract="obs-44d-v2",
+        action_contract="direct-2d-v1", scenarios=[MAP], seed=1, git_commit="test", root=tmp_path,
+    )
+    with monkeypatch.context() as m:
+        def stop(*args, **kwargs):
+            raise OSError("interrupted")
+
+        m.setattr(lab_registry, "update_experiment", stop)
+        with pytest.raises(OSError, match="interrupted"):
+            lab_registry.save_checkpoint(
+                "audit", 12, backend="numpy", root=tmp_path, rng_state={}, metrics={},
+                save_artifacts=lambda folder: np.savez(folder / "weights.npz", weights=np.zeros(1)),
+            )
+    assert lab_registry.latest_checkpoint("audit", root=tmp_path).name == "step_12"
+
+
+def test_lab_switch_to_other_car_keeps_both_car_profiles(tmp_path, monkeypatch):
+    import lab_application
+    from vehicle_workspace import WorkspaceVehicle
+
+    path = tmp_path / "design-loop" / "vehicle.json"
+    monkeypatch.setattr(lab_application, "workspace_vehicle_path", lambda: path)
+    garage = tmp_path / "career-garage"
+    current = WorkspaceVehicle("game-tuned", vehicle_design("game-tuned").config).with_driving_system(
+        VehicleDrivingSystemProfile(driver_policy_id="rule_highway_v1"),
+    )
+    current.save(path)
+    other = WorkspaceVehicle(CAR, vehicle_design(CAR).config)
+    other.with_driving_system(VehicleDrivingSystemProfile(driver_policy_id="ppo_highway_44d_v1")).save(
+        garage / f"{CAR}.json",
+    )
+    lab = SimpleNamespace(workspace_path=path, workspace_vehicle=current)
+    updated = lab_application.VehicleLab.save_test_drive_vehicle(lab, other, {"mode": "stock_esc"}, tmp_path / "report")
+    assert updated.driving_profile.driver_policy_id == "ppo_highway_44d_v1"
+    assert WorkspaceVehicle.load(garage / "game-tuned.json").driving_profile == current.driving_profile
+
+
+def test_training_lock_releases_on_process_exit(tmp_path):
+    from os import environ
+
+    script = (
+        "import os, sys; from pathlib import Path; from ads.lab_registry import training_lock; "
+        "lock=training_lock(Path(sys.argv[1])); lock.__enter__(); os._exit(0)"
+    )
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env=environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        check=True, timeout=10,
+    )
+    with (lab_registry.training_lock(tmp_path), pytest.raises(ValueError, match="训练锁"),
+          lab_registry.training_lock(tmp_path)):
+        pytest.fail("duplicate training lock")
+
+
+def test_unnormalized_parent_keeps_raw_observation_contract():
+    from tools.ads.train_ads_rl import fit_bc
+
+    actor = NumpyMLPModel(
+        np.ones((2, 44), dtype=np.float32) * 0.01, np.zeros(2, dtype=np.float32),
+        np.eye(2, dtype=np.float32), np.zeros(2, dtype=np.float32),
+        np.eye(2, dtype=np.float32), np.zeros(2, dtype=np.float32), squash_output=False,
+    )
+    obs = np.full((4, 44), 0.25, dtype=np.float32)
+    expert = np.stack([actor.predict(row)[0] for row in obs])
+    cfg = {"bc_epochs": 1, "activation": "tanh", "learning_rate": 0.0, "clip_obs": 4.0}
+    fitted, loss = fit_bc(obs, expert, cfg, parent=actor)
+    assert loss == pytest.approx(0.0)
+    np.testing.assert_allclose(fitted.predict(obs[0])[0], expert[0], rtol=0, atol=1e-7)
