@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 
+from ai.evolution_scenarios import RewardConfig
 from ai.highway_env import action_to_control, instantaneous_reward_terms
 from ai.observation import (
     FRONT_RANGE_M,
@@ -15,7 +16,6 @@ from ai.observation import (
 )
 from ai.policy_runtime import MLPPolicyRuntime
 from ai.rule_policy import RuleBaselinePolicy
-from ai.scenarios import RewardConfig
 from game_fast_backend import FastGameSimulation
 from ue5_ghost import UE5GhostLap, UE5GhostRecorder
 from vehicle_state import FIXED_DT

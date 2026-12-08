@@ -15,6 +15,17 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ai.evolution_scenarios import (
+    CHALLENGE_BY_ID,
+    REWARD_PRESETS,
+    SCENARIO_BY_ID,
+    SURFACE_BY_ID,
+    ChallengeSpec,
+    RewardConfig,
+    TrainingScenarioSpec,
+    evaluate_challenge_outcome,
+    resolve_scenario_id,
+)
 from ai.highway_env import CoastalHighwayEnv, action_to_control
 from ai.observation import OBS_DIM
 from ai.policy_runtime import MLPPolicyRuntime
@@ -28,17 +39,6 @@ from ai.ppo_training import (
     init_scratch_policy,
 )
 from ai.rule_policy import RuleBaselinePolicy
-from ai.scenarios import (
-    CHALLENGE_BY_ID,
-    REWARD_PRESETS,
-    SCENARIO_BY_ID,
-    SURFACE_BY_ID,
-    ChallengeSpec,
-    RewardConfig,
-    TrainingScenarioSpec,
-    evaluate_challenge_outcome,
-    resolve_scenario_id,
-)
 from vehicle_state import FIXED_DT, Control
 
 

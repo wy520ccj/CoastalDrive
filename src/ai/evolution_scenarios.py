@@ -1,4 +1,4 @@
-"""AI 车手学院的三大旗舰世界目录、6 关闯关课题、路面工况与风格奖励预设。"""
+"""Lab 实时演化的旗舰世界、工况与奖励配置。"""
 
 from __future__ import annotations
 
@@ -141,29 +141,6 @@ REWARD_PRESETS: dict[str, RewardConfig] = {
     "racer": RewardConfig(1.8, 0.85, 0.25, 0.45, 1.2),
     "weaver": RewardConfig(1.45, 1.15, 0.4, 0.6, 2.0),
 }
-REWARD_PRESET_LABELS: dict[str, str] = {
-    "balanced": "均衡巡航",
-    "cautious": "稳健守法",
-    "racer": "赛道刷圈",
-    "weaver": "高速穿插",
-}
-REWARD_PRESET_DESCS: dict[str, str] = {
-    "balanced": "兼顾速度与安全，适合综合养成",
-    "cautious": "提前收油、大安全距、零碰撞优先",
-    "racer": "激进出弯油门与高巡航节奏，主打极限速度",
-    "weaver": "侧重车流穿插与高频净超车",
-}
-
-# 赛道内 B-Spec 实时教练指令（0=完全自主发挥，1~4=现场下达战术偏置）
-TACTICAL_COMMANDS: dict[int, tuple[str, str]] = {
-    0: ("自主发挥", "完全由神经网络自主控制"),
-    1: ("稳健保胎", "压低巡航上限，提前收油"),
-    2: ("正常节奏", "按标准节奏均衡推进"),
-    3: ("全力提速", "直道与缓弯加推油门冲刺"),
-    4: ("伺机超车", "遇慢车且侧方净空时果断抽头"),
-}
-
-
 @dataclass(frozen=True)
 class ChallengeSpec:
     """三大旗舰世界 6 关 AI 闯关课题（明确里程、限时、速度/超车/对抗裁决）。"""
@@ -336,44 +313,3 @@ def evaluate_challenge_outcome(
         "failed_reason": "" if passed else " / ".join(reasons),
         "summary": summary,
     }
-
-
-def challenge_catalog_payload(cleared_ids: set[str] | list[str] | tuple[str, ...] = ()) -> list[dict]:
-    cleared = set(cleared_ids)
-    return [
-        {
-            "id": c.id,
-            "order": c.order,
-            "title": c.title,
-            "short_title": c.short_title,
-            "subtitle": c.subtitle,
-            "scenario_id": c.scenario_id,
-            "surface_id": c.surface_id,
-            "traffic": c.traffic,
-            "target_distance_m": c.target_distance_m,
-            "max_seconds": c.max_seconds,
-            "min_speed_kmh": c.min_speed_kmh,
-            "min_overtakes": c.min_overtakes,
-            "default_init_mode": c.default_init_mode,
-            "recommended_style": c.recommended_style,
-            "beat_rule": c.beat_rule,
-            "cleared": c.id in cleared,
-        }
-        for c in AI_CHALLENGES
-    ]
-
-
-def scenario_catalog_payload() -> list[dict]:
-    return [
-        {
-            "id": s.id,
-            "name": s.name,
-            "short_name": s.short_name,
-            "description": s.description,
-            "map_id": s.map_id,
-            "supports_traffic": s.supports_traffic,
-            "default_traffic": s.default_traffic,
-            "trial_seconds": s.trial_seconds,
-        }
-        for s in TRAINING_SCENARIOS
-    ]

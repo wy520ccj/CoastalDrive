@@ -238,6 +238,81 @@ def load_scenario_catalog(directory: Path = DEFAULT_SCENARIO_DIR) -> dict[str, S
     return catalog
 
 
+def read_game_ego_and_traffic(sim, sem: RoadSemantics) -> tuple[EgoState, tuple[ObstacleObject, ...]]:
+    """从原生道路投影读取自车和交通，避免高架重叠处二次二维投影。"""
+    raw = sim._raw
+    ego_s = float(raw.road_s)
+    ego_d = float(raw.road_lateral)
+    road_hdg = sem.heading_at(ego_s)
+    hdg_err_rad = math.radians(wrap_angle_deg(float(raw.heading) - road_hdg))
+    diag = sim.solver_diagnostics
+    local_mu = sem.local_mu_at(ego_s, ego_d, sim.asphalt_mu)
+    ego = EgoState(
+        time_s=float(raw.time),
+        x=float(raw.ref_position[0]),
+        y=float(raw.ref_position[1]) + float(raw.origin_y),
+        z=float(raw.ref_position[2]),
+        heading_deg=float(raw.heading),
+        pitch_deg=float(raw.pitch),
+        roll_deg=float(raw.roll),
+        s=ego_s,
+        d=ego_d,
+        heading_err_rad=hdg_err_rad,
+        speed_mps=float(raw.speed),
+        accel_mps2=float(raw.acceleration),
+        lat_accel_mps2=float(raw.lateral_acceleration),
+        yaw_rate_radps=float(raw.yaw_rate),
+        sideslip_rad=math.radians(float(raw.sideslip)),
+        steering_deg=float(raw.steering),
+        throttle=float(raw.throttle),
+        brake=float(raw.brake),
+        gear=int(raw.gear),
+        on_asphalt=bool(int(raw.on_asphalt)),
+        abs_active=bool(int(raw.abs_active)),
+        tcs_active=bool(int(raw.tcs_active)),
+        esc_active=bool(int(raw.esc_active)),
+        collisions=int(raw.collisions),
+        asphalt_mu=local_mu,
+        road_grade_tan=math.tan(math.radians(float(raw.road_grade))),
+        solver_fail_count=int(diag.fail_count),
+        solver_emergency_count=int(diag.emergency_damped_count),
+    )
+
+    obstacles: list[ObstacleObject] = []
+    t_count = min(int(raw.traffic_count), len(raw.traffic))
+    for i in range(t_count):
+        car = raw.traffic[i]
+        if not int(car.active):
+            continue
+        hdg_rad = math.radians(float(car.heading))
+        spd = float(car.speed)
+        vx = -math.sin(hdg_rad) * spd
+        vy = math.cos(hdg_rad) * spd
+        obstacles.append(
+            ObstacleObject(
+                obj_id=i + 1,
+                kind="vehicle",
+                x=float(car.x),
+                y=float(car.y) + float(raw.origin_y),
+                s=float(car.s),
+                d=float(car.lateral),
+                vx=vx,
+                vy=vy,
+                speed_mps=spd,
+                heading_deg=float(car.heading),
+                half_width=0.95,
+                half_length=2.15,
+                height=1.45,
+                braking=bool(int(car.braking)),
+                signal=int(car.signal),
+                hazards=bool(int(car.hazards)),
+                is_static=False,
+            )
+        )
+
+    return ego, tuple(obstacles)
+
+
 class ADSWorld:
     """将 ScenarioSpec 实例化为 120 Hz C++20 权威仿真世界，并以 20 Hz 导出结构化 WorldTruth。"""
 
@@ -425,75 +500,8 @@ class ADSWorld:
         assert self.sim is not None and self.semantics is not None
         raw = self.sim._raw
         sem = self.semantics
-        ego_s = float(raw.road_s)
-        ego_d = float(raw.road_lateral)
-        road_hdg = sem.heading_at(ego_s)
-        hdg_err_rad = math.radians(wrap_angle_deg(float(raw.heading) - road_hdg))
-        diag = self.sim.solver_diagnostics
-        local_mu = sem.local_mu_at(ego_s, ego_d, self.sim.asphalt_mu)
-        ego = EgoState(
-            time_s=float(raw.time),
-            x=float(raw.ref_position[0]),
-            y=float(raw.ref_position[1]) + float(raw.origin_y),
-            z=float(raw.ref_position[2]),
-            heading_deg=float(raw.heading),
-            pitch_deg=float(raw.pitch),
-            roll_deg=float(raw.roll),
-            s=ego_s,
-            d=ego_d,
-            heading_err_rad=hdg_err_rad,
-            speed_mps=float(raw.speed),
-            accel_mps2=float(raw.acceleration),
-            lat_accel_mps2=float(raw.lateral_acceleration),
-            yaw_rate_radps=float(raw.yaw_rate),
-            sideslip_rad=math.radians(float(raw.sideslip)),
-            steering_deg=float(raw.steering),
-            throttle=float(raw.throttle),
-            brake=float(raw.brake),
-            gear=int(raw.gear),
-            on_asphalt=bool(int(raw.on_asphalt)),
-            abs_active=bool(int(raw.abs_active)),
-            tcs_active=bool(int(raw.tcs_active)),
-            esc_active=bool(int(raw.esc_active)),
-            collisions=int(raw.collisions),
-            asphalt_mu=local_mu,
-            road_grade_tan=math.tan(math.radians(float(raw.road_grade))),
-            solver_fail_count=int(diag.fail_count),
-            solver_emergency_count=int(diag.emergency_damped_count),
-        )
-
-        obstacles: list[ObstacleObject] = list(self.static_objects)
-        t_count = min(int(raw.traffic_count), len(raw.traffic))
-        for i in range(t_count):
-            car = raw.traffic[i]
-            if not int(car.active):
-                continue
-            hdg_rad = math.radians(float(car.heading))
-            spd = float(car.speed)
-            vx = -math.sin(hdg_rad) * spd
-            vy = math.cos(hdg_rad) * spd
-            obstacles.append(
-                ObstacleObject(
-                    obj_id=i + 1,
-                    kind="vehicle",
-                    x=float(car.x),
-                    y=float(car.y) + float(raw.origin_y),
-                    s=float(car.s),
-                    d=float(car.lateral),
-                    vx=vx,
-                    vy=vy,
-                    speed_mps=spd,
-                    heading_deg=float(car.heading),
-                    half_width=0.95,
-                    half_length=2.15,
-                    height=1.45,
-                    braking=bool(int(car.braking)),
-                    signal=int(car.signal),
-                    hazards=bool(int(car.hazards)),
-                    is_static=False,
-                )
-            )
-
+        ego, traffic = read_game_ego_and_traffic(self.sim, sem)
+        obstacles = [*self.static_objects, *traffic]
         for idx, cst in enumerate(self.sim.get_crossing_actors()):
             spd_c = math.hypot(float(cst.vx), float(cst.vy))
             obstacles.append(
@@ -515,9 +523,9 @@ class ADSWorld:
                 )
             )
 
-        curvs = tuple(sem.curvature_at(ego_s + dist) for dist in (15.0, 35.0, 65.0, 100.0, 140.0))
+        curvs = tuple(sem.curvature_at(ego.s + dist) for dist in (15.0, 35.0, 65.0, 100.0, 140.0))
         look_hdgs = tuple(
-            math.radians(wrap_angle_deg(sem.heading_at(ego_s + dist) - road_hdg))
+            math.radians(wrap_angle_deg(sem.heading_at(ego.s + dist) - sem.heading_at(ego.s)))
             for dist in (15.0, 35.0, 65.0, 100.0, 140.0)
         )
         tl_state = self.spec.traffic_light.state_at(ego.time_s) if self.spec.traffic_light is not None else None
@@ -525,8 +533,8 @@ class ADSWorld:
             ego=ego,
             obstacles=tuple(obstacles),
             traffic_light=tl_state,
-            speed_limit_mps=sem.speed_limit_at(ego_s),
-            open_lanes=sem.open_lanes_at(ego_s, lookahead_m=60.0),
+            speed_limit_mps=sem.speed_limit_at(ego.s),
+            open_lanes=sem.open_lanes_at(ego.s, lookahead_m=60.0),
             curvatures=curvs,
             lookahead_headings_rad=look_hdgs,
         )

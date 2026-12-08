@@ -78,6 +78,12 @@ class PurePursuitTracker:
         steer_cmd = float(np.clip(raw_steer, self._prev_steer_cmd - max_delta, self._prev_steer_cmd + max_delta))
         self._prev_steer_cmd = steer_cmd
 
+        return self._longitudinal_control(ego, trajectory, long_pt, steer_cmd, desired_dir)
+
+    @staticmethod
+    def _longitudinal_control(ego, trajectory, long_pt, steer_cmd: float, desired_dir: int) -> Control:
+        """同轨迹下各几何跟踪器复用速度前馈与制动规则。"""
+        speed = float(ego.speed_mps)
         target_v = max(0.0, float(long_pt.speed_mps))
         cur_v = max(0.0, speed * desired_dir)
         v_err = target_v - cur_v

@@ -28,7 +28,7 @@ from ads.controllers.pure_pursuit import PurePursuitTracker
 from ads.evaluator import run_benchmark_suite, run_episode
 from ads.gym_env import ADSUniversalGymEnv, LearnedPolicyADAgent
 from ads.perception import BEV_CHANNELS, BEV_SIZE, LIDAR_RAYS, SensorConfig, SensorModel
-from ads.scenario import ADSWorld, load_scenario_catalog
+from ads.scenario import ADSWorld, ScenarioSpec, load_scenario_catalog
 from ads.stack import DomainAdaptiveModularAgent
 from ads.types import EgoState, ObstacleObject, WorldTruth
 from game_fast_backend import FastGameSimulation
@@ -313,5 +313,28 @@ def test_ue5_ads_udp_packet_formatters() -> None:
         assert pkt_traj.startswith("ADTRAJ ") and "|" in pkt_traj
         assert pkt_obs.startswith("ADOBS ") and "|" in pkt_obs
         assert pkt_perc.startswith("ADPERC ") and "|" in pkt_perc
+    finally:
+        world.close()
+
+
+def test_rule_adapter_requires_sim_and_uses_v2_observations(monkeypatch):
+    from unittest.mock import Mock
+
+    from ads.stack import RuleBaselineAdapter
+    from ai.observation import OBS_DIM
+
+    adapter = RuleBaselineAdapter()
+    with pytest.raises(RuntimeError, match="尚未绑定仿真"):
+        adapter.step(None, None, 0.05)
+    scenario = ScenarioSpec(id="test", name="测试", domain="highway", description="", traffic_count=0)
+    world = ADSWorld(scenario)
+    try:
+        world.reset()
+        adapter.bind_sim(world.sim)
+        adapter.reset(scenario, world.semantics, world.sim.config)
+        predict = Mock(wraps=adapter._policy.predict)
+        monkeypatch.setattr(adapter._policy, "predict", predict)
+        adapter.step(None, world.semantics, 0.05)
+        assert predict.call_args.args[0].shape == (OBS_DIM,)
     finally:
         world.close()

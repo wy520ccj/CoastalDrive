@@ -1,0 +1,24 @@
+{
+  "schema": "coastal-driving-strategy-v1",
+  "version": "1.0",
+  "supported_vehicles": [
+    "*"
+  ],
+  "supported_maps": [
+    "*"
+  ],
+  "id": "ppo_highway_44d_v1",
+  "display_name": "PPO 公路巡航 v1.0",
+  "algorithm": "PPO",
+  "runtime_format": "numpy_mlp_v2",
+  "observation_contract": "obs-44d-v2",
+  "action_contract": "direct-2d-v1",
+  "obs_dim": 44,
+  "action_dim": 2,
+  "hidden_sizes": [
+    64,
+    64
+  ],
+  "weights_file": "weights.npz",
+  "weights_sha256": "e0a2a0cb01204cb24ae6aef64573bd8b484c7901f2e91de74a5b0d1f4bf26578"
+}

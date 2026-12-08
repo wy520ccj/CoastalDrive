@@ -676,6 +676,7 @@ class FastGameSimulation:
         self._created_wind: tuple[float, float, float] | None = None
         self._created_road_shape: str | None = None
         self._created_start_s: float = 0.0
+        self._created_controller_profile = None
         self._batch_cmds_cap = 8
         self._batch_cmds = (self._fs.SessionCommand * self._batch_cmds_cap)()
         self._obs_buf = None
@@ -717,12 +718,21 @@ class FastGameSimulation:
         sp = design_spawn((0.0, 8.0, 0.55), self.config, 0.0, 0.0)
         return float(sp[0]), float(sp[1]), float(sp[2]), 0.0, 0.0
 
+    def set_controller_profile(self, profile: dict | None) -> None:
+        from vehicle_workspace import validate_controller_profile
+
+        profile = validate_controller_profile(profile)
+        if profile != self.controller_profile:
+            self.controller_profile = profile
+            self.reset(self.seed)
+
     def _make_world_config(self, spawn_pose=None, *, settle: bool = True) -> GameWorldConfig:
         sx, sy, sz, sh, sp = self._spawn_pose() if spawn_pose is None else spawn_pose
         cfg = self.config
         half_w = float(getattr(cfg, "collision_half_width", 0.92))
         half_l = float(getattr(cfg, "collision_half_length", 2.15))
         body_h = max(1.0, float(getattr(cfg, "center_of_mass_height", 0.55)) * 2.1)
+        coordinated = self.controller_profile is not None and self.controller_profile["mode"] == "coord_abs_dyc"
         return GameWorldConfig(
             spawn_x=sx,
             spawn_y=sy,
@@ -735,9 +745,9 @@ class FastGameSimulation:
             body_half_width=half_w,
             body_half_length=half_l,
             body_height=body_h,
-            abs_enabled=1 if cfg.braking.abs_enabled else 0,
+            abs_enabled=int(cfg.braking.abs_enabled and not coordinated),
             tcs_enabled=1 if cfg.traction.tcs_enabled else 0,
-            esc_enabled=1 if cfg.stability.esc_enabled else 0,
+            esc_enabled=int(cfg.stability.esc_enabled and not coordinated),
             traffic_count=max(0, min(MAX_GAME_TRAFFIC, int(self.traffic_count))),
             traffic_span=float(self.traffic_span),
             traffic_seed=int(self.seed) + 1337,
@@ -757,6 +767,7 @@ class FastGameSimulation:
             raise RuntimeError("Simulation is closed")
         build_snapshot = build_snapshot and (not self._skip_snapshot_on_reset)
         self._pending_events = ()
+        self.last_vehicle_command = VehicleCommand()
         self.seed = int(seed)
         eff_road_seed = self.seed if self.road_seed is None else self.road_seed
         self.origin_y = 0.0
@@ -773,6 +784,7 @@ class FastGameSimulation:
             and self._created_road_shape == self.road_shape
             and self._created_start_s == float(self.start_s)
             and self._chassis_controller is None
+            and self._created_controller_profile == self.controller_profile
         )
         if can_reuse:
             # 复用已有 C++20 世界与稳态落车缓存，避免销毁重建与 180 拍重复落车
@@ -805,6 +817,7 @@ class FastGameSimulation:
         self._created_wind = self.wind
         self._created_road_shape = self.road_shape
         self._created_start_s = float(self.start_s)
+        self._created_controller_profile = self.controller_profile
         road_desc, pts_keepalive, profile_keepalive = _build_road_desc(self.track, self.road_shape, eff_road_seed)
         self._road_pts_keepalive = (pts_keepalive, profile_keepalive)
         has_profile = profile_keepalive is not None and hasattr(self._lib, "fast_game_set_road_profile")
@@ -849,6 +862,11 @@ class FastGameSimulation:
         return None
 
     def _reset_chassis_controller(self) -> None:
+        self._chassis_ekf = None
+        self._chassis_estimator = None
+        self._chassis_sensor = None
+        self._coast_beta = None
+        self._coast_yaw_int = 0.0
         profile = self.controller_profile
         if profile is None or profile.get("mode") != "coord_abs_dyc":
             self._chassis_controller = None
@@ -858,7 +876,7 @@ class FastGameSimulation:
         controller = make_course_controller(
             "D",
             version=profile.get("version", "v4.0"),
-            feedback_source="truth",
+            feedback_source=profile.get("feedback", "truth"),
         )
         options_stub = SimpleNamespace(
             friction=float(self.config.road_friction),
@@ -867,8 +885,72 @@ class FastGameSimulation:
             esc_enabled=bool(self.config.stability.esc_enabled),
             maneuver="manual",
         )
-        controller.reset(self.config, options_stub, self._cached_snapshot)
+        initial = self.snapshot()
+        feedback = profile["feedback"]
+        if feedback == "sensor_ekf":
+            from chassis_observer import ChassisObserver
+
+            self._chassis_ekf = ChassisObserver(initial, self.config, seed=self.seed + 100)
+            controller.set_estimate(self._chassis_ekf.observe(initial))
+        elif feedback == "observer":
+            from lab_state_estimator import (
+                AutomotiveSensorModel,
+                LabEstimatorParams,
+                LabStateEstimator,
+            )
+
+            nominal = replace(self.config, tire_model="isotropic_circle")
+            self._chassis_sensor = AutomotiveSensorModel(nominal, seed=self.seed + 42)
+            self._chassis_estimator = LabStateEstimator(nominal, params=LabEstimatorParams(mu_init=nominal.road_friction))
+            car = initial.player
+            omegas = tuple(w.relative_omega for w in car.wheel_dynamics)
+            self._chassis_sensor.reset(omegas)
+            self._chassis_estimator.reset(
+                u0_mps=car.speed,
+                v0_mps=-abs(car.speed) * math.tan(math.radians(car.dynamics.sideslip)),
+                r0_radps=car.dynamics.yaw_rate,
+                initial_omegas=omegas,
+            )
+            measurement = self._chassis_sensor.sample_snapshot(initial, (0.0,) * 4, FIXED_DT)
+            controller.set_estimate(self._chassis_estimator.step(measurement, FIXED_DT))
+        controller.reset(self.config, options_stub, initial)
         self._chassis_controller = controller
+
+    def _coasting_yaw_control(self, snapshot, command, estimate, dt):
+        """借用课程控制器的目标力矩与轮胎约束，允许无踏板时产生差动制动。"""
+        from chassis_controllers import (
+            allocate_coordinated_d,
+            compute_2dof_reference,
+            compute_dyc_desired_moment,
+            extract_controller_input,
+            wheel_brake_capacities,
+            wheel_yaw_lever_arms_iso,
+        )
+
+        controller = self._chassis_controller
+        params = controller.params
+        inp = extract_controller_input(
+            snapshot, self.config, feedback_source=controller.feedback_source, estimate=estimate,
+        )
+        target, _, _ = compute_2dof_reference(inp, self.config, params)
+        previous_beta = inp.beta_rad if self._coast_beta is None else self._coast_beta
+        moment, yaw_error, _, self._coast_yaw_int = compute_dyc_desired_moment(
+            inp, target, self._coast_yaw_int, previous_beta, dt, params,
+        )
+        self._coast_beta = inp.beta_rad
+        # 实际横摆跟随参考值时不因过弯本身加刹车。
+        if abs(moment) < 1e-6:
+            return command
+        caps = wheel_brake_capacities(self.config)
+        arms = wheel_yaw_lever_arms_iso(self.config, inp.wheel_steer_rad)
+        mu = inp.wheel_mu if inp.wheel_mu is not None else inp.mu_est
+        pressure_limits, _, _ = controller.abs_limiter.step(inp.wheel_kappa, inp.speed_mps, mu, dt)
+        brakes = allocate_coordinated_d(
+            command.brake, moment, inp, self.config, caps, arms, pressure_limits,
+            params, yaw_err_radps=yaw_error,
+        )["pressures"]
+        return replace(command, wheel_brakes=brakes)
+
 
     def prepare_physics(self, *, background: bool = False) -> None:
         return None
@@ -1074,6 +1156,7 @@ class FastGameSimulation:
         self.contact_epoch = new_contact_epoch()
         self._assist = DriverAssist(self.config, self.input_config)
         self._pending_events = ("player_reset",)
+        self.last_vehicle_command = VehicleCommand()
         self._cached_snapshot = self._convert_snapshot(self._raw)
         self._reset_chassis_controller()
         return True
@@ -1089,8 +1172,28 @@ class FastGameSimulation:
         else:
             cmd = control
 
-        if self._chassis_controller is not None and float(self._raw.speed) > 1.5 and cmd.brake > 0.05:
-            cmd = self._chassis_controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
+        controller = self._chassis_controller
+        if controller is not None:
+            estimate = None
+            if self._chassis_ekf is not None:
+                estimate = self._chassis_ekf.observe(self.snapshot())
+            elif self._chassis_estimator is not None:
+                prev = self.last_vehicle_command
+                pressures = prev.wheel_brakes if prev.wheel_brakes is not None else (prev.brake,) * 4
+                measurement = self._chassis_sensor.sample_snapshot(self.snapshot(), pressures, dt)
+                estimate = self._chassis_estimator.step(measurement, dt)
+            controller.set_estimate(estimate)
+            unstable = abs(self._raw.yaw_rate) > 0.18 or abs(self._raw.sideslip) > 0.06
+            if self._raw.speed > 1.5 and (cmd.brake > 0.05 or unstable):
+                if cmd.brake <= 0.05:
+                    cmd = self._coasting_yaw_control(self.snapshot(), cmd, estimate, dt)
+                else:
+                    self._coast_beta = None
+                    self._coast_yaw_int = 0.0
+                    cmd = controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
+            else:
+                self._coast_beta = None
+                self._coast_yaw_int = 0.0
         self.last_vehicle_command = cmd
 
         c_cmd = self._c_cmd

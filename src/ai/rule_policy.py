@@ -36,7 +36,8 @@ class RuleBaselinePolicy:
         self.allow_lane_changes = allow_lane_changes
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, *, lane_center: float | None = None) -> None:
+        self._initial_lane_center = lane_center
         self._target_lat: float | None = None
         self._preview_lat = 0.0
         self._cooldown_s = 0.0
@@ -81,7 +82,9 @@ class RuleBaselinePolicy:
 
         cur_lane_idx = min(range(len(lanes)), key=lambda i: abs(road_lat - lanes[i]))
         if self._target_lat is None:
-            self._target_lat = lanes[cur_lane_idx] if self.allow_lane_changes else 0.0
+            self._target_lat = self._initial_lane_center
+            if self._target_lat is None:
+                self._target_lat = lanes[cur_lane_idx] if self.allow_lane_changes else 0.0
             self._preview_lat = max(-safe_lat_lim, min(safe_lat_lim, road_lat))
 
         # 3. 寻缝变道决策（基于真实左右邻道余量与左右雷达净空）

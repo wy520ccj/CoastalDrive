@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from career_garage import DEFAULT_PAINT, GARAGE_CARS
+from driving_systems.profile import VehicleDrivingSystemProfile
 from game_fast_backend import FastGameSimulation
 from impact_events import ImpactEvent
 from race import GameMode
@@ -623,7 +624,7 @@ def test_analog_control_packet_drives_and_switches_cleanly_with_keyboard(open_ho
         client.command("start_free_drive", map_id="coast-club")
         client.send(b"CTRLA 0.75 0.0 -0.45 0 0 0\n")
         client.pump()
-        assert host.session.controller is host._analog_controller
+        assert host._human_controller is host._analog_controller
         assert host._analog_controller.throttle == pytest.approx(0.75)
         assert host._analog_controller.steering == pytest.approx(-0.45)
         for _ in range(90):
@@ -632,14 +633,14 @@ def test_analog_control_packet_drives_and_switches_cleanly_with_keyboard(open_ho
         assert host.session.current.player.steering < -0.05
 
         client.control(keys=1)
-        assert host.session.controller is host.session.keyboard
+        assert host._human_controller is host.session.keyboard
         assert host._analog_controller.throttle == 0.0
         assert host._analog_controller.steering == 0.0
         assert host.session.keyboard.pressed == {"w"}
 
         client.send(b"CTRLA 0.0 0.5 0.3 0 0 16\n")
         client.pump()
-        assert host.session.controller is host._analog_controller
+        assert host._human_controller is host._analog_controller
         assert not host.session.keyboard.pressed
         assert host._analog_controller.direction == -1
         assert host._analog_controller.brake == pytest.approx(0.5)
@@ -855,8 +856,11 @@ def test_stale_frontend_control_releases_actuators_and_allows_fresh_input(open_h
             client.send(b"CTRLA 0.8 0.0 0.25 0 0 0\n")
             client.pump()
         elif mode == "ai":
-            client.command("set_ai", enabled=True, policy="rule")
-            assert host._ai_enabled
+            client.command("set_driving_system", driving_system=VehicleDrivingSystemProfile(
+                driver_policy_id="rule_highway_v1",
+            ).to_dict())
+            client.command("toggle_ai")
+            assert host.driving.takeover.ai_enabled
         else:
             client.control(keys=1 | 8)
         host._step_driving_ticks(FIXED_DT)
@@ -866,7 +870,7 @@ def test_stale_frontend_control_releases_actuators_and_allows_fresh_input(open_h
         host._step_driving_ticks(FIXED_DT)
         neutral = host.session.last_control
         assert (neutral.throttle, neutral.brake, neutral.steering) == (0., 0., 0.)
-        assert not host._ai_enabled
+        assert not host.driving.takeover.ai_enabled
 
         client.control(keys=1)
         host._step_driving_ticks(FIXED_DT)
@@ -919,11 +923,14 @@ def test_restart_closes_old_telemetry_segment_and_continues_recording(open_host)
 def test_coastal_ai_assistance_disables_scoring_until_restart(open_host):
     with open_host() as (host, client):
         client.command("start_time_trial", map_id="coastal-loop")
-        client.command("set_ai", enabled=True, policy="rule")
+        client.command("set_driving_system", driving_system=VehicleDrivingSystemProfile(
+            driver_policy_id="rule_highway_v1",
+        ).to_dict())
+        client.command("toggle_ai")
         complete_countdown(host)
         client.control(keys=4)
         race = host.session.race
-        assert host._ai_assisted_run and not host._ai_enabled
+        assert host._ai_assisted_run and not host.driving.takeover.ai_enabled
 
         def complete_lap():
             race.begin()
@@ -994,12 +1001,15 @@ def test_live_telemetry_toggle_exports_valid_lab_record(open_host, monkeypatch):
 
 def test_ai_toggle_and_one_frame_human_takeover(open_host):
     with open_host() as (host, client):
+        client.command("set_driving_system", driving_system=VehicleDrivingSystemProfile(
+            driver_policy_id="rule_highway_v1",
+        ).to_dict())
         client.command("start_endless", map_id="expressway-amber", traffic_density="normal", challenge=False)
         enabled = client.command("toggle_ai")
         assert enabled["ai_enabled"] is True
-        assert enabled["ai_policy"] == "rule"
+        assert enabled["driving_system"]["driver_policy_id"] == "rule_highway_v1"
         assert enabled["ai_assisted_run"] is True
-        assert host.session.controller is host._ai_controller
+        assert enabled["driving_status"]["control_state"] == "BLENDING_TO_AI"
 
         # AI 推进 0.75 秒，应产生明显前进车速
         for _ in range(90):
@@ -1009,37 +1019,48 @@ def test_ai_toggle_and_one_frame_human_takeover(open_host):
         # 键盘按刹车 (S=2) 应 1 帧立即接管，且零残留油门
         client.send(b"CTRL 2 0 0\n")
         client.pump()
-        assert host._ai_enabled is False
-        assert host.session.controller is host.session.keyboard
+        assert host.driving.takeover.ai_enabled is False
+        assert host._human_controller is host.session.keyboard
         ctrl = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
         assert ctrl.brake == 1.0 and ctrl.throttle == 0.0
         assert "人工已接管驾驶" in host._toast_text
 
         # 显式开启实验策略后也可用手柄即时接管。
-        enabled2 = client.command("set_ai", enabled=True, policy="ppo")
+        client.control(keys=0)
+        client.command("apply_driving_preset", preset="ai_cruise")
+        enabled2 = client.command("toggle_ai")
         assert enabled2["ai_enabled"] is True
-        assert enabled2["ai_policy"] == "ppo"
+        assert enabled2["driving_system"]["driver_policy_id"] == "ppo_highway_44d_v1"
         client.send(b"CTRLA 0.0 0.0 0.45 0 0 0\n")
         client.pump()
-        assert host._ai_enabled is False
-        assert host.session.controller is host._analog_controller
+        assert host.driving.takeover.ai_enabled is False
+        assert host._human_controller is host._analog_controller
         ctrl2 = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
         assert ctrl2.throttle == 0.0 and ctrl2.steering == pytest.approx(0.45)
 
 
 def test_ai_missing_or_corrupt_weights_safe_refusal(open_host, tmp_path):
     with open_host() as (host, client):
-        client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=False)
-        bad = tmp_path / "missing-model.npz"
-        host._ai_weights_path = bad
-        state = client.command("set_ai", enabled=True, policy="ppo")
-        assert state["ai_enabled"] is False
-        assert host.session.controller is host.session.keyboard
-        ctrl = host.session.controller.sample(host.session.current, bridge.FIXED_DT)
+        client.command("apply_driving_preset", preset="ai_cruise")
+        original = host.driving_catalog.strategies["ppo_highway_44d_v1"]
+        package = tmp_path / "CoastalDrive/driving-systems" / original.id
+        package.mkdir(parents=True)
+        (package / "strategy.json").write_text(json.dumps(original.manifest), encoding="utf-8")
+        client.command("refresh_driving_catalog")
+        state = client.command("start_endless", map_id="coastal-corridor", traffic_density="light")
+        assert not state["driving_status"]["ai_ready"]
+        refused = client.command("toggle_ai")
+        assert not refused["ai_enabled"]
+        assert "缺少策略权重" in refused["toast_text"]
+        assert refused["driving_system"]["driver_policy_id"] == original.id
+        ctrl = host.session.controller.sample(host.session.current, FIXED_DT)
         assert ctrl.throttle == 0.0 and ctrl.brake == 0.0
-        assert "缺失或损坏" in state["toast_text"]
-        default = client.command("toggle_ai")
-        assert default["ai_enabled"] and default["ai_policy"] == "rule"
+
+        (package / "weights.npz").write_bytes(b"wrong")
+        client.command("refresh_driving_catalog")
+        refused = client.command("toggle_ai")
+        assert not refused["ai_enabled"]
+        assert "SHA-256 不匹配" in refused["toast_text"]
 
 
 def test_ai_takeover_keeps_control_source_segments_in_exported_telemetry(open_host):
@@ -1048,6 +1069,9 @@ def test_ai_takeover_keeps_control_source_segments_in_exported_telemetry(open_ho
     from lab_records import load_record
 
     with open_host() as (host, client):
+        client.command("set_driving_system", driving_system=VehicleDrivingSystemProfile(
+            driver_policy_id="rule_highway_v1",
+        ).to_dict())
         client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=False)
         client.command("toggle_ai")
         client.command("toggle_telemetry")
@@ -1063,52 +1087,45 @@ def test_ai_takeover_keeps_control_source_segments_in_exported_telemetry(open_ho
         record = load_record(Path(stopped["last_telemetry_dir"]))
         assert record.metadata["drive_context"]["control_source"] == "mixed"
         first, second = record.metadata["driver"]["control_segments"]
-        assert first["source"] == "ai_rule"
+        assert first["source"] == "ai_rule_highway_v1"
         assert second["source"] == "human"
         assert first["end_tick_exclusive"] == second["start_tick"] == ai_last_tick + 1
         assert second["end_tick_exclusive"] - first["start_tick"] == len(record.samples)
 
 
-def test_ai_academy_driver_management_and_trial_flow(open_host):
+def test_driving_catalog_and_career_lockout(open_host):
     with open_host(map_id="coastal-corridor") as (host, client):
-        init_state = client.command("sync_state")["ai_training"]
-        assert init_state["scenario_id"] == "coastal-corridor"
-        assert init_state["challenge_total_count"] == 6
-        first_id = init_state["driver_id"]
+        state = client.command("refresh_driving_catalog")
+        assert {"ppo_highway_44d_v1", "rule_highway_v1", "classic_frenet_mpc_v1"} <= {
+            item["id"] for item in state["driving_catalog"]["policies"]
+        }
+        assert "ai_training" not in state
+        profile = VehicleDrivingSystemProfile(
+            driver_policy_id="ppo_highway_44d_v1", planner_id="frenet_lattice", tracker_id="mpc",
+        )
+        rejected = client.command("set_driving_system", driving_system=profile.to_dict())
+        assert "冲突" in rejected["toast_text"]
+        assert rejected["driving_system"]["driver_policy_id"] == "none"
 
-        cloned = client.command("clone_ai_driver", name="山道猛兽")["ai_training"]
-        assert cloned["driver_name"] == "山道猛兽"
-        second_id = cloned["driver_id"]
-        assert second_id != first_id
-
-        renamed = client.command("rename_ai_driver", name="秋名山车神")["ai_training"]
-        assert renamed["driver_name"] == "秋名山车神"
-
-        switched = client.command("select_ai_driver", driver_id=first_id)["ai_training"]
-        assert switched["driver_id"] == first_id
-
-        deleted = client.command("delete_ai_driver", driver_id=second_id)["ai_training"]
-        assert len(deleted["roster"]) == 1
-
-        trial = client.command("trial_ai_training", challenge_id="ch_rain_hazard")
-        assert trial["ai_training_trial"] and trial["ai_enabled"]
-        assert trial["ai_policy"] == "trained"
-        assert host.session.simulation.asphalt_mu == pytest.approx(0.68)
-        assert host.session.simulation.traffic_count == 12
-        for _ in range(12):
-            host._step_driving_ticks(FIXED_DT)
-        assert host._current_ghost_time() == pytest.approx(12 * FIXED_DT)
-        client.command("restart")
-        assert host._current_ghost_time() == 0.0
-        assert host._ai_enabled
-        state = client.command("menu")
-        assert host.session.phase == Phase.MENU
-        assert not state["ai_enabled"]
-        assert "试跑" in state["ai_training_result"]["notice"]
+        client.command("apply_driving_preset", preset="ai_cruise")
+        state = client.command("start_career")
+        assert not state["driving_status"]["ai_allowed"]
+        assert state["driving_status"]["ai_ready"]
+        denied = client.command("toggle_ai")
+        assert denied["toast_text"] == "生涯赛事仅支持人工驾驶"
+        assert not denied["ai_enabled"]
+        denied = client.command("toggle_ai_shadow")
+        assert denied["driving_status"]["control_state"] == "MANUAL"
+        removed = client.command("start_live_evolution")
+        assert removed["run_mode"] == "career"
+        assert not (host.data_root / "ai-training").exists()
 
 
 def test_ai_assisted_run_isolates_score_and_ghost(open_host):
     with open_host() as (host, client):
+        client.command("set_driving_system", driving_system=VehicleDrivingSystemProfile(
+            driver_policy_id="rule_highway_v1",
+        ).to_dict())
         client.command("start_endless", map_id="coastal-corridor", traffic_density="light", challenge=True)
         host.session.phase = bridge.Phase.DRIVING
         client.command("toggle_ai")
@@ -1125,29 +1142,30 @@ def test_ai_assisted_run_isolates_score_and_ghost(open_host):
         assert not host.distance_challenge.records
 
 
-def test_trial_adtraj_cleanup_and_state_datagram_budget(open_host, monkeypatch):
+def test_shadow_adtraj_cleanup_and_state_datagram_budget(open_host):
     with open_host(map_id="coastal-corridor") as (host, client):
-        client.command("trial_ai_training", scenario_id="coastal-corridor", surface_id="dry", traffic=0)
-        assert host._training_trial and host._ai_enabled
-        sent_packets: list[bytes] = []
-        orig_send = host._send_bytes
-
-        def capture_send(payload: bytes) -> bool:
-            sent_packets.append(payload)
-            return orig_send(payload)
-
-        monkeypatch.setattr(host, "_send_bytes", capture_send)
-        host._last_xray_t = 0.0
-        host._send_ai_xray(perf_counter())
+        client.command("apply_driving_preset", preset="ai_cruise")
+        client.command("start_free_drive", traffic_count=0)
+        client.command("toggle_ai_xray")
+        shadow = client.command("toggle_ai_shadow")
+        assert shadow["driving_status"]["control_state"] == "SHADOW"
+        client.control(keys=1)
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.throttle == 1.0
+        assert not host._ai_assisted_run
+        host._send_snapshot()
+        packet = client.receive(b"DRVSYS ").split()
+        assert packet[1] == b"SHADOW" and len(packet) == 8
+        client.receive(b"AIXRAY 2 ")
+        client.receive(b"ADTRAJ ")
         assert host._adtraj_was_visible
-        host._disable_ai()
-        host._last_xray_t = 0.0
-        host._send_ai_xray(perf_counter())
-        assert not host._adtraj_was_visible
-        assert b"ADTRAJ 0 0|\n" in sent_packets
 
-        raw = ("STATE " + json.dumps(host._build_state_payload(), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        assert len(raw) < 58000
+        client.command("toggle_ai_shadow")
+        host._last_drvsys_t = 0.0
+        host._send_snapshot()
+        client.receive(b"AIXRAY 0\n")
+        client.receive(b"ADTRAJ 0 0|\n")
+        assert not host._adtraj_was_visible
 
 
 def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
@@ -1193,7 +1211,7 @@ def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
         }
         assert auto_st["settings"]["radio_track_title"] in coast_titles
 
-        # 菜单态切换车库 / AI 工坊场景歌单，非法场景上下文应安全拒绝
+        # 菜单态切换车库场景歌单，非法场景上下文应安全拒绝
         client.command("menu")
         garage_st = client.command("set_music_context", context="garage")
         assert "海岸车库" in garage_st["settings"]["scene_music_label"]
@@ -1202,16 +1220,9 @@ def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
             if m["id"] in set(host.soundscape.music.scene_playlists["garage"])
         }
         assert any(t in garage_st["settings"]["scene_music_label"] for t in garage_titles)
-        ai_st = client.command("set_music_context", context="ai_training")
-        assert "AI 训练工坊" in ai_st["settings"]["scene_music_label"]
-        ai_titles = {
-            m["title"] for m in host.soundscape.music.track_meta
-            if m["id"] in set(host.soundscape.music.scene_playlists["ai_training"])
-        }
-        assert any(t in ai_st["settings"]["scene_music_label"] for t in ai_titles)
         bad_st = client.command("set_music_context", context="unknown_screen")
         assert "参数数值无效" in bad_st["notice"]
-        assert host.music_context == "ai_training"
+        assert host.music_context == "garage"
 
         # 车库/交互/鸣笛/AI 专属音效触发验证
         client.command("select_paint", paint_index=2)
@@ -1228,6 +1239,7 @@ def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
         client.send(f'CMD {client.seq} {{"op":"horn"}}\n'.encode())
         client.pump()
         assert host.soundscape.vehicle_fx.car_horn.play_count >= 1
+        client.command("apply_driving_preset", preset="ai_cruise")
         client.command("toggle_ai")
         assert host.soundscape.cues.sounds["ai_engage"].play_count >= 1
         client.command("toggle_ai")

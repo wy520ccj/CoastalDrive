@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from threading import Lock
 from typing import ClassVar
 
@@ -23,83 +22,17 @@ from ads.perception_tracker import KalmanMOTTracker
 from ads.planners.frenet_lattice import FrenetLatticePlanner
 from ads.planners.hybrid_astar import HybridAStarPlanner
 from ads.scenario import ADSWorld, ScenarioSpec, load_scenario_catalog
+from ads.stack import (
+    EGO_COMPACT_DIM,
+    VECTOR_OBS_DIM,
+    encode_ego_compact,
+    encode_vector_obs,
+)
 from ads.types import AgentOutput, PerceptionFrame, PlannedTrajectory, TrajectoryPoint
-from ads.world_map import RoadSemantics, wrap_angle_deg
-from ai.highway_env import action_to_control
+from ads.world_map import RoadSemantics
+from ai.observation import OBS_DIM, extract_observation_from_raw
+from driving_systems.runtime import action_to_control
 from vehicle_state import Control
-
-VECTOR_OBS_DIM = 72
-EGO_COMPACT_DIM = 16
-
-
-def encode_ego_compact(frame: PerceptionFrame, spec: ScenarioSpec, semantics: RoadSemantics) -> np.ndarray:
-    ego = frame.ego
-    out = np.zeros(EGO_COMPACT_DIM, dtype=np.float32)
-    out[0] = float(np.clip(ego.speed_mps / 40.0, -2.0, 2.0))
-    out[1] = float(np.clip(ego.accel_mps2 / 10.0, -2.0, 2.0))
-    out[2] = float(np.clip(ego.lat_accel_mps2 / 12.0, -2.0, 2.0))
-    out[3] = float(np.clip(ego.yaw_rate_radps / 1.5, -2.0, 2.0))
-    out[4] = float(np.clip(ego.sideslip_rad / 0.35, -2.0, 2.0))
-    out[5] = float(np.clip(ego.steering_deg / 30.0, -2.0, 2.0))
-    out[6] = float(ego.asphalt_mu)
-    out[7] = 1.0 if ego.on_asphalt else 0.0
-    out[8] = float(np.clip(ego.d / max(1.0, semantics.asphalt_half_width), -2.0, 2.0))
-    out[9] = float(np.clip(ego.heading_err_rad / 0.6, -2.0, 2.0))
-    out[10] = float(np.clip(frame.speed_limit_mps / 40.0, 0.0, 2.0))
-    out[11] = float(np.clip(ego.road_grade_tan / 0.15, -2.0, 2.0))
-    out[12] = float(np.clip((spec.goal.target_s - ego.s) / 500.0, -1.0, 3.0))
-    out[13] = float(np.clip(spec.goal.target_d / 6.75, -2.0, 2.0))
-    if frame.traffic_light is not None:
-        out[14] = 1.0 if frame.traffic_light.phase in ("red", "yellow") else -1.0
-        out[15] = float(np.clip((frame.traffic_light.s_stop_line - ego.s) / 150.0, -1.0, 2.0))
-    return out
-
-
-def encode_vector_obs(frame: PerceptionFrame, spec: ScenarioSpec, semantics: RoadSemantics) -> np.ndarray:
-    """将 PerceptionFrame 编码为 72 维归一化向量（覆盖自车、路网、信号灯、目标与最近 6 个动/静态障碍）。"""
-    obs = np.zeros(VECTOR_OBS_DIM, dtype=np.float32)
-    obs[0:16] = encode_ego_compact(frame, spec, semantics)
-
-    ego = frame.ego
-    d_lo, d_hi = semantics.drivable_bounds_at(ego.s + 25.0)
-    obs[16] = float(np.clip(d_lo / 6.75, -2.0, 2.0))
-    obs[17] = float(np.clip(d_hi / 6.75, -2.0, 2.0))
-    for i, curv in enumerate(frame.curvatures[:5]):
-        obs[18 + i] = float(np.clip(curv * 50.0, -4.0, 4.0))
-    for i, lhdg in enumerate(frame.lookahead_headings_rad[:5]):
-        obs[23 + i] = float(np.clip(lhdg / 0.5, -4.0, 4.0))
-
-    obs[28] = 1.0 if ego.abs_active else 0.0
-    obs[29] = 1.0 if ego.tcs_active else 0.0
-    obs[30] = 1.0 if ego.esc_active else 0.0
-    obs[31] = float(ego.throttle)
-    obs[32] = float(ego.brake)
-    obs[33] = float(len(frame.open_lanes)) / 3.0
-    obs[34] = float(np.clip(wrap_angle_deg(ego.heading_deg - spec.goal.target_heading_deg) / 90.0, -2.0, 2.0))
-    obs[35] = 1.0 if spec.goal.kind == "parking_slot" else 0.0
-
-    # 按距自车欧氏距离选取最近的 6 个动/静态障碍物
-    ranked = sorted(
-        frame.obstacles,
-        key=lambda o: math.hypot(o.x - ego.x, o.y - ego.y),
-    )[:6]
-    for slot in range(6):
-        base = 36 + slot * 6
-        if slot >= len(ranked):
-            obs[base + 0] = 1.0
-            continue
-        ob = ranked[slot]
-        ds = semantics.delta_s(ob.s, ego.s)
-        dd = ob.d - ego.d
-        is_crossing = ob.kind in ("pedestrian", "cyclist", "cross_vehicle")
-        ob_vs = 0.0 if (ob.is_static or is_crossing) else ob.speed_mps
-        obs[base + 0] = float(np.clip(ds / 140.0, -1.0, 1.0))
-        obs[base + 1] = float(np.clip(dd / 9.0, -2.0, 2.0))
-        obs[base + 2] = float(np.clip((ob_vs - ego.speed_mps) / 40.0, -2.0, 2.0))
-        obs[base + 3] = float(np.clip(ob.half_width / 2.0, 0.0, 2.0))
-        obs[base + 4] = float(np.clip(ob.half_length / 4.0, 0.0, 2.0))
-        obs[base + 5] = 1.0 if (ob.is_static or is_crossing or ob.braking or ob.hazards) else 0.0
-    return np.clip(obs, -5.0, 5.0)
 
 
 class ADSUniversalGymEnv(gym.Env):
@@ -127,7 +60,7 @@ class ADSUniversalGymEnv(gym.Env):
             self.scenarios = list(scenarios)
         if not self.scenarios:
             raise ValueError("ADSUniversalGymEnv 至少需要一个场景")
-        if obs_mode not in ("vector", "lidar", "bev"):
+        if obs_mode not in ("vector", "lidar", "bev", "highway44"):
             raise ValueError(f"不支持的 obs_mode: {obs_mode!r}")
         if action_mode not in ("direct", "residual_frenet", "high_level"):
             raise ValueError(f"不支持的 action_mode: {action_mode!r}")
@@ -149,6 +82,8 @@ class ADSUniversalGymEnv(gym.Env):
 
         if obs_mode == "vector":
             self.observation_space = spaces.Box(low=-5.0, high=5.0, shape=(VECTOR_OBS_DIM,), dtype=np.float32)
+        elif obs_mode == "highway44":
+            self.observation_space = spaces.Box(low=-5.0, high=5.0, shape=(OBS_DIM,), dtype=np.float32)
         elif obs_mode == "lidar":
             self.observation_space = spaces.Box(
                 low=-5.0, high=5.0, shape=(EGO_COMPACT_DIM + LIDAR_RAYS,), dtype=np.float32
@@ -166,6 +101,7 @@ class ADSUniversalGymEnv(gym.Env):
         self._tracker = KalmanMOTTracker()
         self._planner = FrenetLatticePlanner()
         self._controller = LateralMPCController()
+        self._teacher = LateralMPCController()
         self._active_spec: ScenarioSpec = self.scenarios[0]
         self._last_frame: PerceptionFrame | None = None
         self._last_kin_map = None
@@ -174,9 +110,14 @@ class ADSUniversalGymEnv(gym.Env):
         self._prev_solver_issues = 0
         self._steps = 0
         self._max_steps = 600
+        self._episode_seed = 0
+        self._episode_actions: list[list[float]] = []
 
     def _encode_obs(self, frame: PerceptionFrame) -> np.ndarray | dict[str, np.ndarray]:
         assert self.world is not None and self.world.semantics is not None
+        if self.obs_mode == "highway44":
+            sim = self.world.sim
+            return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.asphalt_mu)
         if self.obs_mode == "vector":
             return encode_vector_obs(frame, self._active_spec, self.world.semantics)
         ego_vec = encode_ego_compact(frame, self._active_spec, self.world.semantics)
@@ -209,11 +150,14 @@ class ADSUniversalGymEnv(gym.Env):
         if self.world is not None:
             self.world.close()
         self.world = ADSWorld(self._active_spec, seed=ep_seed, substeps=6)
+        self._episode_seed = ep_seed
+        self._episode_actions.clear()
         assert self.world.semantics is not None
         self.sensor.reset(ep_seed)
         self._tracker.reset()
         self._planner.reset(self._active_spec, self.world.semantics)
         self._controller.reset(self.world.vehicle_config)
+        self._teacher.reset(self.world.vehicle_config)
         self._prev_progress = 0.0
         self._prev_steer = 0.0
         self._steps = 0
@@ -257,6 +201,7 @@ class ADSUniversalGymEnv(gym.Env):
 
     def step(self, action):
         assert self.world is not None and self.world.semantics is not None
+        self._episode_actions.append(np.asarray(action, dtype=np.float32).tolist())
         ctrl = self._action_to_control(action)
         prev_s = self._last_frame.ego.s if self._last_frame is not None else 0.0
         truth = self.world.step(ctrl)
@@ -324,6 +269,36 @@ class ADSUniversalGymEnv(gym.Env):
         }
         return self._encode_obs(self._last_frame), float(reward), terminated, truncated, info
 
+    def checkpoint_state(self) -> dict:
+        """保存当前场景的种子与命令，以重放恢复原生求解器及感知状态。"""
+        return {
+            "scenario": self._active_spec.id, "seed": self._episode_seed,
+            "actions": self._episode_actions, "rng": self._rng.bit_generator.state,
+            "gym_rng": self.np_random.bit_generator.state,
+            "action_rng": self.action_space.np_random.bit_generator.state,
+        }
+
+    def restore_checkpoint_state(self, state: dict):
+        obs, _ = self.reset(seed=state["seed"], options={"scenario_id": state["scenario"]})
+        for action in state["actions"]:
+            obs, _, terminated, truncated, _ = self.step(action)
+            if terminated or truncated:
+                raise ValueError("检查点命令越过当前回合结束")
+        self._rng.bit_generator.state = state["rng"]
+        self.np_random.bit_generator.state = state["gym_rng"]
+        self.action_space.np_random.bit_generator.state = state["action_rng"]
+        return obs
+
+    def expert_action(self) -> np.ndarray:
+        """在学生当前访问的真实状态上计算 Frenet + MPC 教师标签。"""
+        if self.action_mode != "direct":
+            raise ValueError("MPC 教师输出直接控制动作")
+        frame = self._last_frame
+        sem = self.world.semantics
+        trajectory = self._planner.plan(frame, sem, track_kinematics=self._last_kin_map)
+        control = self._teacher.compute(frame.ego, trajectory, 0.05)
+        return np.array([control.steering, control.throttle - control.brake], dtype=np.float32)
+
     def close(self) -> None:
         if self.world is not None:
             self.world.close()
@@ -351,6 +326,7 @@ class LearnedPolicyADAgent:
         self._planner = FrenetLatticePlanner()
         self._park_planner = HybridAStarPlanner()
         self._controller = LateralMPCController()
+        self._teacher = LateralMPCController()
         self._predict_lock = predict_lock
         self._is_parking = False
         self._scenario: ScenarioSpec | None = None
@@ -391,6 +367,9 @@ class LearnedPolicyADAgent:
         if self._tracker is not None:
             eff_frame, kin_map = self._tracker.update(frame, semantics, dt_fallback=dt)
 
+        if self.obs_mode == "highway44":
+            sim = self.world.sim
+            return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.asphalt_mu)
         if self.obs_mode == "vector":
             obs = encode_vector_obs(eff_frame, self._scenario, semantics)
         elif self.obs_mode == "lidar":

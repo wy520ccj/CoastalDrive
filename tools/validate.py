@@ -31,7 +31,7 @@ AREAS = {
             "test_lab_metrics", "test_parameter_help", "test_tire_calibration", "test_tire_aligning",
             "test_sim_fidelity_02"],
     "core": ["test_core", "test_stage4"],
-    "ai": ["test_ai_highway_env", "test_ue5_game_host", "test_game_fast_backend"],
+    "ai": ["test_ai_highway_env", "test_ue5_game_host", "test_game_fast_backend", "test_driving_systems", "test_ads_platform", "test_lab_strategy_pipeline"],
     "vehicle": ["test_h1_vehicle", "test_driving_response", "test_curved_driving",
                 "test_road_loads", "test_rolling_resistance", "test_vehicle_parameters", "test_vehicle_designs", "test_gr86", "test_design_spawn", "test_vehicle_contacts", "test_physics_testbed", "test_h2_map",
                 "test_vehicle_commands", "test_npc_physics", "test_steering_geometry", "test_tire_forces",

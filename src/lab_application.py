@@ -18,6 +18,8 @@ from direct.showbase.DirectObject import DirectObject
 from direct.showbase.ShowBase import ShowBase
 from panda3d.core import GraphicsWindow, TextNode, TransparencyAttrib, loadPrcFileData
 
+from driving_systems.catalog import StrategyCatalog
+from driving_systems.profile import VehicleDrivingSystemProfile
 from lab_experiment import ENGINEERING_PRESETS, MANEUVERS, LabExperiment, LabOptions
 from lab_inputs import MANEUVER_HINTS, LabInputError, active_fields, read_number
 from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, PATH_MANEUVERS
@@ -50,6 +52,7 @@ from vehicle_designs import DESIGN_VEHICLES, vehicle_design
 from vehicle_parameters import config_from_document, load_vehicle_config, save_vehicle_config
 from vehicle_schemes import scheme_library_path
 from vehicle_state import VehicleCommand
+from vehicle_workspace import WorkspaceVehicle, workspace_vehicle_path
 
 INK = LAB_TEXT
 ACCENT = LAB_ACCENT_A
@@ -916,6 +919,27 @@ class VehicleLab(DirectObject):
                 panel.hide()
                 return
         self.back_to_game()
+
+    @staticmethod
+    def published_strategies(published_dir: Path | None = None) -> list[dict]:
+        """读取 Game 当前部署的 Lab 策略及兼容状态。"""
+        catalog = StrategyCatalog(published_dir=published_dir)
+        return [entry.to_dict() for entry in catalog.strategies.values() if entry.source == "published"]
+
+    def save_test_drive_vehicle(self, vehicle, controller_profile, report):
+        """同车型保留游戏装配，底盘更新为本次试验的配置。"""
+        path = workspace_vehicle_path() if self.workspace_path is None else self.workspace_path
+        previous = WorkspaceVehicle.load(path) if path.is_file() else self.workspace_vehicle
+        profile = previous.driving_profile if previous is not None and previous.design_id == vehicle.design_id else (
+            vehicle.driving_profile
+        )
+        chassis = VehicleDrivingSystemProfile.from_legacy(vehicle.config, controller_profile).chassis
+        updated = replace(vehicle, report_path=str(report)).with_driving_system(
+            replace(profile, preset_name="lab_custom" if chassis != profile.chassis else profile.preset_name,
+                    chassis=chassis)
+        )
+        updated.save(path)
+        return updated
 
     def active_record(self):
         if self.record is not None:

@@ -14,17 +14,18 @@ from typing import ClassVar
 
 import numpy as np
 
+from ai.evolution_scenarios import RewardConfig
 from ai.observation import (
     DEFAULT_ASPHALT_HALF_WIDTH,
     OBS_DIM,
     extract_observation_from_raw,
     lane_centers_for_width,
 )
-from ai.scenarios import RewardConfig
 from driver_assist import GAME_INPUT
+from driving_systems.runtime import action_to_control
 from game_fast_backend import FastGameSimulation
 from vehicle_config import CAR
-from vehicle_state import FIXED_DT, Control
+from vehicle_state import FIXED_DT
 
 try:
     import gymnasium as gym
@@ -56,26 +57,6 @@ class _FallbackBox:
 
 _EnvBase = gym.Env if _GYM_AVAILABLE else object
 
-
-def action_to_control(action: np.ndarray) -> Control:
-    """将连续 2 维动作 [-1, 1]^2 转换为权威 Control(steer, throttle, brake, direction=1)。"""
-    steer = float(action[0])
-    accel = float(action[1])
-    if not math.isfinite(steer):
-        steer = 0.0
-    elif steer > 1.0:
-        steer = 1.0
-    elif steer < -1.0:
-        steer = -1.0
-    if not math.isfinite(accel):
-        accel = 0.0
-    elif accel > 1.0:
-        accel = 1.0
-    elif accel < -1.0:
-        accel = -1.0
-    if accel >= 0.0:
-        return Control(steering=steer, throttle=accel, brake=0.0, direction=1)
-    return Control(steering=steer, throttle=0.0, brake=-accel, direction=1)
 
 
 def instantaneous_reward_terms(

@@ -68,27 +68,28 @@ def init_scratch_policy(hidden_dim: int, rng: np.random.Generator) -> tuple[dict
     return params, obs_mean, obs_std
 
 
-def _mlp_forward_cache(x: np.ndarray, p: dict[str, np.ndarray], *, tanh_out: bool = True):
+def _mlp_forward_cache(x: np.ndarray, p: dict[str, np.ndarray], *, tanh_out: bool = True, relu: bool = False):
     z1 = x @ p["W0"] + p["b0"]
-    h1 = np.tanh(z1)
+    h1 = np.maximum(z1, 0) if relu else np.tanh(z1)
     z2 = h1 @ p["W1"] + p["b1"]
-    h2 = np.tanh(z2)
+    h2 = np.maximum(z2, 0) if relu else np.tanh(z2)
     z3 = h2 @ p["W2"] + p["b2"]
     out = np.tanh(z3) if tanh_out else z3
     return out, (x, h1, h2, out)
 
 
-def _mlp_backward(d_out: np.ndarray, cache, p: dict[str, np.ndarray], *, tanh_out: bool = True) -> dict[str, np.ndarray]:
+def _mlp_backward(d_out: np.ndarray, cache, p: dict[str, np.ndarray], *, tanh_out: bool = True,
+                  relu: bool = False) -> dict[str, np.ndarray]:
     x, h1, h2, out = cache
     dz3 = d_out * (1.0 - out * out) if tanh_out else d_out
     gW2 = h2.T @ dz3
     gb2 = np.sum(dz3, axis=0)
     dh2 = dz3 @ p["W2"].T
-    dz2 = dh2 * (1.0 - h2 * h2)
+    dz2 = dh2 * ((h2 > 0) if relu else 1.0 - h2 * h2)
     gW1 = h1.T @ dz2
     gb1 = np.sum(dz2, axis=0)
     dh1 = dz2 @ p["W1"].T
-    dz1 = dh1 * (1.0 - h1 * h1)
+    dz1 = dh1 * ((h1 > 0) if relu else 1.0 - h1 * h1)
     gW0 = x.T @ dz1
     gb0 = np.sum(dz1, axis=0)
     return {"W0": gW0, "b0": gb0, "W1": gW1, "b1": gb1, "W2": gW2, "b2": gb2}

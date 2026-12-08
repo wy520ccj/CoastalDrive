@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ads.perception import SensorConfig, SensorModel
-from ads.scenario import ADSWorld, ScenarioSpec
+from ads.scenario import ADSWorld, ScenarioSpec, read_game_ego_and_traffic
 from ads.stack import ADAgent, RuleBaselineAdapter
 from ads.types import EgoState, ObstacleObject
 from ue5_telemetry import UE5TelemetryRecorder
@@ -479,3 +479,150 @@ th{{background:#232b36;color:#f5b041}}
         (output_dir / "report.html").write_text(html_doc, encoding="utf-8")
 
     return summary
+
+
+FLAGSHIP_EVAL_SUITE = "flagship-unseen-v1"
+_FLAGSHIP_ROADS = {
+    "coastal-corridor": ("endless", "hills"),
+    "mountain-touge": ("coastal", "mountain-touge"),
+    "metro-interchange": ("coastal", "metro-interchange"),
+}
+PUBLISH_EVAL_THRESHOLDS = {
+    "mean_score": 75.0, "route_completion_pct": 95.0, "collision_rate_pct": 0.0,
+    "min_ttc_s": 1.5, "rms_lat_jerk_mps3": 10.0, "rms_lon_jerk_mps3": 10.0, "solver_emerg_count": 0,
+}
+
+
+def load_publish_suite(suite) -> tuple[str, list[dict]]:
+    if str(suite) == FLAGSHIP_EVAL_SUITE:
+        return FLAGSHIP_EVAL_SUITE, [
+            {"map_id": map_id, "seed": seed, "traffic_count": count, "asphalt_mu": mu,
+             "route_m": 250.0, "duration_s": 36.0}
+            for map_id in _FLAGSHIP_ROADS
+            for seed, count, mu in ((47321, 4, 1.0), (61193, 6, 0.72))
+        ]
+    path = Path(suite)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data["id"], data["episodes"]
+
+
+def _evaluate_runtime_episode(catalog, profile, vehicle_id: str, case: dict) -> dict:
+    from driving_systems.runtime import DrivingSystemRuntime
+    from game_fast_backend import FastGameSimulation
+    from vehicle_state import Control
+
+    map_id, seed = case["map_id"], case["seed"]
+    track, shape = _FLAGSHIP_ROADS[map_id]
+    route_m, duration_s = case["route_m"], case["duration_s"]
+    count, mu = case["traffic_count"], case["asphalt_mu"]
+    if not (type(count) is int and 0 <= count <= 30 and 0.25 <= mu <= 1.3
+            and math.isfinite(route_m) and route_m > 0 and math.isfinite(duration_s) and duration_s >= 0.05):
+        raise ValueError(f"发布评测工况参数无效：{case}")
+    sim = FastGameSimulation(
+        seed, track=track, road_shape=shape, traffic_count=count, asphalt_mu=mu,
+        config=vehicle_design(vehicle_id).config, build_initial_snapshot=False,
+    )
+    try:
+        runtime = DrivingSystemRuntime(profile, catalog)
+        runtime.bind(sim, vehicle_id=vehicle_id, map_id=map_id, ai_allowed=True)
+        if not runtime.toggle_ai():
+            raise ValueError(f"评测无法装配策略：{runtime.blocked_reason}")
+
+        last_s = float(sim._raw.road_s)
+        start_collisions = int(sim._raw.collisions)
+        progress, min_ttc = 0.0, 99.0
+        accel_samples = []
+        reason = "time_limit"
+        human = Control()
+        for tick in range(1, round(duration_s / FIXED_DT) + 1):
+            control = runtime.step(human, FIXED_DT)
+            if runtime.takeover.state == "FAILSAFE":
+                reason = runtime.takeover.notice
+                break
+            sim.step(control, FIXED_DT)
+            raw = sim._raw
+            s = float(raw.road_s)
+            if not all(math.isfinite(v) for v in (
+                s, raw.speed, raw.acceleration, raw.lateral_acceleration, raw.road_lateral, raw.heading,
+            )):
+                reason = "nonfinite"
+                break
+            progress += sim.road.delta(s, last_s)
+            last_s = s
+            if tick % 6 == 0:
+                ego, traffic = read_game_ego_and_traffic(sim, runtime.semantics)
+                ttc, _ = _min_ttc_and_clearance(ego, traffic, runtime.semantics)
+                min_ttc = min(ttc, min_ttc)
+                accel_samples.append((ego.lat_accel_mps2, ego.accel_mps2))
+            if raw.collisions > start_collisions or not raw.on_asphalt:
+                reason = "collision" if raw.collisions > start_collisions else "offroad"
+                break
+            if progress >= route_m:
+                reason = "route_complete"
+                break
+
+        collisions = int(sim._raw.collisions) - start_collisions
+        emerg = sim.solver_diagnostics.emergency_damped_count
+        rc = float(np.clip(progress / route_m, 0, 1))
+        jerk = np.diff(np.asarray(accel_samples), axis=0) / 0.05 if len(accel_samples) > 1 else np.zeros((1, 2))
+        lat, lon = np.sqrt(np.mean(jerk**2, axis=0))
+        safety = 45.0 - min(45.0, 45 * bool(collisions or emerg) + max(0., 1.5 - min_ttc) * 10)
+        comfort = max(0., 20.0 - 1.4 * max(0., lat - 4.0) - 1.2 * max(0., lon - 5.0))
+        score = min(35.0 if collisions else 100.0, safety + comfort + 15.0 + 20.0 * rc)
+        return {
+            "map_id": map_id, "seed": seed, "traffic_count": count, "asphalt_mu": mu,
+            "route_m": route_m, "duration_s": duration_s, "score": float(score),
+            "route_completion_pct": 100 * rc, "collision": bool(collisions), "min_ttc_s": min_ttc,
+            "rms_lat_jerk_mps3": float(lat), "rms_lon_jerk_mps3": float(lon), "solver_emerg_count": emerg,
+            "termination_reason": reason,
+        }
+    finally:
+        sim.close()
+
+
+def evaluate_published_strategy(catalog, strategy_id: str, *, suite=FLAGSHIP_EVAL_SUITE,
+                                excluded_seeds=(), vehicle_id="gr86-2022-premium-6mt") -> dict:
+    """对实际 Game 推理包按 120 Hz 物理步进闭环评测。"""
+    from driving_systems.profile import VehicleDrivingSystemProfile
+
+    entry = catalog.strategies[strategy_id]
+    if not entry.compatible:
+        raise ValueError(f"评测策略包无效：{entry.incompatible_reason}")
+    residual = entry.manifest["action_contract"] == "residual-frenet-2d-v1"
+    profile = VehicleDrivingSystemProfile(
+        driver_policy_id=strategy_id, planner_id="frenet_lattice" if residual else "none",
+        tracker_id="mpc" if residual else "none",
+    )
+    name, cases = load_publish_suite(suite)
+    excluded = set(excluded_seeds)
+    if not cases or any(type(case["seed"]) is not int or case["seed"] < 10000 or case["seed"] in excluded
+                        for case in cases):
+        raise ValueError("发布评测须使用独立的留出种子（至少 10000，且未用于训练）")
+    if len({(case["map_id"], case["seed"]) for case in cases}) != len(cases):
+        raise ValueError("评测套件含重复场景与种子")
+    episodes = [_evaluate_runtime_episode(catalog, profile, vehicle_id, case) for case in cases]
+    metrics = {
+        "mean_score": float(np.mean([e["score"] for e in episodes])),
+        "route_completion_pct": float(np.mean([e["route_completion_pct"] for e in episodes])),
+        "collision_rate_pct": float(100 * np.mean([e["collision"] for e in episodes])),
+        "min_ttc_s": min(e["min_ttc_s"] for e in episodes),
+        "rms_lat_jerk_mps3": max(e["rms_lat_jerk_mps3"] for e in episodes),
+        "rms_lon_jerk_mps3": max(e["rms_lon_jerk_mps3"] for e in episodes),
+        "solver_emerg_count": sum(e["solver_emerg_count"] for e in episodes),
+    }
+    failures = []
+    for key, limit in PUBLISH_EVAL_THRESHOLDS.items():
+        value = metrics[key]
+        too_low = key in ("mean_score", "route_completion_pct", "min_ttc_s")
+        if not math.isfinite(value) or (value < limit if too_low else value > limit):
+            failures.append(f"{key}={value:.3g}，阈值 {limit:g}")
+    failures.extend(
+        f'{ep["map_id"]}/{ep["seed"]} {ep["termination_reason"]}' for ep in episodes
+        if ep["termination_reason"] != "route_complete"
+    )
+    return {
+        "schema": "coastal-lab-publish-eval-v1", "suite": name, "vehicle_id": vehicle_id,
+        "status": "unvalidated" if failures else "validated", **metrics,
+        "thresholds": PUBLISH_EVAL_THRESHOLDS, "episodes": episodes, "failures": failures,
+        "created_utc": datetime.now(UTC).isoformat(),
+    }

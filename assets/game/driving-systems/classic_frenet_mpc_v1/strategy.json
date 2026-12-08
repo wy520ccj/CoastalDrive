@@ -1,0 +1,21 @@
+{
+  "schema": "coastal-driving-strategy-v1",
+  "version": "1.0",
+  "supported_vehicles": [
+    "*"
+  ],
+  "supported_maps": [
+    "*"
+  ],
+  "id": "classic_frenet_mpc_v1",
+  "display_name": "经典规划跟踪智驾",
+  "algorithm": "Frenet+Tracker",
+  "runtime_format": "builtin_planner_stack",
+  "action_contract": "planner-driven-v1",
+  "requires_planner": "frenet_lattice",
+  "compatible_trackers": [
+    "mpc",
+    "pure_pursuit",
+    "stanley"
+  ]
+}

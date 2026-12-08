@@ -1,10 +1,13 @@
 """游戏与实验室交接同一份工程车辆；文件保存完整参考配置。"""
 
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from tempfile import mkstemp
 
+from driving_systems.profile import ChassisConfig, VehicleDrivingSystemProfile
 from paths import user_data
 from vehicle_config import VehicleConfig
 from vehicle_designs import vehicle_design
@@ -50,32 +53,72 @@ class WorkspaceVehicle:
     scheme_id: str | None = None
     controller_profile: dict | None = None
 
+    driving_system: dict | None = None
+
+    def __post_init__(self):
+        legacy = validate_controller_profile(self.controller_profile)
+        if self.driving_system is None:
+            profile = VehicleDrivingSystemProfile.from_legacy(self.config, legacy)
+        else:
+            profile = VehicleDrivingSystemProfile.from_dict(self.driving_system)
+            if legacy is not None and legacy != profile.chassis.controller_profile():
+                # 实验台通过 dataclasses.replace 写入旧底盘字段。
+                chassis = replace(ChassisConfig(), **legacy,
+                                  abs_enabled=profile.chassis.abs_enabled,
+                                  tcs_enabled=profile.chassis.tcs_enabled,
+                                  esc_enabled=profile.chassis.esc_enabled)
+                profile = replace(profile, preset_name="lab_custom", chassis=chassis)
+        object.__setattr__(self, "driving_system", profile.to_dict())
+        object.__setattr__(self, "controller_profile", profile.chassis.controller_profile())
+
+    @property
+    def driving_profile(self):
+        return VehicleDrivingSystemProfile.from_dict(self.driving_system)
+
+    def with_driving_system(self, profile):
+        chassis = profile.chassis
+        config = replace(
+            self.config,
+            braking=replace(self.config.braking, abs_enabled=chassis.abs_enabled),
+            traction=replace(self.config.traction, tcs_enabled=chassis.tcs_enabled),
+            stability=replace(self.config.stability, esc_enabled=chassis.esc_enabled),
+        )
+        config_changed = config != self.config
+        return replace(self, config=config, driving_system=profile.to_dict(),
+                       controller_profile=chassis.controller_profile(),
+                       workshop_result=None if config_changed else self.workshop_result,
+                       scheme_id=None if config_changed else self.scheme_id)
+
     def with_electronics(self, config):
         """带回游戏实际开关；保留原工程配置的机械子步数。"""
-        updated = replace(self.config, braking=config.braking,
-                          traction=config.traction, stability=config.stability)
-        return replace(self, config=updated,
-                       workshop_result=self.workshop_result if updated == self.config else None,
-                       scheme_id=self.scheme_id if updated == self.config else None)
+        profile = self.driving_profile
+        return self.with_driving_system(replace(
+            profile, chassis=replace(profile.chassis, abs_enabled=config.braking.abs_enabled,
+                                     tcs_enabled=config.traction.tcs_enabled, esc_enabled=config.stability.esc_enabled)
+        ))
 
     def save(self, path=None):
         path = workspace_vehicle_path() if path is None else Path(path)
         validate_receipt(self.workshop_result, self.config)
-        profile = validate_controller_profile(self.controller_profile)
+        profile = self.driving_profile
         if self.scheme_id is not None and (not isinstance(self.scheme_id, str)
                 or re.fullmatch(r"[0-9a-f]{32}", self.scheme_id) is None):
             raise ValueError("车辆方案编号无效")
         document = {"schema": "coastal-workspace-vehicle-v1", "design_id": self.design_id,
                     "vehicle_config": asdict(self.config), "parameter_metadata": self.parameter_metadata,
                     "report_path": self.report_path, "workshop_result": self.workshop_result,
-                    "scheme_id": self.scheme_id}
-        if profile is not None:
-            document["controller_profile"] = profile
+                    "scheme_id": self.scheme_id, "driving_system": profile.to_dict(),
+                    "controller_profile": profile.chassis.controller_profile()}
         payload = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(payload+"\n", encoding="utf-8")
-        temporary.replace(path)
+        fd, name = mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
+                output.write(payload + "\n")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path=None):
@@ -100,5 +143,10 @@ class WorkspaceVehicle:
         if scheme_id is not None and (not isinstance(scheme_id, str)
                 or re.fullmatch(r"[0-9a-f]{32}", scheme_id) is None):
             raise ValueError("车辆方案编号无效")
-        profile = validate_controller_profile(document.get("controller_profile"))
-        return cls(design.id, config, metadata, report, receipt, scheme_id, profile)
+        driving_system = document.get("driving_system")
+        profile = (
+            validate_controller_profile(document.get("controller_profile"))
+            if driving_system is None
+            else VehicleDrivingSystemProfile.from_dict(driving_system).chassis.controller_profile()
+        )
+        return cls(design.id, config, metadata, report, receipt, scheme_id, profile, driving_system)

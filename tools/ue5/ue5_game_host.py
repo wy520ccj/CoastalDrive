@@ -24,8 +24,6 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
-
 
 def _resolve_src_dir() -> Path:
     here = Path(__file__).resolve().parent
@@ -47,31 +45,6 @@ loadPrcFileData("", "window-type none")
 loadPrcFileData("", "audio-library-name p3openal_audio")
 loadPrcFileData("", "notify-level warning")
 
-from ai.game_training import GameAITraining
-from ai.grand_prix import GrandPrixEntrant, GrandPrixSession, RivalDueller
-from ai.live_evolution import LiveEvolutionSession
-from ai.observation import extract_observation_from_raw, extract_observation_from_snapshot
-from ai.policy_runtime import (
-    DEFAULT_AI_WEIGHTS_REL,
-    AIController,
-    MLPPolicyRuntime,
-)
-from ai.rule_policy import RuleBaselinePolicy
-from ai.scenarios import (
-    CHALLENGE_BY_ID,
-    REWARD_PRESETS,
-    SCENARIO_BY_ID,
-    SURFACE_BY_ID,
-    TACTICAL_COMMANDS,
-    RewardConfig,
-    resolve_scenario_id,
-    scenario_catalog_payload,
-)
-from ai.xray import (
-    compute_neural_short_trajectory,
-    format_ai_xray_packet,
-    record_reference_ghost_lap,
-)
 from audio.music import SCENE_LABELS, STATIONS
 from career import PARTS
 from career_garage import (
@@ -91,6 +64,10 @@ from coastal_map import map_length as coastal_map_length
 from coastal_map import project as coastal_project
 from controls import AnalogController
 from driving_modes import DrivingMode
+from driving_systems.arbiter import validate_profile_compatibility
+from driving_systems.catalog import StrategyCatalog
+from driving_systems.profile import VehicleDrivingSystemProfile, apply_preset
+from driving_systems.runtime import DrivingSystemRuntime
 from dynamic_weather import (
     CHAPTERS as WEATHER_CHAPTERS,
 )
@@ -129,7 +106,7 @@ from impact_events import ImpactEvent
 from paths import user_data
 from race import GameMode
 from session import Phase, Session
-from settings import AudioSettingsStore, DrivingModeStore, GameSettingsStore
+from settings import AudioSettingsStore, GameSettingsStore
 from simulation import FIXED_DT
 from skins import SKINS
 from soundscape import Soundscape
@@ -156,6 +133,7 @@ from ue5_career import (
 from ue5_ghost import UE5GhostLap, UE5GhostRecorder, UE5GhostStore, compute_physics_version
 from ue5_telemetry import UE5TelemetryRecorder, live_telemetry_root
 from vehicle_designs import vehicle_design
+from vehicle_state import Control
 from vehicle_workspace import WorkspaceVehicle, workspace_vehicle_path
 
 
@@ -499,7 +477,6 @@ class UE5GameHost:
         self.career = CareerProgress(self.data_root / "career.json")
         self.distance_challenge = DistanceChallengeStore(self.data_root / "distance-challenge-best.json")
         self.ghost_store = UE5GhostStore(self.data_root / "ghosts")
-        self.mode_store = DrivingModeStore(self.data_root / "driving-mode.json")
         self.audio_store = AudioSettingsStore(self.data_root / "audio.json")
         self.settings_store = GameSettingsStore(self.data_root / "game-settings.json")
 
@@ -516,74 +493,18 @@ class UE5GameHost:
         self._telemetry_recorder: UE5TelemetryRecorder | None = None
         self._telemetry_recording = False
         self._last_telemetry_dir = ""
-        self._ai_enabled = False
-        self._ai_policy_name = "rule"
-        self._ai_controller: AIController | None = None
-        self._ai_label = ""
+        self.driving_catalog = StrategyCatalog(published_dir=self.data_root / "driving-systems")
         self._ai_assisted_run = False
-        self._ai_weights_path = self._resolve_ai_weights_path()
-        self.ai_training = GameAITraining(self.data_root / "ai-training", self._ai_weights_path)
-        self._training_view = self.ai_training.view()
-        self._last_training_check = 0.0
-        self._training_trial = False
-        self._trial_model: MLPPolicyRuntime | None = None
-        self._training_trial_result: dict | None = None
-        self._ai_xray_enabled = True
+        self._ai_xray_enabled = False
         self._ai_xray_was_visible = False
         self._adtraj_was_visible = False
-        self._aighost_was_visible = False
-        self._last_aighost_t = 0.0
-        self._last_xray_t = 0.0
-        self._last_xray_steer = 0.0
-        self._trial_scenario_id = "coastal-corridor"
-        self._trial_surface_id = "dry"
-        self._trial_driver_id = ""
-        self._trial_duration_s = 30.0
-        self._trial_reward_cfg = RewardConfig()
-        self._trial_start_s = 0.0
-        self._trial_prev_s = 0.0
-        self._trial_progress_m = 0.0
-        self._trial_start_sim_t = 0.0
-        self._trial_ghost_label = ""
-        self._trial_ghost_meta: dict | None = None
-        self._last_human_input_t = 0.0
-        self._active_trial_launch: dict | None = None
-        self._active_demo_launch: dict | None = None
-        self._demo_recording = False
-        self._dagger_capturing = False
-        self._dagger_ticks_left = 0
-        self._demo_obs_buf: list = []
-        self._demo_act_buf: list = []
-        self._demo_is_dagger = False
-        self._pending_demo_commits: list[tuple[list, list, bool, str, str, str]] = []
-        self._last_demo_state_sync_t = 0.0
-        # 3D 群车演化 / 赛道实时带教 / 6 车 AI 锦标赛 / 1v1 实体宿敌状态
-        self._live_evo: LiveEvolutionSession | None = None
-        self._grand_prix: GrandPrixSession | None = None
-        self._rival_dueller: RivalDueller | None = None
-        self._gp_result_recorded = False
-        self._ai_coach_cmd = 0
-        self._trial_style_preset = "balanced"
-        self._ai_live_ring: list[tuple] = []
-        self._ai_feedback_obs: list = []
-        self._ai_feedback_act: list = []
-        self._ai_feedback_w: list[float] = []
-        self._inplace_teaching = False
-        self._inplace_teach_obs: list = []
-        self._inplace_teach_act: list = []
-        self._inplace_ref_pts: list[tuple[float, float, float]] = []
-        self._aifleet_was_visible = False
-        self._aimark_was_visible = False
-        self._adref_was_visible = False
-        self._aievo_was_visible = False
-        self._airace_was_visible = False
-        self._aicoach_was_visible = False
-        self._last_arena_pkt_t = 0.0
-        self._arena_render_t = 0.0
-        self._last_training_major_key: tuple | None = None
-        self._last_training_elapsed_push_t = 0.0
+        self._last_drvsys_t = 0.0
+        self._keyboard_override = False
+        self._hard_override_pending = False
 
         self.session = self._create_menu_session()
+        self._human_controller = self.session.keyboard
+        self._bind_driving_runtime()
 
         self.audio_base: HeadlessAudioBase | None = None
         self.soundscape: Soundscape | None = None
@@ -634,678 +555,97 @@ class UE5GameHost:
             except OSError:
                 pass
 
-    @staticmethod
-    def _resolve_ai_weights_path() -> Path:
-        here = Path(__file__).resolve().parent
-        bundled = here / DEFAULT_AI_WEIGHTS_REL
-        if bundled.is_file():
-            return bundled
-        return here.parents[1] / DEFAULT_AI_WEIGHTS_REL
-
-    def _enable_ai(self, policy_name: str | None = None) -> bool:
-        if self.session.phase not in (Phase.DRIVING, Phase.COUNTDOWN):
-            self._emit_toast("请先发车进入驾驶后再开启 AI 驾驶")
-            return False
-        if self._demo_recording:
-            self._emit_toast("人工示范录制中，请亲自驾驶（按 Esc 暂停或返回工坊）")
-            return False
-        # 试跑途中手动接管后再按 T：无缝交还给当前正在试跑的 AI 车手
-        if self._training_trial and self._trial_model is not None and policy_name is None:
-            self._dagger_capturing = False
-            self._dagger_ticks_left = 0
-            self._install_ai("trained", self._trial_model, emit_toast=False)
-            self._emit_toast("已交还给当前 AI 车手驾驶（按 [F] 示范走线，[Space] 当场吸收）")
-            return True
-        previous = self._ai_policy_name if self._ai_policy_name != "trained" else "rule"
-        chosen = previous if policy_name is None else str(policy_name).strip().lower()
-        if chosen not in ("ppo", "rule"):
-            self._emit_toast("未知 AI 驾驶策略")
-            return False
-        sim = self.session.simulation
-        try:
-            if chosen == "rule":
-                policy = RuleBaselinePolicy(
-                    vehicle_config=sim.config,
-                    input_config=sim.input_config,
-                    allow_lane_changes=sim.track == "endless",
-                )
-            else:
-                policy = MLPPolicyRuntime.from_npz(self._ai_weights_path)
-        except (FileNotFoundError, ValueError, OSError):
-            self._ai_enabled = False
-            self._ai_label = ""
-            self._ai_controller = None
-            self.session.keyboard.clear()
-            self._analog_controller.clear()
-            self.session.controller = self.session.keyboard
-            self._emit_toast("AI 模型缺失或损坏，已保持人工驾驶")
-            return False
-
-        self._install_ai(chosen, policy)
-        return True
-
-    def _install_ai(self, chosen: str, policy: RuleBaselinePolicy | MLPPolicyRuntime, *, emit_toast: bool = True) -> None:
-        sim = self.session.simulation
-        self._ai_policy_name = chosen
-        self._ai_controller = AIController(
-            sim.road,
-            policy=policy,
-            policy_name=chosen,
-            sim=sim,
-            coach_command=self._ai_coach_cmd if chosen == "trained" else 0,
+    def _bind_driving_runtime(self, profile: VehicleDrivingSystemProfile | None = None) -> None:
+        self.driving = DrivingSystemRuntime(profile or self.vehicle.driving_profile, self.driving_catalog)
+        self.driving.bind(
+            self.session.simulation, vehicle_id=self.vehicle.design_id, map_id=self.active_map.id,
+            ai_allowed=self.run_mode != "career", native=self.session.physics_backend == "fast_cpp",
         )
-        self._ai_controller.reset()
-        self.session.keyboard.clear()
-        self._analog_controller.clear()
-        self.session.controller = self._ai_controller
-        self._ai_enabled = True
+        if self.session.phase == Phase.MENU:
+            self.driving.cancel()
+        else:
+            self.driving.takeover.step(self.session.last_control, Control(), 0.0)
+
+    def _apply_vehicle_settings(self) -> None:
+        profile = self.vehicle.driving_profile
+        self.session.set_driving_mode(DrivingMode(profile.handling_mode))
+        self.session.set_vehicle_config(self.vehicle.config)
+        self.session.set_controller_profile(self.vehicle.controller_profile)
+        self.session.set_abs_enabled(profile.chassis.abs_enabled)
+        self.session.set_tcs_enabled(profile.chassis.tcs_enabled)
+        self.session.set_esc_enabled(profile.chassis.esc_enabled)
+
+    def _save_driving_profile(self, profile: VehicleDrivingSystemProfile, *, validate: bool = True) -> None:
+        if profile.chassis.mode == "coord_abs_dyc" and self.session.physics_backend != "fast_cpp":
+            raise ValueError("协调 ABS-DYC 需要 C++20 游戏物理")
+        if validate:
+            self.driving_catalog.refresh()
+            result = validate_profile_compatibility(
+                profile, self.driving_catalog, vehicle_id=self.vehicle.design_id, map_id=self.active_map.id,
+            )
+            if not result.ok:
+                raise ValueError("；".join(result.errors))
+        previous = self.vehicle.driving_profile
+        vehicle = self.vehicle.with_driving_system(profile)
+        vehicle.save(self.garage_dir / f"{vehicle.design_id}.json")
+        vehicle.save(self.workspace_path)
+        self.vehicle = vehicle
+        physics_changed = profile.chassis != previous.chassis or profile.handling_mode != previous.handling_mode
+        if self.session.phase == Phase.MENU:
+            if physics_changed:
+                self._switch_menu_world(self.active_map)
+            else:
+                self._bind_driving_runtime()
+        elif (
+            self.driving.takeover.state in ("MANUAL", "SHADOW")
+            and profile.chassis == self.driving.profile.chassis
+            and profile.handling_mode == self.driving.profile.handling_mode
+        ):
+            self._bind_driving_runtime()
+        else:
+            self.status_notice = "已保存，下一场驾驶生效"
+        self._state_dirty = True
+
+    def _toggle_ai(self, *, shadow: bool = False) -> None:
+        if self.run_mode == "career":
+            self._emit_toast("生涯赛事仅支持人工驾驶")
+            return
+        if self.session.phase not in (Phase.COUNTDOWN, Phase.DRIVING):
+            self._emit_toast("请先发车进入驾驶")
+            return
+        prior = self.driving.takeover.state
+        accepted = self.driving.toggle_shadow() if shadow else self.driving.toggle_ai()
+        if not accepted:
+            self._emit_toast(self.driving.takeover.notice)
+        elif not shadow and self.driving.takeover.state == "BLENDING_TO_AI":
+            self._mark_ai_assisted()
+            self._play_cue("ai_engage")
+        elif not shadow and prior != "BLENDING_TO_MANUAL":
+            self._play_cue("ai_disengage")
+        self._state_dirty = True
+
+    def _mark_ai_assisted(self) -> None:
         self._ai_assisted_run = True
-        self._play_cue("ai_engage")
-        # 滨海计时圈在 Session.tick 内保存，必须在当局第一次启用 AI 时关闭写榜。
         if self.run_mode == "time_trial":
             self.session.race.record_scores = False
             self.session.ghost_recording = None
-        labels = {"ppo": "AI巡航 (PPO)", "rule": "AI巡航 (规则)", "trained": "训练策略试跑"}
-        self._ai_label = labels[chosen]
         if self._ghost_recorder is not None:
             self._ghost_recorder.invalidate()
-        if emit_toast:
-            self._emit_toast("已开启 AI 驾驶（转向或刹车随时接管）")
-        self._state_dirty = True
 
-    def _ai_training_context(self) -> tuple:
-        mode = self.mode_store.mode
-        config = mode.configured_vehicle(
-            self.mode_store.abs_enabled, self.mode_store.tcs_enabled, self.mode_store.esc_enabled,
-            base_config=self.vehicle.config,
-        )
-        return config, mode.input_config, self.vehicle.controller_profile
-
-    def _start_training_trial(self, cmd: dict | None = None) -> None:
-        if self.session.phase != Phase.MENU:
-            return
-        spec = self.ai_training.best_trial_spec(self._ai_training_context())
-        if spec is None:
-            self._training_trial_result = {"notice": "未找到可用的 AI 车手权重"}
+    def sample(self, snapshot, dt: float) -> Control:
+        human = self._human_controller.sample(snapshot, dt)
+        if self._hard_override_pending:
+            self._hard_override_pending = False
+            return self.driving.takeover.step(human, Control(), dt)
+        before = self.driving.takeover.state
+        control = self.driving.step(human, dt, keyboard_override=self._keyboard_override)
+        if self.driving.assist_active and not self._ai_assisted_run:
+            self._mark_ai_assisted()
+        if self.driving.takeover.state != before:
             self._state_dirty = True
-            return
-        cmd = cmd or {}
-        model = spec["model"]
-        ch_id = str(cmd.get("challenge_id") or "").strip()
-        ch = CHALLENGE_BY_ID.get(ch_id) if ch_id else None
-        sc_id = resolve_scenario_id(ch.scenario_id if ch is not None else (cmd.get("scenario_id") or spec["scenario_id"]))
-        sf_id = str(ch.surface_id if ch is not None else (cmd.get("surface_id") or spec["surface_id"])).strip()
-        if sf_id not in SURFACE_BY_ID:
-            sf_id = "dry"
-        sc = SCENARIO_BY_ID[sc_id]
-        surf = SURFACE_BY_ID[sf_id]
-        requested = cmd.get("traffic")
-        if requested is None:
-            requested = ch.traffic if ch is not None else spec["traffic"]
-        traffic = max(0, min(18, _command_int(requested))) if sc.supports_traffic else 0
-        t_scen = int(ch.traffic_scenario) if ch is not None else int(sc.traffic_scenario)
-        t_int = float(ch.traffic_intensity) if ch is not None else float(sc.traffic_intensity)
-        self.ai_training.save_studio_prefs({"scenario_id": sc.id, "surface_id": surf.id})
-        self.active_map = resolve_map_spec(sc.map_id)
-        self._trial_scenario_id = sc.id
-        self._trial_surface_id = surf.id
-        self._trial_driver_id = str(spec.get("driver_id", ""))
-        self._trial_duration_s = float(sc.trial_seconds)
-        self._trial_style_preset = str(cmd.get("reward_preset") or spec.get("reward_preset") or "balanced")
-        self._ai_coach_cmd = 0
-        self._inplace_teaching = False
-        self._inplace_teach_obs.clear()
-        self._inplace_teach_act.clear()
-        self._inplace_ref_pts.clear()
-        self._ai_live_ring.clear()
-        self._ai_feedback_obs.clear()
-        self._ai_feedback_act.clear()
-        self._ai_feedback_w.clear()
-        self._trial_reward_cfg = spec["reward_config"]
-        self._training_trial_result = None
-        run_mode = "endless" if self.active_map.is_endless else "free_drive"
-        self._active_trial_launch = {
-            "mode": run_mode, "training_traffic": traffic, "asphalt_mu": surf.asphalt_mu,
-            "wind": surf.wind, "traffic_scenario": t_scen, "traffic_intensity": t_int,
-        }
-        self._start_run(**self._active_trial_launch)
-        self._sync_ai_surface_weather(surf.id)
-        self._trial_model = model
-        ghost_label = "规则基线"
-        self._trial_ghost_meta = None
-        try:
-            ref_policy = RuleBaselinePolicy(
-                vehicle_config=self.session.vehicle_config,
-                input_config=self.session.driving_mode.input_config,
-                allow_lane_changes=bool(traffic > 0),
-            )
-            ghost_meta: dict = {}
-            self._active_ghost = record_reference_ghost_lap(
-                ref_policy,
-                map_id=self.active_map.id,
-                track=self.active_map.track,
-                road_shape=self.active_map.road_shape,
-                seed=self.active_map.seed,
-                traffic_count=traffic,
-                asphalt_mu=surf.asphalt_mu,
-                wind=surf.wind,
-                traffic_scenario=t_scen,
-                traffic_intensity=t_int,
-                vehicle_design_id=self.vehicle.design_id,
-                vehicle_config=self.session.vehicle_config,
-                input_config=self.session.driving_mode.input_config,
-                controller_profile=self.vehicle.controller_profile,
-                duration_s=self._trial_duration_s,
-                meta_out=ghost_meta,
-            )
-            self._trial_ghost_meta = ghost_meta if ghost_meta else None
-            self._trial_ghost_label = ghost_label
-        except (OSError, ValueError, RuntimeError):
-            self._active_ghost = None
-            self._trial_ghost_meta = None
-            self._trial_ghost_label = ""
-
-        self._install_ai("trained", model, emit_toast=False)
-        self._emit_toast(
-            f"{spec['driver_name']} Gen {spec['generation']} 赛道带教 · {sc.short_name}/{surf.name} · [1~4] 战术 · [G/B] 夸奖/纠错 · [F] 示范画线 · [Space] 当场学会"
-        )
-
-    def _close_arena_modes(self, *, commit_evo: bool = True) -> None:
-        """统一关闭 3D 群车演化、6 车锦标赛与 1v1 宿敌会话并清理 UE5 侧渲染实体。"""
-        if self._live_evo is not None:
-            evo = self._live_evo
-            self._live_evo = None
-            if commit_evo and evo._total_env_steps > 0:
-                try:
-                    res = self.ai_training.commit_live_evolution_result(
-                        driver_id=evo.driver_id,
-                        weights=evo.best_weights_dict(),
-                        scenario_id=evo.scenario.id,
-                        surface_id=evo.surface.id,
-                        style_preset=evo.style_preset,
-                        hidden_dim=evo.hidden_dim,
-                        added_steps=evo._total_env_steps,
-                        best_distance_m=evo.record_distance_m,
-                        best_speed_kmh=evo.best_speed_kmh,
-                        best_collisions=evo.best_collisions,
-                        best_overtakes=evo.best_overtakes,
-                        challenge_id=evo.challenge.id if evo.challenge is not None else "",
-                        challenge_cleared=evo.challenge_cleared,
-                        history_points=evo.history_points,
-                    )
-                    self._training_trial_result = {"notice": res["message"]}
-                except (OSError, ValueError):
-                    pass
-            evo.close()
-        if self._grand_prix is not None:
-            gp = self._grand_prix
-            self._grand_prix = None
-            if gp.finished and not self._gp_result_recorded:
-                self.ai_training.record_gp_standings(gp.standings())
-                self._gp_result_recorded = True
-            gp.close()
-        if self._rival_dueller is not None:
-            self._rival_dueller.close()
-            self._rival_dueller = None
-        self._inplace_teaching = False
-        self._inplace_teach_obs.clear()
-        self._inplace_teach_act.clear()
-        self._inplace_ref_pts.clear()
-        self._ai_coach_cmd = 0
-        self._arena_render_t = 0.0
-        self._send_clear_arena_packets()
-
-    def _send_clear_arena_packets(self) -> None:
-        if self._aifleet_was_visible and self._send_bytes(b"AIFLEET 0|\n"):
-            self._aifleet_was_visible = False
-        if self._aimark_was_visible and self._send_bytes(b"AIMARK 0|\n"):
-            self._aimark_was_visible = False
-        if self._adref_was_visible and self._send_bytes(b"ADREF 0|\n"):
-            self._adref_was_visible = False
-        if self._aievo_was_visible and self._send_bytes(b"AIEVO 0\n"):
-            self._aievo_was_visible = False
-        if self._airace_was_visible and self._send_bytes(b"AIRACE 0\n"):
-            self._airace_was_visible = False
-        if self._aicoach_was_visible and self._send_bytes(b"AICOACH 0\n"):
-            self._aicoach_was_visible = False
-
-    def _sync_ai_surface_weather(self, surface_id: str) -> None:
-        """同步 AI 学院湿滑/暴雨工况到视觉天时（返回菜单时自动恢复玩家原天时）。"""
-        if surface_id in ("wet", "storm"):
-            self._weather_event_override = True
-            self._weather_snapshot = self._weather_director.set_mode("locked", 3, instant=True)
-            self._weather_dirty = True
-            self._send_weather(force=True)
-        elif self._weather_event_override:
-            self._weather_event_override = False
-            self._weather_snapshot = self._weather_director.set_mode(
-                self.settings_store.weather_mode,
-                self.settings_store.weather_chapter,
-                instant=True,
-            )
-            self._weather_dirty = True
-            self._send_weather(force=True)
-
-    def _start_live_evolution(self, cmd: dict) -> None:
-        if self.session.phase != Phase.MENU:
-            return
-        self.ai_training.stop()
-        self._close_arena_modes(commit_evo=False)
-        view = self.ai_training.view()
-        challenge_id = str(cmd.get("challenge_id") or "").strip()
-        ch = CHALLENGE_BY_ID.get(challenge_id) if challenge_id else None
-        sc_id = resolve_scenario_id(ch.scenario_id if ch is not None else (cmd.get("scenario_id") or view.get("scenario_id")))
-        sf_id = str(ch.surface_id if ch is not None else (cmd.get("surface_id") or view.get("surface_id") or "dry")).strip()
-        if sf_id not in SURFACE_BY_ID:
-            sf_id = "dry"
-        sc = SCENARIO_BY_ID[sc_id]
-        style_preset = str(
-            cmd.get("style_preset")
-            or cmd.get("reward_preset")
-            or (ch.recommended_style if ch is not None else view.get("reward_preset") or "balanced")
-        )
-        if style_preset not in REWARD_PRESETS:
-            style_preset = "balanced"
-        init_mode = str(cmd.get("init_mode") or (ch.default_init_mode if ch is not None else "continue"))
-        traffic = ch.traffic if ch is not None else _command_int(cmd.get("traffic", view.get("traffic", sc.default_traffic)))
-        population = max(4, min(14, _command_int(cmd.get("population", 12))))
-        rec = self.ai_training.roster.active_record()
-        base_policy = None
-        if init_mode != "scratch":
-            try:
-                base_policy = self.ai_training.roster.load_policy(rec.driver_id)
-            except (OSError, ValueError):
-                base_policy = None
-        vcfg, icfg, ctrl_prof = self._ai_training_context()
-        self._live_evo = LiveEvolutionSession(
-            driver_id=rec.driver_id,
-            driver_name=rec.name,
-            base_policy=base_policy,
-            scenario_id=sc.id,
-            surface_id=sf_id,
-            traffic=traffic,
-            style_preset=style_preset,
-            init_mode=init_mode,
-            hidden_dim=int(view.get("hidden_dim", rec.hidden_dim)),
-            challenge_id=challenge_id,
-            population=population,
-            vehicle_config=vcfg,
-            input_config=icfg,
-            controller_profile=ctrl_prof,
-        )
-        self.active_map = resolve_map_spec(sc.map_id)
-        self.run_mode = "endless" if self.active_map.is_endless else "free_drive"
-        self.session.phase = Phase.DRIVING
-        self._sync_ai_surface_weather(sf_id)
-        self._training_trial = False
-        self._ai_enabled = False
-        self._training_trial_result = None
-        self._arena_render_t = 0.0
-        self._last_tick_t = time.perf_counter()
-        self._play_cue("confirm")
-        self._emit_toast(
-            f"3D 群车演化开始 · {population} 车同屏（[1/2/3] 切倍速 · [Space] 暂停 · [C] 视角 · [Esc] 收兵保存）"
-        )
-        self._state_dirty = True
-
-    def _start_ai_grand_prix(self, cmd: dict) -> None:
-        if self.session.phase != Phase.MENU:
-            return
-        self.ai_training.stop()
-        self._close_arena_modes(commit_evo=False)
-        sc_id = resolve_scenario_id(cmd.get("scenario_id") or "metro-interchange")
-        sf_id = str(cmd.get("surface_id") or "dry").strip()
-        if sf_id not in SURFACE_BY_ID:
-            sf_id = "dry"
-        sc = SCENARIO_BY_ID[sc_id]
-        vcfg, icfg, ctrl_prof = self._ai_training_context()
-        entrants: list[GrandPrixEntrant] = []
-        requested_ids = cmd.get("driver_ids")
-        summaries = self.ai_training.roster.list_summaries()
-        if isinstance(requested_ids, list) and requested_ids:
-            pick_ids = [str(x) for x in requested_ids][:6]
-        else:
-            pick_ids = [s["driver_id"] for s in summaries[:4]]
-        for idx, did in enumerate(pick_ids):
-            rec = self.ai_training.roster.get(did)
-            if rec is None:
-                continue
-            try:
-                pol = self.ai_training.roster.load_policy(did)
-            except (OSError, ValueError):
-                continue
-            entrants.append(
-                GrandPrixEntrant(
-                    entrant_id=f"drv-{idx}",
-                    driver_id=rec.driver_id,
-                    name=rec.name,
-                    policy=pol,
-                    style_preset=rec.reward_preset if rec.reward_preset in REWARD_PRESETS else "balanced",
-                    skin_idx=idx % 6,
-                    is_rule=False,
-                )
-            )
-        # 自动补齐内置高水平对手至 6 车（规则大师 + 极速刷圈手 + 穿插狂魔 + 稳健老将），单车手也能爽看 6 车大战
-        builtin_specs = [
-            ("规则大师", "balanced", True),
-            ("极速赤狐", "racer", False),
-            ("穿插幽影", "weaver", False),
-            ("稳健绅士", "cautious", False),
-            ("海岸基准", "balanced", False),
-        ]
-        fallback_policy = None
-        if self._ai_weights_path.is_file():
-            try:
-                fallback_policy = MLPPolicyRuntime.from_npz(self._ai_weights_path)
-            except (OSError, ValueError):
-                fallback_policy = None
-        for b_name, b_style, b_is_rule in builtin_specs:
-            if len(entrants) >= 6:
-                break
-            if b_is_rule or fallback_policy is None:
-                pol = RuleBaselinePolicy(
-                    vehicle_config=vcfg,
-                    input_config=icfg,
-                    allow_lane_changes=True,
-                )
-                is_r = True
-            else:
-                pol = fallback_policy
-                is_r = False
-            entrants.append(
-                GrandPrixEntrant(
-                    entrant_id=f"ai-{len(entrants)}",
-                    driver_id="",
-                    name=b_name,
-                    policy=pol,
-                    style_preset=b_style,
-                    skin_idx=len(entrants) % 6,
-                    is_rule=is_r,
-                )
-            )
-        self._grand_prix = GrandPrixSession(
-            entrants=entrants,
-            scenario_id=sc.id,
-            surface_id=sf_id,
-            traffic=0 if not sc.supports_traffic else 6,
-            vehicle_config=vcfg,
-            input_config=icfg,
-            controller_profile=ctrl_prof,
-        )
-        self._gp_result_recorded = False
-        self.active_map = resolve_map_spec(sc.map_id)
-        self.run_mode = "endless" if self.active_map.is_endless else "free_drive"
-        self.session.phase = Phase.DRIVING
-        self._sync_ai_surface_weather(sf_id)
-        self._training_trial = False
-        self._ai_enabled = False
-        self._last_tick_t = time.perf_counter()
-        self._play_cue("confirm")
-        self._emit_toast(
-            f"6 车 AI 锦标赛发车 · {sc.short_name}（[Tab] 切跟拍 · [C] 视角 · [1/2/3] 倍速 · [Esc] 返回）"
-        )
-        self._state_dirty = True
-
-    def _start_ai_rival_1v1(self, cmd: dict) -> None:
-        """1v1 真·同世界实体宿敌挑战：玩家驾驶主车，自训 AI 直接置入同一权威物理世界竞速。"""
-        if self.session.phase != Phase.MENU:
-            return
-        self.ai_training.stop()
-        self._close_arena_modes(commit_evo=False)
-        view = self.ai_training.view()
-        sc_id = resolve_scenario_id(cmd.get("scenario_id") or view.get("scenario_id") or "metro-interchange")
-        sf_id = str(cmd.get("surface_id") or "dry").strip()
-        if sf_id not in SURFACE_BY_ID:
-            sf_id = "dry"
-        sc = SCENARIO_BY_ID[sc_id]
-        surf = SURFACE_BY_ID[sf_id]
-        rec = self.ai_training.roster.active_record()
-        vcfg, icfg, _ = self._ai_training_context()
-        try:
-            pol = self.ai_training.roster.load_policy(rec.driver_id)
-        except (OSError, ValueError):
-            pol = RuleBaselinePolicy(vehicle_config=vcfg, input_config=icfg, allow_lane_changes=bool(sc.supports_traffic))
-        traffic = sc.default_traffic if sc.supports_traffic else 0
-        self.active_map = resolve_map_spec(sc.map_id)
-        run_mode = "endless" if self.active_map.is_endless else "free_drive"
-        self._start_run(
-            run_mode,
-            override_traffic=traffic,
-            asphalt_mu=surf.asphalt_mu,
-            wind=surf.wind,
-            traffic_scenario=sc.traffic_scenario,
-            traffic_intensity=sc.traffic_intensity,
-        )
-        self._sync_ai_surface_weather(sf_id)
-        self._rival_dueller = RivalDueller(
-            sim=self.session.simulation,
-            driver_id=rec.driver_id,
-            name=rec.name,
-            policy=pol,
-            scenario_id=sc.id,
-            surface_id=sf_id,
-        )
-        self._emit_toast(f"1v1 同世界宿敌对决！对手：{rec.name} (Gen {rec.generation}) · 共享车流、真实碰撞，全油门冲线吧！")
-        self._state_dirty = True
-
-    def _set_ai_coach_command(self, cmd_code: int) -> None:
-        code = max(0, min(4, int(cmd_code)))
-        self._ai_coach_cmd = code
-        if self._ai_controller is not None:
-            self._ai_controller.coach_command = code
-        label, desc = TACTICAL_COMMANDS.get(code, ("自主发挥", ""))
-        self._emit_toast(f"赛道指令：{label}（{desc}）")
-        self._play_cue("select")
-        self._state_dirty = True
-
-    def _record_live_feedback(self, kind: str) -> None:
-        if not self._training_trial or not self._ai_live_ring:
-            return
-        recent = self._ai_live_ring[-40:]  # 最近 2 秒 (20 Hz * 2s)
-        if kind == "praise":
-            for obs, act in recent:
-                self._ai_feedback_obs.append(obs)
-                self._ai_feedback_act.append(act)
-                self._ai_feedback_w.append(2.2)
-            self._emit_toast(f"已夸奖漂亮操作（+{len(recent)} 帧强化正样本 · 按 Space 可原地吸收）")
-        else:
-            # 纠错标记：对失误前 2 秒给予温和回正减速纠偏目标，并提示玩家按 F 亲自示范
-            for obs, act in recent:
-                corr_steer = float(act[0]) * 0.55
-                corr_accel = min(float(act[1]), -0.15)
-                self._ai_feedback_obs.append(obs)
-                self._ai_feedback_act.append([corr_steer, corr_accel])
-                self._ai_feedback_w.append(1.4)
-            self._emit_toast("已标记此处失误！按 [F] 亲自示范一遍，再按 [Space] 当场看 AI 复现")
-        self._play_cue("select")
-
-    def _start_inplace_teach(self) -> None:
-        """零切图原地示范：在当前 3D 赛道直接交由玩家驾驶并画出发光青色参考线。"""
-        if self.session.phase != Phase.DRIVING or not self._training_trial:
-            return
-        if self._inplace_teaching:
-            self._finish_inplace_teach()
-            return
-        self._inplace_teaching = True
-        self._inplace_teach_obs.clear()
-        self._inplace_teach_act.clear()
-        self._inplace_ref_pts.clear()
-        self._dagger_capturing = False
-        self._disable_ai(reason_toast="", capture_dagger=False)
-        self._emit_toast("进入原地亲自示范！车尾正在绘制青色教学走线，跑 5~10 秒后按 [Space] 让 AI 当场学会并复现")
-        self._play_cue("confirm")
-        self._state_dirty = True
-
-    def _finish_inplace_teach(self) -> None:
-        """零切图原地 1 秒拟合：吸收示范与赞/踩样本并立即交还 AI 复现走线。"""
-        if self.session.phase != Phase.DRIVING or not self._training_trial:
-            return
-        obs_all = list(self._inplace_teach_obs) + list(self._ai_feedback_obs)
-        act_all = list(self._inplace_teach_act) + list(self._ai_feedback_act)
-        w_all = [2.0] * len(self._inplace_teach_obs) + list(self._ai_feedback_w)
-        self._inplace_teaching = False
-        if len(obs_all) < 12:
-            self._emit_toast("示范帧数还不够（至少开 2 秒以上），请先按 [F] 亲自开一段再按 [Space]")
-            self._state_dirty = True
-            return
-        ok, new_model, msg = self.ai_training.quick_inplace_dagger_fit(
-            driver_id=self._trial_driver_id,
-            scenario_id=self._trial_scenario_id,
-            surface_id=self._trial_surface_id,
-            obs_batch=obs_all,
-            act_batch=act_all,
-            sample_weights=w_all,
-        )
-        self._inplace_teach_obs.clear()
-        self._inplace_teach_act.clear()
-        self._ai_feedback_obs.clear()
-        self._ai_feedback_act.clear()
-        self._ai_feedback_w.clear()
-        if ok and new_model is not None:
-            self._trial_model = new_model
-            self._install_ai("trained", new_model, emit_toast=False)
-            self._emit_toast(msg)
-            self._play_cue("confirm")
-        else:
-            self._emit_toast(msg)
-        self._state_dirty = True
-
-    def _send_ai_arena_packets(self, now: float) -> None:
-        """发送 AIFLEET / AIMARK / AIEVO / AIRACE / AICOACH / ADREF 实时数据包。"""
-        fleet_entries: list[dict] = []
-        if self._live_evo is not None:
-            fleet_entries = self._live_evo.fleet_entries()
-        elif self._grand_prix is not None:
-            fleet_entries = self._grand_prix.fleet_entries()
-        elif self._rival_dueller is not None and self.session.phase == Phase.DRIVING:
-            ent = self._rival_dueller.fleet_entry()
-            fleet_entries = [ent] if ent is not None else []
-
-        if fleet_entries:
-            rows = []
-            for e in fleet_entries[:16]:
-                lbl = str(e.get("label", "")).replace("|", "/").replace(";", " ").replace(",", " ")[:18]
-                rows.append(
-                    f"{int(e['slot_id'])},{e['wx']:.3f},{e['wy']:.3f},{e['wz']:.3f},"
-                    f"{e['heading']:.2f},{e['pitch']:.2f},{e['roll']:.2f},"
-                    f"{e['speed']:.2f},{e['steer']:.2f},{int(e['role'])},{int(e['skin_idx'])},{lbl}"
-                )
-            pkt = f"AIFLEET {len(rows)}|{';'.join(rows)}\n"
-            if self._send_bytes(pkt.encode("utf-8")):
-                self._aifleet_was_visible = True
-        elif self._aifleet_was_visible and self._send_bytes(b"AIFLEET 0|\n"):
-            self._aifleet_was_visible = False
-
-        if now - self._last_arena_pkt_t < 0.08:
-            return
-        self._last_arena_pkt_t = now
-
-        # 3D 光门标线 (AIMARK)
-        if self._live_evo is not None:
-            markers = self._live_evo.gate_markers()
-            if markers:
-                m_rows = []
-                for m in markers[:4]:
-                    mlbl = str(m["label"]).replace("|", "/").replace(";", " ").replace(",", " ")
-                    m_rows.append(
-                        f"{int(m['kind'])},{m['wx']:.3f},{m['wy']:.3f},{m['wz']:.3f},"
-                        f"{m['heading']:.2f},{m['dist_m']:.1f},{mlbl}"
-                    )
-                if self._send_bytes(f"AIMARK {len(m_rows)}|{';'.join(m_rows)}\n".encode()):
-                    self._aimark_was_visible = True
-            elif self._aimark_was_visible and self._send_bytes(b"AIMARK 0|\n"):
-                self._aimark_was_visible = False
-
-            evo_json = json.dumps(self._live_evo.hud_state(), ensure_ascii=False, separators=(",", ":"))
-            if self._send_bytes(f"AIEVO {evo_json}\n".encode()):
-                self._aievo_was_visible = True
-
-            # 为群车演化领跑车下发 3D 预测轨迹带
-            traj_mode, traj_pts = compute_neural_short_trajectory(
-                self._live_evo.leader_sim(),
-                self._live_evo.leader_action(),
-                vehicle_config=self.session.vehicle_config,
-                input_config=self.session.driving_mode.input_config,
-            )
-            pts_str = [f"{px:.3f},{py:.3f},{pz:.3f}" for px, py, pz in traj_pts]
-            if self._send_bytes(f"ADTRAJ {traj_mode} {len(pts_str)}|{';'.join(pts_str)}\n".encode("ascii")):
-                self._adtraj_was_visible = True
-        else:
-            if self._aimark_was_visible and self._send_bytes(b"AIMARK 0|\n"):
-                self._aimark_was_visible = False
-            if self._aievo_was_visible and self._send_bytes(b"AIEVO 0\n"):
-                self._aievo_was_visible = False
-
-        # 6 车锦标赛与 1v1 宿敌实时榜单 (AIRACE)
-        if self._grand_prix is not None:
-            gp_json = json.dumps(self._grand_prix.hud_state(), ensure_ascii=False, separators=(",", ":"))
-            if self._send_bytes(f"AIRACE {gp_json}\n".encode()):
-                self._airace_was_visible = True
-        elif self._rival_dueller is not None and self.session.phase == Phase.DRIVING:
-            p_kmh = abs(float(self.session.current.player.speed)) * 3.6
-            rv_json = json.dumps(self._rival_dueller.hud_state(p_kmh), ensure_ascii=False, separators=(",", ":"))
-            if self._send_bytes(f"AIRACE {rv_json}\n".encode()):
-                self._airace_was_visible = True
-        elif self._airace_was_visible and self._send_bytes(b"AIRACE 0\n"):
-            self._airace_was_visible = False
-
-        # 赛道实时带教状态条 (AICOACH) 与青色教学走线 (ADREF)
-        if self._training_trial and self.session.phase == Phase.DRIVING:
-            intent = ""
-            if self._inplace_teaching:
-                intent = f"正在绘制教学走线（已采 {len(self._inplace_teach_obs)} 帧）"
-            elif self._ai_enabled and self._ai_controller is not None:
-                intent = self._ai_controller.intent_label or self._ai_controller.status_label
-            else:
-                intent = "人工控车中 · 按 T 交还 AI"
-            safe_intent = intent.replace("|", "/").replace("\n", " ")[:48]
-            coach_pkt = (
-                f"AICOACH 1|{self._ai_coach_cmd}|{int(self._inplace_teaching)}|"
-                f"{len(self._inplace_teach_obs) + len(self._ai_feedback_obs)}|{safe_intent}\n"
-            )
-            if self._send_bytes(coach_pkt.encode("utf-8")):
-                self._aicoach_was_visible = True
-            if self._inplace_ref_pts:
-                # 均匀抽样最多 36 个点下发发光青色参考走线
-                pts = self._inplace_ref_pts
-                step = max(1, len(pts) // 36)
-                sampled = pts[::step][-36:]
-                ref_str = ";".join(f"{x:.3f},{y:.3f},{z:.3f}" for x, y, z in sampled)
-                if self._send_bytes(f"ADREF {len(sampled)}|{ref_str}\n".encode("ascii")):
-                    self._adref_was_visible = True
-            elif self._adref_was_visible and self._send_bytes(b"ADREF 0|\n"):
-                self._adref_was_visible = False
-        else:
-            if self._aicoach_was_visible and self._send_bytes(b"AICOACH 0\n"):
-                self._aicoach_was_visible = False
-            if self._adref_was_visible and self._send_bytes(b"ADREF 0|\n"):
-                self._adref_was_visible = False
-
-    def _disable_ai(
-        self, *, reason_toast: str = "", restore_analog: bool = False, capture_dagger: bool = True,
-    ) -> None:
-        was_enabled = self._ai_enabled
-        self._ai_enabled = False
-        self._ai_label = ""
-        if self._training_trial and was_enabled and capture_dagger:
-            # 试跑期间人工介入：自动开启 6 秒 DAgger 救车示范采集，录完自动入库且绝不踢回菜单
-            self._dagger_capturing = True
-            self._dagger_ticks_left = round(6.0 / FIXED_DT)
-            self._last_human_input_t = 0.0
-            self._demo_is_dagger = True
-            self._demo_obs_buf.clear()
-            self._demo_act_buf.clear()
-            reason_toast = "人工接管救车 · 自动录制纠错样本中（按 T 可随时交还 AI，按 Esc 暂停或返回工坊）"
-        if self._ai_controller is not None:
-            self._ai_controller.reset()
-        self.session.keyboard.clear()
-        self._analog_controller.clear()
-        self.session.controller = self._analog_controller if restore_analog else self.session.keyboard
-        if reason_toast and was_enabled:
-            self._emit_toast(reason_toast)
-        if was_enabled:
-            self._play_cue("ai_disengage")
-        self._state_dirty = True
+            if self.driving.takeover.notice and self.driving.takeover.state in ("MANUAL", "FAILSAFE"):
+                self._emit_toast(self.driving.takeover.notice)
+        return control
 
     @staticmethod
     def _resolve_initial_selection(
@@ -1337,20 +677,24 @@ class UE5GameHost:
         return chosen_map, chosen_event, chosen_mode
 
     def _create_menu_session(self) -> Session:
+        profile = self.vehicle.driving_profile
         session = Session(
             self.active_map.seed,
             track=self.active_map.track,
             road_shape=self.active_map.road_shape,
-            driving_mode=self.mode_store.mode,
-            abs_enabled=self.mode_store.abs_enabled,
-            tcs_enabled=self.mode_store.tcs_enabled,
-            esc_enabled=self.mode_store.esc_enabled,
+            driving_mode=DrivingMode(profile.handling_mode),
+            abs_enabled=profile.chassis.abs_enabled,
+            tcs_enabled=profile.chassis.tcs_enabled,
+            esc_enabled=profile.chassis.esc_enabled,
             vehicle_config=self.vehicle.config,
             physics_workers=0,
             independent_clock=False,
             physics_backend=self.physics_backend,
             controller_profile=self.vehicle.controller_profile,
         )
+        if profile.chassis.mode == "coord_abs_dyc" and session.physics_backend != "fast_cpp":
+            session.close()
+            raise ValueError("协调 ABS-DYC 需要 C++20 游戏物理")
         session.traffic_density = self.traffic_density
         session.phase = Phase.MENU
         return session
@@ -1358,9 +702,12 @@ class UE5GameHost:
     def _switch_menu_world(self, map_spec: UE5MapSpec) -> None:
         """在菜单态同步物理世界到目标地图，供车库展台与后续起步使用。"""
         self.active_map = map_spec
-        self.session.keyboard.clear()
+        session = self._create_menu_session()
         self.session.close()
-        self.session = self._create_menu_session()
+        self.session = session
+        self._human_controller = session.keyboard
+        self._keyboard_override = False
+        self._bind_driving_runtime()
         self.result_summary = None
         self._result_recorded = False
         self._accum = 0.0
@@ -1404,12 +751,9 @@ class UE5GameHost:
         return 8.0
 
     def _load_initial_vehicle(self) -> WorkspaceVehicle:
-        try:
-            loaded = WorkspaceVehicle.load(self.workspace_path)
-            if loaded is not None:
-                return loaded
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        loaded = WorkspaceVehicle.load(self.workspace_path)
+        if loaded is not None:
+            return loaded
         design = vehicle_design("gr86-2022-premium-6mt")
         return WorkspaceVehicle(design.id, design.config)
 
@@ -1500,6 +844,7 @@ class UE5GameHost:
         ]
 
     def _build_state_payload(self) -> dict:
+        profile = self.vehicle.driving_profile
         rec = self.career.course_record(self.event)
         best_stars = 0 if rec is None else int(rec["stars"])
         best_seconds = None if rec is None else round(float(rec["seconds"]), 2)
@@ -1708,10 +1053,10 @@ class UE5GameHost:
             "setup_groups": self._setup_groups,
             "setup_fields": setup_fields,
             "settings": {
-                "driving_mode": self.mode_store.mode.value,
-                "abs": self.mode_store.abs_enabled,
-                "tcs": self.mode_store.tcs_enabled,
-                "esc": self.mode_store.esc_enabled,
+                "driving_mode": profile.handling_mode,
+                "abs": profile.chassis.abs_enabled,
+                "tcs": profile.chassis.tcs_enabled,
+                "esc": profile.chassis.esc_enabled,
                 "use_mph": self.settings_store.speed_unit == "mph",
                 "body_half_width_m": self.session.vehicle_config.collision_half_width,
                 "body_half_length_m": self.session.vehicle_config.collision_half_length,
@@ -1735,34 +1080,13 @@ class UE5GameHost:
                 self._telemetry_recorder.frames if self._telemetry_recorder is not None else 0
             ),
             "last_telemetry_dir": self._last_telemetry_dir,
-            "ai_enabled": bool(self._ai_enabled),
-            "ai_policy": self._ai_policy_name,
-            "ai_label": (
-                self._ai_controller.status_label
-                if self._ai_enabled and self._ai_controller is not None
-                else self._ai_label
-            ),
-            "ai_assisted_run": bool(self._ai_assisted_run),
-            "ai_xray_enabled": bool(self._ai_xray_enabled),
-            "ai_demo_recording": bool(self._demo_recording),
-            "ai_dagger_capturing": bool(self._dagger_capturing),
-            "ai_demo_frames": len(self._demo_obs_buf),
-            "ai_ghost_label": self._trial_ghost_label if self._training_trial else "",
-            "ai_scenarios": scenario_catalog_payload(),
-            "ai_training": self.ai_training.view(),
-            "ai_training_trial": self._training_trial,
-            "ai_training_result": self._training_trial_result,
-            "ai_arena_mode": (
-                "live_evo"
-                if self._live_evo is not None
-                else (
-                    "grand_prix"
-                    if self._grand_prix is not None
-                    else ("rival_1v1" if self._rival_dueller is not None else "normal")
-                )
-            ),
-            "ai_coach_cmd": int(self._ai_coach_cmd),
-            "ai_inplace_teaching": bool(self._inplace_teaching),
+            "ai_enabled": self.driving.takeover.ai_enabled,
+            "ai_xray_enabled": self._ai_xray_enabled,
+            "ai_label": self.driving.ai_label,
+            "ai_assisted_run": self._ai_assisted_run,
+            "driving_system": self.vehicle.driving_system,
+            "driving_status": self.driving.status(),
+            "driving_catalog": self.driving_catalog.to_dict(),
         }
 
     def _send_state(self) -> None:
@@ -1791,16 +1115,7 @@ class UE5GameHost:
 
     def _send_snapshot(self, impact_peak: float = 0.0) -> None:
         now = time.perf_counter()
-        arena_paint_override: tuple[float, float, float] | None = None
-        if self._live_evo is not None and self.session.phase != Phase.MENU:
-            snap = self._live_evo.leader_snapshot()
-            arena_paint_override = (0.96, 0.72, 0.12)  # 群车演化领跑冠军：耀金实体涂装
-        elif self._grand_prix is not None and self.session.phase != Phase.MENU:
-            snap = self._grand_prix.focused_snapshot()
-            f_skin = self._grand_prix.focused_slot().entrant.skin_idx % len(SKINS)
-            arena_paint_override = SKINS[f_skin].color
-        else:
-            snap = self.session.current
+        snap = self.session.current
         p = snap.player
         if self.session.phase == Phase.MENU:
             # 菜单/车库展台固定停放在当前地图起点平整路面，避免上局撞击后歪斜停在护栏旁
@@ -1819,22 +1134,11 @@ class UE5GameHost:
             else:
                 wz = float(p.position[2]) - float(self.session.vehicle_config.center_of_mass_height)
             vel = p.velocity
-            arena_mult = (
-                float(self._live_evo.speed_multiplier)
-                if self._live_evo is not None
-                else (float(self._grand_prix.speed_multiplier) if self._grand_prix is not None else 1.0)
-            )
-            vx, vy, vz = float(vel[0]) * arena_mult, float(vel[1]) * arena_mult, float(vel[2]) * arena_mult
+            vx, vy, vz = map(float, vel)
             heading, pitch, roll = float(p.heading), float(p.pitch), float(p.roll)
             speed_kph, gear, rpm = abs(float(p.speed)) * 3.6, int(p.gear), float(p.rpm)
             hw = self.session.highway.snapshot
-            if self._live_evo is not None:
-                progress = max(0.0, float(self._live_evo.leader_slot().distance_m))
-                elapsed = max(0.0, float(self._live_evo._gen_sim_time))
-            elif self._grand_prix is not None:
-                progress = max(0.0, float(self._grand_prix.focused_slot().distance_m))
-                elapsed = max(0.0, float(self._grand_prix.elapsed_s))
-            elif self.run_mode == "career" and hw.career is not None:
+            if self.run_mode == "career" and hw.career is not None:
                 progress = max(0.0, float(hw.career.position))
                 elapsed = max(0.0, float(hw.career.elapsed))
             elif self.run_mode in ("endless", "distance_challenge") and self.session.simulation.track == "endless":
@@ -1863,15 +1167,7 @@ class UE5GameHost:
                 )
                 elapsed = max(0.0, float(hw.elapsed))
 
-        if self._live_evo is not None:
-            goal = float(self._live_evo.target_distance_m)
-            gold_s = 0.0
-            silver_s = 0.0
-        elif self._grand_prix is not None:
-            goal = float(self._grand_prix.race_distance_m)
-            gold_s = 0.0
-            silver_s = 0.0
-        elif self.run_mode == "career":
+        if self.run_mode == "career":
             goal = float(self.event.distance)
             gold_s = float(self.event.gold)
             silver_s = float(self.event.silver)
@@ -1901,14 +1197,11 @@ class UE5GameHost:
             | (16 if self.session.esc_enabled else 0)
             | (32 if esc_active else 0)
         )
-        r, g, b = arena_paint_override if arena_paint_override is not None else SKINS[self.paint_index].color
+        r, g, b = SKINS[self.paint_index].color
         steer_val = float(p.steering)
         signed_speed_mps = 0.0 if self.session.phase == Phase.MENU else float(p.speed)
         front_steer_deg = 0.0 if self.session.phase == Phase.MENU else steer_val
-        if (self._live_evo is not None or self._grand_prix is not None) and phase_code != 0:
-            sim_t = float(self._arena_render_t)
-        else:
-            sim_t = float(self._sim_tick_count) * FIXED_DT
+        sim_t = float(self._sim_tick_count) * FIXED_DT
         if phase_code == 0:
             self._impact_intensity = 0.0
         else:
@@ -1962,8 +1255,7 @@ class UE5GameHost:
         self._send_bytes(msg.encode("ascii"))
         self._send_traffic(override_snap=snap, now=now)
         self._send_ghost()
-        self._send_ai_xray(now)
-        self._send_ai_arena_packets(now)
+        self._send_driving_status(now)
         self._send_weather(force=False, now=now)
         self._last_snap_t = now
 
@@ -2002,31 +1294,19 @@ class UE5GameHost:
         driving = self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING)
         station_m = 0.0
         if driving:
-            if self._live_evo is not None:
-                station_m = float(self._live_evo.leader_slot().distance_m)
-            elif self._grand_prix is not None:
-                station_m = float(self._grand_prix.focused_slot().distance_m)
+            sim = self.session.simulation
+            raw = getattr(sim, "_raw", None)
+            if raw is not None:
+                station_m = float(raw.road_s)
             else:
-                sim = self.session.simulation
-                raw = getattr(sim, "_raw", None)
-                if raw is not None:
-                    station_m = float(raw.road_s)
-                else:
-                    p = self.session.current.player
-                    wx = float(p.position[0])
-                    wy = float(p.position[1]) + float(self.session.current.origin_y)
-                    station_m = self._project_progress(wx, wy, float(p.position[2]))
+                p = self.session.current.player
+                wx = float(p.position[0])
+                wy = float(p.position[1]) + float(self.session.current.origin_y)
+                station_m = self._project_progress(wx, wy, float(p.position[2]))
         snap = self._weather_director.update(dt, station_m=station_m, driving=driving)
         self._weather_snapshot = snap
         self._weather_dirty = True
-        in_ai_surface_mode = (
-            self._training_trial
-            or self._demo_recording
-            or self._live_evo is not None
-            or self._grand_prix is not None
-            or self._rival_dueller is not None
-        )
-        if driving and not in_ai_surface_mode:
+        if driving:
             self._apply_weather_surface_friction(snap.asphalt_mu)
         return snap
 
@@ -2069,6 +1349,12 @@ class UE5GameHost:
         if self._telemetry_recorder is not None and self._stop_and_export_telemetry() is None:
             return
         design = vehicle_design(self.vehicle.design_id)
+        from game_fast_backend import FastGameSimulation
+
+        simulation = self.session.simulation
+        road_seed = self.session.seed
+        if isinstance(simulation, FastGameSimulation) and simulation.road_seed is not None:
+            road_seed = simulation.road_seed
         self._telemetry_recorder = UE5TelemetryRecorder(
             vehicle_design_id=self.vehicle.design_id,
             vehicle_name=design.name,
@@ -2077,6 +1363,7 @@ class UE5GameHost:
             run_mode=self.run_mode,
             control_source=control_source,
             controller_profile=self.vehicle.controller_profile,
+            road={"track": simulation.track, "shape": simulation.road_shape, "seed": road_seed},
         )
         self._telemetry_recording = True
         if emit_toast:
@@ -2120,8 +1407,6 @@ class UE5GameHost:
         return self.event.id if self.run_mode == "career" else ""
 
     def _current_ghost_time(self) -> float:
-        if self._training_trial:
-            return max(0.0, float(self.session.current.time) - self._trial_start_sim_t)
         if self.active_map.track == "coastal" and self.run_mode == "time_trial":
             return float(self.session.race.snapshot.elapsed)
         hw = self.session.highway.snapshot
@@ -2169,114 +1454,27 @@ class UE5GameHost:
         if self._ghost_was_visible and self._send_bytes(b"GHOST 0\n"):
             self._ghost_was_visible = False
 
-    def _send_ai_xray(self, now: float) -> None:
-        # 1) 试跑期间以 20 Hz 同步下发对比幽灵实时差值包（不受 Y 键透视开关影响）
-        if self.session.phase == Phase.DRIVING and self._training_trial and self._trial_ghost_meta is not None:
-            if now - self._last_aighost_t >= 0.05:
-                self._last_aighost_t = now
-                sim_t = self._current_ghost_time()
-                meta = self._trial_ghost_meta
-                g_times = meta["progress_times"]
-                g_vals = meta["progress_vals"]
-                ghost_m = float(np.interp(sim_t, g_times, g_vals)) if g_times else 0.0
-                ego_m = float(self._trial_progress_m)
-                delta_m = ego_m - ghost_m
-                ended_flag = 0
-                if sim_t >= float(meta["ended_s"]):
-                    ended_flag = 2 if meta["ended_reason"] == "collision" else 1
-                safe_lbl = (self._trial_ghost_label or "幽灵对手").replace("|", "/").replace("\n", " ")
-                g_pkt = (
-                    f"AIGHOST 1 {delta_m:.1f} {ended_flag} {float(meta['ended_distance_m']):.1f} "
-                    f"{len(self._demo_obs_buf)} {safe_lbl}\n"
-                )
-                if self._send_bytes(g_pkt.encode("utf-8")):
-                    self._aighost_was_visible = True
-        elif self._aighost_was_visible and self._send_bytes(b"AIGHOST 0\n"):
-            self._aighost_was_visible = False
-
-        active = (
-            self.session.phase == Phase.DRIVING
-            and self._ai_xray_enabled
-            and (self._ai_enabled or self._demo_recording or self._dagger_capturing)
-        )
-        if active:
-            if now - self._last_xray_t < 0.05:
-                return
-            self._last_xray_t = now
-            sim = self.session.simulation
-            mu = float(getattr(sim, "asphalt_mu", 1.0)) if hasattr(sim, "_raw") else 1.0
-            if self._ai_enabled and self._ai_controller is not None:
-                # 严格绑定 AIController 同一 20 Hz 决策帧的观测与动作，杜绝时间错位
-                if self._ai_controller.last_obs is not None:
-                    obs = self._ai_controller.last_obs
-                elif hasattr(sim, "_raw"):
-                    obs = extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu)
-                else:
-                    obs = extract_observation_from_snapshot(self.session.current, sim.road, asphalt_mu=mu)
-                action = self._ai_controller.last_action
-                steer_delta = float(self._ai_controller.last_steer_delta)
-                label = self._ai_controller.status_label
-            else:
-                if hasattr(sim, "_raw"):
-                    obs = extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu)
-                else:
-                    obs = extract_observation_from_snapshot(self.session.current, sim.road, asphalt_mu=mu)
-                ctrl = self.session.last_control
-                action = [float(ctrl.steering), float(ctrl.throttle) - float(ctrl.brake)]
-                steer_delta = float(action[0]) - self._last_xray_steer
-                label = "DAgger 救车采集" if self._dagger_capturing else "人工示范录制"
-            sc = SCENARIO_BY_ID.get(self._trial_scenario_id)
-            sc_name = sc.short_name if sc is not None else self.active_map.name
-            pkt = format_ai_xray_packet(
-                obs,
-                action,
-                label,
-                sc_name,
-                self._trial_reward_cfg,
-                mu,
-                dagger_frames=len(self._demo_obs_buf),
-                demo_recording=(self._demo_recording or self._dagger_capturing),
-                has_traffic=bool(self.session.current.traffic),
-                steer_delta=steer_delta,
-            )
-            self._last_xray_steer = float(action[0])
-            if self._send_bytes(pkt.encode("utf-8")):
-                self._ai_xray_was_visible = True
-            # 同步下发 3D 预测路径带：规则策略按目标车道画平滑线，神经网络策略由实时转向/油门运动学前瞻积分
-            if self._ai_enabled:
-                if self._ai_controller is not None and isinstance(self._ai_controller.policy, RuleBaselinePolicy):
-                    snap = self.session.current
-                    if hasattr(sim, "_raw"):
-                        s0 = float(sim._raw.road_s)
-                        d0 = float(sim._raw.road_lateral)
-                    else:
-                        s0, d0 = sim.road.project((float(snap.player.position[0]), float(snap.player.position[1])))
-                    spd = max(4.0, abs(float(snap.player.speed)))
-                    t_lat = self._ai_controller.policy._target_lat
-                    target_d = float(t_lat) if t_lat is not None else d0
-                    act_accel = float(action[1]) if len(action) >= 2 else 0.0
-                    traj_mode = 2 if act_accel < -0.45 else (1 if abs(target_d - d0) > 1.35 else 0)
-                    pts_str: list[str] = []
-                    for k in range(1, 13):
-                        u = k / 12.0
-                        smooth = u * u * (3.0 - 2.0 * u)
-                        sk = s0 + spd * (k * 0.16)
-                        dk = d0 + (target_d - d0) * smooth
-                        pt = sim.road.sample_lateral(sk, dk) if hasattr(sim.road, "sample_lateral") else sim.road.curve.sample(sk, dk)
-                        pts_str.append(f"{float(pt.x):.3f},{float(pt.y):.3f},{float(pt.z):.3f}")
-                else:
-                    traj_mode, traj_pts = compute_neural_short_trajectory(
-                        sim,
-                        action,
-                        vehicle_config=self.session.vehicle_config,
-                        input_config=self.session.driving_mode.input_config,
-                    )
-                    pts_str = [f"{px:.3f},{py:.3f},{pz:.3f}" for px, py, pz in traj_pts]
-                if self._send_bytes(f"ADTRAJ {traj_mode} {len(pts_str)}|{';'.join(pts_str)}\n".encode("ascii")):
-                    self._adtraj_was_visible = True
-            elif self._adtraj_was_visible and self._send_bytes(b"ADTRAJ 0 0|\n"):
-                self._adtraj_was_visible = False
+    def _send_driving_status(self, now: float) -> None:
+        if now - self._last_drvsys_t < 0.05:
             return
+        self._last_drvsys_t = now
+        status = self.driving.status()
+        self._send_bytes((
+            f"DRVSYS {status['control_state']} {status['blend_alpha']:.4f} "
+            f"{status['shadow_steer']:.4f} {status['shadow_throttle']:.4f} {status['shadow_brake']:.4f} "
+            f"{int(status['ai_ready'])} {int(status['ai_allowed'])}\n"
+        ).encode("ascii"))
+
+        if self._ai_xray_enabled and self.session.phase == Phase.DRIVING:
+            packet = self.driving.build_xray_packet(self.active_map.name)
+            if packet != "AIXRAY 0\n" and self._send_bytes(packet.encode("utf-8")):
+                self._ai_xray_was_visible = True
+            mode, points = self.driving.build_traj_points()
+            if points:
+                coords = ";".join(f"{x:.3f},{y:.3f},{z:.3f}" for x, y, z in points)
+                if self._send_bytes(f"ADTRAJ {mode} {len(points)}|{coords}\n".encode("ascii")):
+                    self._adtraj_was_visible = True
+                return
         if self._ai_xray_was_visible and self._send_bytes(b"AIXRAY 0\n"):
             self._ai_xray_was_visible = False
         if self._adtraj_was_visible and self._send_bytes(b"ADTRAJ 0 0|\n"):
@@ -2333,32 +1531,10 @@ class UE5GameHost:
         self,
         mode: str,
         *,
-        training_traffic: int | None = None,
         asphalt_mu: float = 1.0,
         wind: tuple[float, float, float] = (0.0, 0.0, 0.0),
-        traffic_scenario: int = 0,
-        traffic_intensity: float = 0.0,
         override_traffic: int | None = None,
-        demo_recording: bool = False,
     ) -> None:
-        self.ai_training.stop()
-        self._close_arena_modes(commit_evo=False)
-        self._training_trial = training_traffic is not None
-        self._demo_recording = demo_recording
-        self._dagger_capturing = False
-        self._dagger_ticks_left = 0
-        self._demo_is_dagger = False
-        self._demo_obs_buf.clear()
-        self._demo_act_buf.clear()
-        if not self._training_trial:
-            self._active_trial_launch = None
-            self._trial_model = None
-            self._trial_ghost_meta = None
-            self._trial_ghost_label = ""
-        if not demo_recording:
-            self._active_demo_launch = None
-        eff_override_traffic = training_traffic if training_traffic is not None else override_traffic
-        eff_traffic_span = 540.0 if (self._training_trial or demo_recording) else None
         continue_recording = self._telemetry_recording
         if continue_recording:
             self._stop_and_export_telemetry()
@@ -2378,12 +1554,7 @@ class UE5GameHost:
         self._last_collisions = 0
         self.status_notice = ""
         self.session.phase = Phase.MENU
-        self.session.set_driving_mode(self.mode_store.mode)
-        self.session.set_vehicle_config(self.vehicle.config)
-        self.session.set_controller_profile(self.vehicle.controller_profile)
-        self.session.set_abs_enabled(self.mode_store.abs_enabled)
-        self.session.set_tcs_enabled(self.mode_store.tcs_enabled)
-        self.session.set_esc_enabled(self.mode_store.esc_enabled)
+        self._apply_vehicle_settings()
         self.session.traffic_density = self.traffic_density
         self._run_traffic_density = self.traffic_density
 
@@ -2425,12 +1596,9 @@ class UE5GameHost:
                 countdown=False,
                 mode=GameMode.FREE_DRIVE,
                 track="endless",
-                traffic_count=eff_override_traffic,
-                traffic_span=eff_traffic_span,
+                traffic_count=override_traffic,
                 asphalt_mu=asphalt_mu,
                 wind=wind,
-                traffic_scenario=traffic_scenario,
-                traffic_intensity=traffic_intensity,
             )
             if self._weather_event_override:
                 self._weather_event_override = False
@@ -2459,35 +1627,24 @@ class UE5GameHost:
                 countdown=False,
                 mode=GameMode.FREE_DRIVE,
                 track=self.active_map.track,
-                traffic_count=default_free_traffic if eff_override_traffic is None else eff_override_traffic,
-                traffic_span=eff_traffic_span,
+                traffic_count=default_free_traffic if override_traffic is None else override_traffic,
                 asphalt_mu=asphalt_mu,
                 wind=wind,
-                traffic_scenario=traffic_scenario,
-                traffic_intensity=traffic_intensity,
             )
             if self._weather_event_override:
                 self._weather_event_override = False
                 self._weather_director.set_mode(self.settings_store.weather_mode, self.settings_store.weather_chapter, instant=True)
 
-        if self._training_trial:
-            self._trial_start_sim_t = float(self.session.current.time)
-            self._trial_start_s = (
-                float(self.session.simulation._raw.road_s)
-                if hasattr(self.session.simulation, "_raw")
-                else 0.0
-            )
-            self._trial_prev_s = self._trial_start_s
-            self._trial_progress_m = 0.0
         self._accum = 0.0
         self._sim_tick_count = 0
         self._impact_intensity = 0.0
-        self._ai_enabled = False
         self._ai_assisted_run = False
-        self._ai_label = ""
-        self._ai_controller = None
         self._analog_controller.clear()
-        self.session.controller = self.session.keyboard
+        self._human_controller = self.session.keyboard
+        self._keyboard_override = False
+        self._bind_driving_runtime()
+        self.session.controller = self
+        self._hard_override_pending = False
         if self.run_mode in ("career", "time_trial"):
             ev_id = self._current_ghost_event_id()
             gkey = self.ghost_store.ghost_key(self.active_map.id, self.run_mode, ev_id)
@@ -2504,12 +1661,10 @@ class UE5GameHost:
             self._ghost_recorder = None
         self._last_tick_t = time.perf_counter()
         self.last_ctrl_time = self._last_tick_t
-        self._last_xray_steer = 0.0
         self._last_weather_mu = -1.0
         if self._is_dynamic_weather_map():
             self._weather_snapshot = self._weather_director.snapshot
-            if not self._training_trial:
-                self._apply_weather_surface_friction(self._weather_snapshot.asphalt_mu)
+            self._apply_weather_surface_friction(self._weather_snapshot.asphalt_mu)
         self._last_gate_passed = 0
         if continue_recording and self._telemetry_recorder is None:
             self._start_telemetry_recording(emit_toast=False)
@@ -2518,25 +1673,12 @@ class UE5GameHost:
             self.soundscape.play_ignition()
         self._state_dirty = True
 
-    def _restart_run(self, *, wrapped: bool = False) -> None:
-        if self._training_trial and self._active_trial_launch is not None and self._trial_model is not None:
-            ghost = self._active_ghost
-            ghost_meta = self._trial_ghost_meta
-            ghost_label = self._trial_ghost_label
-            self._start_run(**self._active_trial_launch)
-            self._active_ghost = ghost
-            self._trial_ghost_meta = ghost_meta
-            self._trial_ghost_label = ghost_label
-            self._install_ai("trained", self._trial_model)
-        elif self._demo_recording and self._active_demo_launch is not None:
-            self._start_run(**self._active_demo_launch)
-            if not wrapped:
-                self._emit_toast("已重开人工示范（未保存的旧片段已清除，请重新示范）")
-        else:
-            self._start_run(self.run_mode)
+    def _restart_run(self) -> None:
+        self._start_run(self.run_mode)
 
     def _pause(self) -> None:
         self._analog_controller.clear()
+        self._keyboard_override = False
         self.session.pause()
         self._accum = 0.0
         self._play_cue("select")
@@ -2570,33 +1712,10 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _return_to_menu(self) -> None:
-        self._close_arena_modes(commit_evo=True)
-        trial_dist_m = 0.0
-        if self._training_trial:
-            if self._trial_progress_m > 0.0:
-                trial_dist_m = float(self._trial_progress_m)
-            elif self.active_map.is_endless:
-                trial_dist_m = float(self.session.highway.snapshot.distance)
-            elif hasattr(self.session.simulation, "_raw"):
-                trial_dist_m = max(0.0, float(self.session.simulation._raw.road_s) - self._trial_start_s)
-        trial_cols = int(self.session.current.collisions)
-        if self._training_trial and self._training_trial_result is None:
-            self._training_trial_result = {"notice": f"带教试跑结束 · {trial_dist_m:.0f} m · 碰撞 {trial_cols} 次"}
-        self._training_trial = False
-        self._trial_model = None
-        self._trial_ghost_meta = None
-        self._trial_ghost_label = ""
-        self._active_trial_launch = None
-        self._active_demo_launch = None
-        self._demo_recording = False
-        self._dagger_capturing = False
-        self._dagger_ticks_left = 0
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
-        self._ai_enabled = False
+        self.driving.cancel()
         self._ai_assisted_run = False
-        self._ai_label = ""
-        self._ai_controller = None
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
@@ -2604,6 +1723,8 @@ class UE5GameHost:
         self._ghost_recorder = None
         self._accum = 0.0
         self.session.phase = Phase.MENU
+        self._apply_vehicle_settings()
+        self._bind_driving_runtime()
         self.session.highway = HighwayRun()
         if self._weather_event_override:
             self._weather_event_override = False
@@ -2658,9 +1779,7 @@ class UE5GameHost:
         ai_assisted = bool(self._ai_assisted_run)
         if self._telemetry_recording:
             self._stop_and_export_telemetry(emit_toast=False)
-        self._ai_enabled = False
-        self._ai_label = ""
-        self._ai_controller = None
+        self.driving.cancel()
         self.session.keyboard.clear()
         self._analog_controller.clear()
         self.session.controller = self.session.keyboard
@@ -2842,94 +1961,34 @@ class UE5GameHost:
             elif op == "recover":
                 if self.session.phase == Phase.DRIVING:
                     self._recover()
-            elif op == "save_ai_prefs":
-                self.ai_training.save_studio_prefs(cmd)
-                self._state_dirty = True
-            elif op == "trial_ai_training":
-                self._start_training_trial(cmd)
-            elif op == "select_ai_driver":
-                did = str(cmd.get("driver_id", "")).strip()
-                if self.ai_training.select_driver(did):
-                    self._training_trial_result = {"notice": self.ai_training.view().get("notice", "")}
-                self._state_dirty = True
-            elif op == "clone_ai_driver":
-                name = cmd.get("name")
-                rec = self.ai_training.clone_driver(str(name) if name else None)
-                if rec is not None:
-                    self._training_trial_result = {"notice": f"已创建车手分支：{rec['name']}"}
-                else:
-                    self._training_trial_result = {"notice": "车手名册已满（最多 12 位），无法新建分支"}
-                self._state_dirty = True
-            elif op == "delete_ai_driver":
-                did = str(cmd.get("driver_id", "")).strip()
-                if self.ai_training.delete_driver(did):
-                    self._training_trial_result = {"notice": "已移除指定 AI 车手"}
-                else:
-                    self._training_trial_result = {"notice": "至少需保留 1 名车手"}
-                self._state_dirty = True
-            elif op == "rename_ai_driver":
-                did = str(cmd.get("driver_id") or "").strip() or None
-                new_name = str(cmd.get("name") or "").strip()
-                if new_name and self.ai_training.rename_driver(new_name, did):
-                    self._training_trial_result = {"notice": self.ai_training.view().get("notice", "")}
+            elif op == "set_driving_system":
+                profile = VehicleDrivingSystemProfile.from_dict(cmd["driving_system"])
+                self._save_driving_profile(profile)
+            elif op == "apply_driving_preset":
+                profile = apply_preset(cmd["preset"], self.vehicle.driving_profile)
+                self._save_driving_profile(profile)
+            elif op == "refresh_driving_catalog":
+                self.driving_catalog.refresh()
+                previous = self.driving
+                self._bind_driving_runtime(previous.profile)
+                if previous.takeover.ai_enabled or previous.takeover.state == "SHADOW":
+                    if not self.driving.ai_ready:
+                        self.driving.takeover = previous.takeover
+                        if previous.takeover.ai_enabled:
+                            self.driving.fail_next_tick(self.driving.blocked_reason)
+                        else:
+                            self.driving.cancel(self.driving.blocked_reason)
+                        self._emit_toast(self.driving.blocked_reason)
+                    elif previous.takeover.state == "SHADOW":
+                        self.driving.takeover.request_shadow()
+                    else:
+                        self.driving.takeover = previous.takeover
                 self._state_dirty = True
             elif op == "toggle_ai_xray":
                 self._ai_xray_enabled = not self._ai_xray_enabled
-                self._emit_toast("AI 感知透视：开启" if self._ai_xray_enabled else "AI 感知透视：关闭")
-            elif op == "start_live_evolution":
-                self._start_live_evolution(cmd)
-            elif op == "stop_live_evolution":
-                self._return_to_menu()
-            elif op == "start_ai_challenge":
-                ch_id = str(cmd.get("challenge_id") or "").strip()
-                mode = str(cmd.get("mode") or "evo").strip().lower()
-                if mode == "teach":
-                    ch = CHALLENGE_BY_ID.get(ch_id)
-                    trial_cmd = dict(cmd)
-                    if ch is not None:
-                        trial_cmd.setdefault("scenario_id", ch.scenario_id)
-                        trial_cmd.setdefault("surface_id", ch.surface_id)
-                        trial_cmd.setdefault("traffic", ch.traffic)
-                        trial_cmd.setdefault("reward_preset", ch.recommended_style)
-                    self._start_training_trial(trial_cmd)
-                else:
-                    self._start_live_evolution({**cmd, "challenge_id": ch_id})
-            elif op == "set_evo_speed":
-                mult = float(cmd.get("multiplier", 2.0))
-                if self._live_evo is not None:
-                    actual = self._live_evo.set_speed_multiplier(mult)
-                    self._emit_toast(f"演化倍速：{actual:.0f}x")
-                elif self._grand_prix is not None:
-                    self._grand_prix.speed_multiplier = 1.0 if mult <= 1.25 else (2.0 if mult <= 3.0 else 4.0)
-                    self._emit_toast(f"比赛倍速：{self._grand_prix.speed_multiplier:.0f}x")
                 self._state_dirty = True
-            elif op == "toggle_evo_pause":
-                if self._live_evo is not None:
-                    paused = self._live_evo.toggle_pause()
-                    self._emit_toast("3D 演化已暂停" if paused else "3D 演化继续")
-                elif self._grand_prix is not None:
-                    self._grand_prix.paused = not self._grand_prix.paused
-                    self._emit_toast("锦标赛已暂停" if self._grand_prix.paused else "锦标赛继续")
-                self._state_dirty = True
-            elif op == "set_ai_coach_cmd":
-                self._set_ai_coach_command(_command_int(cmd.get("cmd", 0)))
-            elif op == "ai_live_feedback":
-                self._record_live_feedback(str(cmd.get("kind") or "praise"))
-            elif op == "start_inplace_teach":
-                self._start_inplace_teach()
-            elif op == "finish_inplace_teach":
-                self._finish_inplace_teach()
-            elif op == "start_ai_grand_prix":
-                self._start_ai_grand_prix(cmd)
-            elif op == "stop_ai_grand_prix":
-                self._return_to_menu()
-            elif op == "gp_cycle_focus":
-                if self._grand_prix is not None:
-                    lbl = self._grand_prix.cycle_focus()
-                    self._emit_toast(f"导播切换：{lbl}")
-                    self._state_dirty = True
-            elif op == "start_ai_rival_1v1":
-                self._start_ai_rival_1v1(cmd)
+            elif op == "toggle_ai_shadow":
+                self._toggle_ai(shadow=True)
             elif op == "cycle_weather":
                 if (
                     self.run_mode == "career"
@@ -2972,7 +2031,7 @@ class UE5GameHost:
                 self.settings_store.weather_mode = self._weather_director.mode
                 self.settings_store.weather_chapter = int(w_snap.chapter_index)
                 self.settings_store.save()
-                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING) and not self._training_trial:
+                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
                     self._apply_weather_surface_friction(w_snap.asphalt_mu)
                 self._send_weather()
                 self._state_dirty = True
@@ -2992,24 +2051,13 @@ class UE5GameHost:
                 self._weather_snapshot = w_snap
                 self.settings_store.weather_chapter = int(w_snap.chapter_index)
                 self.settings_store.save()
-                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING) and not self._training_trial:
+                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
                     self._apply_weather_surface_friction(w_snap.asphalt_mu)
                 self._send_weather()
                 if bool(cmd.get("toast", False)):
                     self._emit_toast(f"天时章节：{w_snap.label}")
             elif op == "toggle_ai":
-                if self._ai_enabled:
-                    self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
-                else:
-                    req_policy = cmd.get("policy")
-                    self._enable_ai(str(req_policy) if req_policy else None)
-            elif op == "set_ai":
-                want = bool(cmd.get("enabled", False))
-                req_policy = cmd.get("policy")
-                if want:
-                    self._enable_ai(str(req_policy) if req_policy else None)
-                else:
-                    self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
+                self._toggle_ai()
             elif op == "toggle_telemetry":
                 if self._telemetry_recorder is not None:
                     self._stop_and_export_telemetry(emit_toast=True)
@@ -3037,9 +2085,8 @@ class UE5GameHost:
                             self.status_notice = "请先在试验台保存工程车"
                         else:
                             paint_index = saved_paint(self.garage_dir, reloaded.design_id)
-                            self.session.set_vehicle_config(reloaded.config)
-                            self.session.set_controller_profile(reloaded.controller_profile)
                             self.vehicle = reloaded
+                            self._switch_menu_world(self.active_map)
                             self.paint_index = paint_index
                             self.status_notice = f"已重载工程车 · {self._controller_mode_label()}"
                             self._send_snapshot()
@@ -3060,12 +2107,13 @@ class UE5GameHost:
                 return
             elif op == "select_car":
                 design_id = str(cmd.get("design_id", ""))
+                if self.session.phase != Phase.MENU:
+                    raise ValueError("请先返回车库，再切换车辆")
                 if design_id in CAR_BY_DESIGN and design_id != self.vehicle.design_id:
                     candidate = saved_vehicle(self.vehicle, design_id, self.garage_dir)
                     self.vehicle = select_vehicle(self.vehicle, candidate, self.garage_dir, self.workspace_path)
                     self.paint_index = saved_paint(self.garage_dir, self.vehicle.design_id)
-                    if self.session.phase == Phase.MENU:
-                        self.session.set_vehicle_config(self.vehicle.config)
+                    self._switch_menu_world(self.active_map)
                     self.status_notice = f"已切换车辆：{CAR_BY_DESIGN[design_id].name}"
                     self._play_cue("car_rev")
                     self._state_dirty = True
@@ -3141,7 +2189,9 @@ class UE5GameHost:
             elif op == "reset_factory":
                 base_cfg = vehicle_design(self.vehicle.design_id).config
                 if self.vehicle.config != base_cfg:
-                    self.vehicle = WorkspaceVehicle(self.vehicle.design_id, base_cfg)
+                    self.vehicle = WorkspaceVehicle(self.vehicle.design_id, base_cfg).with_driving_system(
+                        self.vehicle.driving_profile
+                    )
                     self.vehicle.save(self.workspace_path)
                     if self.session.phase == Phase.MENU:
                         self.session.set_vehicle_config(self.vehicle.config)
@@ -3172,50 +2222,21 @@ class UE5GameHost:
                     self._play_cue("select")
                     self._state_dirty = True
             elif op == "set_driving_mode":
-                mode_str = str(cmd.get("mode", "game"))
-                new_mode = DrivingMode.SIMULATION if mode_str == "simulation" else DrivingMode.GAME
-                saved = self.mode_store.save(
-                    new_mode,
-                    abs_enabled=self.mode_store.abs_enabled,
-                    tcs_enabled=self.mode_store.tcs_enabled,
-                    esc_enabled=self.mode_store.esc_enabled,
-                )
-                if not saved:
-                    self.status_notice = self.mode_store.notice
-                elif self.session.phase == Phase.MENU:
-                    self.session.set_driving_mode(new_mode)
-                    self.status_notice = "已切换至困难模拟" if new_mode == DrivingMode.SIMULATION else "已切换至游戏驾驶"
-                else:
-                    self.status_notice = "已保存，下一场驾驶生效"
+                profile = replace(self.vehicle.driving_profile, handling_mode=cmd["mode"], preset_name="lab_custom")
+                self._save_driving_profile(profile, validate=False)
                 self._play_cue("select")
-                self._state_dirty = True
-            elif op == "toggle_assist":
-                which = str(cmd.get("assist", ""))
-                abs_en = self.mode_store.abs_enabled
-                tcs_en = self.mode_store.tcs_enabled
-                esc_en = self.mode_store.esc_enabled
-                if which == "abs":
-                    abs_en = not abs_en
-                elif which == "tcs":
-                    tcs_en = not tcs_en
-                elif which == "esc":
-                    esc_en = not esc_en
-                saved = self.mode_store.save(
-                    self.mode_store.mode,
-                    abs_enabled=abs_en,
-                    tcs_enabled=tcs_en,
-                    esc_enabled=esc_en,
-                )
-                if not saved:
-                    self.status_notice = self.mode_store.notice
-                elif self.session.phase == Phase.MENU:
-                    self.session.set_abs_enabled(abs_en)
-                    self.session.set_tcs_enabled(tcs_en)
-                    self.session.set_esc_enabled(esc_en)
-                else:
-                    self.status_notice = "已保存，下一场驾驶生效"
+            elif op in ("toggle_assist", "set_abs", "set_tcs", "set_esc"):
+                which = cmd.get("assist") if op == "toggle_assist" else op.removeprefix("set_")
+                if which not in ("abs", "tcs", "esc"):
+                    raise InvalidCommandValue
+                profile = self.vehicle.driving_profile
+                field = f"{which}_enabled"
+                enabled = not getattr(profile.chassis, field) if op == "toggle_assist" else cmd["enabled"]
+                if type(enabled) is not bool:
+                    raise InvalidCommandValue
+                chassis = replace(profile.chassis, **{field: enabled})
+                self._save_driving_profile(replace(profile, chassis=chassis, preset_name="lab_custom"), validate=False)
                 self._play_cue("select")
-                self._state_dirty = True
             elif op == "toggle_unit":
                 self.settings_store.speed_unit = "mph" if self.settings_store.speed_unit == "kmh" else "kmh"
                 self.settings_store.save()
@@ -3265,7 +2286,7 @@ class UE5GameHost:
                 self._next_track(step)
             elif op == "set_music_context":
                 ctx = str(cmd.get("context", "home"))
-                if ctx not in SCENE_LABELS:
+                if ctx not in ("home", "garage", "briefing"):
                     raise InvalidCommandValue
                 self.music_context = ctx
                 if isinstance(self.soundscape, Soundscape):
@@ -3280,10 +2301,8 @@ class UE5GameHost:
                 return
         except InvalidCommandValue:
             self.status_notice = "参数数值无效，未保存"
-        except (OSError, ValueError) as exc:
-            print(f"[UE5GameHost] command '{op}' failed: {exc}", file=sys.stderr, flush=True)
-            self.status_notice = "当前操作未能保存，请稍后重试"
-            self._state_dirty = True
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self._emit_toast(f"操作失败：{exc}")
         self._send_state()
 
     def _audio_radio_payload(self) -> dict[str, str]:
@@ -3377,40 +2396,6 @@ class UE5GameHost:
             elif action_flag == 3 and self.session.phase == Phase.DRIVING:
                 self._recover()
                 return True
-            elif action_flag in (10, 11, 12, 13) and self.session.phase == Phase.DRIVING:
-                idx = action_flag - 9  # 1, 2, 3, 4
-                if self._live_evo is not None and idx <= 3:
-                    actual = self._live_evo.set_speed_multiplier((1.0, 2.0, 4.0)[idx - 1])
-                    self._emit_toast(f"演化倍速：{actual:.0f}x")
-                elif self._grand_prix is not None and idx <= 3:
-                    self._grand_prix.speed_multiplier = (1.0, 2.0, 4.0)[idx - 1]
-                    self._emit_toast(f"比赛倍速：{self._grand_prix.speed_multiplier:.0f}x")
-                elif self._training_trial:
-                    self._set_ai_coach_command(idx)
-                return False
-            elif action_flag == 14 and self._training_trial and self.session.phase == Phase.DRIVING:
-                self._record_live_feedback("praise")
-                return False
-            elif action_flag == 15 and self._training_trial and self.session.phase == Phase.DRIVING:
-                self._record_live_feedback("critique")
-                return False
-            elif action_flag == 16 and self.session.phase == Phase.DRIVING:
-                if self._live_evo is not None:
-                    paused = self._live_evo.toggle_pause()
-                    self._emit_toast("3D 演化已暂停" if paused else "3D 演化继续")
-                elif self._grand_prix is not None:
-                    self._grand_prix.paused = not self._grand_prix.paused
-                    self._emit_toast("锦标赛已暂停" if self._grand_prix.paused else "锦标赛继续")
-                elif self._training_trial:
-                    self._start_inplace_teach()
-                return False
-            elif action_flag == 17 and self._grand_prix is not None and self.session.phase == Phase.DRIVING:
-                lbl = self._grand_prix.cycle_focus()
-                self._emit_toast(f"导播切换：{lbl}")
-                return False
-            elif action_flag == 18 and self._training_trial and self.session.phase == Phase.DRIVING:
-                self._finish_inplace_teach()
-                return False
         return False
 
     def _apply_control(self, keys_mask: int, action_flag: int, action_seq: int) -> None:
@@ -3426,15 +2411,10 @@ class UE5GameHost:
             return
 
         if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
-            if self._ai_enabled:
-                # 人工按下转向 (A=4, D=8) 或刹车 (S=2) 时 1 帧内立即强制接管
-                if keys_mask & 14:
-                    self._disable_ai(reason_toast="人工已接管驾驶", restore_analog=False)
-                else:
-                    return
-            if self.session.controller is not self.session.keyboard:
+            if self._human_controller is not self.session.keyboard:
+                self.session.keyboard.direction = self._analog_controller.direction
                 self._analog_controller.clear()
-                self.session.controller = self.session.keyboard
+                self._human_controller = self.session.keyboard
             kb = self.session.keyboard
             for bit, key in KEY_BITS:
                 if keys_mask & bit:
@@ -3445,6 +2425,7 @@ class UE5GameHost:
                 kb.direction = -1
             if keys_mask & 32:
                 kb.direction = 1
+            self._override_ai(keys_mask)
 
     def _apply_analog_control(
         self,
@@ -3467,19 +2448,22 @@ class UE5GameHost:
             return
 
         if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
-            if self._ai_enabled:
-                # 人工大幅转向 (> 0.25) 或踩刹车 (> 0.20) 时 1 帧内立即强制接管并清空旧 AI 油门
-                if abs(steer) > 0.25 or brake > 0.20 or (keys_mask & 14):
-                    self._disable_ai(reason_toast="人工已接管驾驶", restore_analog=True)
-                else:
-                    return
-            if self.session.controller is not self._analog_controller:
+            if self._human_controller is not self._analog_controller:
                 direction = self.session.keyboard.direction
                 self.session.keyboard.clear()
                 self._analog_controller.direction = direction
-                self.session.controller = self._analog_controller
+                self._human_controller = self._analog_controller
             direction_override = -1 if (keys_mask & 16) else (1 if (keys_mask & 32) else None)
             self._analog_controller.set_analog(throttle, brake, steer, direction=direction_override)
+            self._override_ai(keys_mask, self._analog_controller.sample(self.session.current, 0.0))
+
+    def _override_ai(self, keys_mask: int, human: Control | None = None) -> None:
+        self._keyboard_override = bool(keys_mask & 14)
+        if self.driving.takeover.hard_override(human or Control(), keyboard_override=self._keyboard_override):
+            self.driving.cancel("人工已接管驾驶")
+            self._hard_override_pending = True
+            self._play_cue("ai_disengage")
+            self._emit_toast(self.driving.takeover.notice)
 
     def _poll_packets(self) -> None:
         while True:
@@ -3535,11 +2519,12 @@ class UE5GameHost:
 
     def _step_driving_ticks(self, dt: float) -> tuple[int, float, tuple[ImpactEvent, ...]]:
         if time.perf_counter() - self.last_ctrl_time >= CONTROL_TIMEOUT_S:
-            if self._ai_enabled:
-                self._disable_ai(reason_toast="控制连接中断，已退出 AI 驾驶", capture_dagger=False)
+            if self.driving.takeover.ai_enabled:
+                self.driving.cancel("控制连接中断，已退出 AI 驾驶")
+                self._emit_toast(self.driving.takeover.notice)
             self.session.keyboard.clear()
-            analog = self._analog_controller
-            analog.set_analog(0., 0., 0.)
+            self._analog_controller.set_analog(0., 0., 0.)
+            self._keyboard_override = False
         self._accum += dt
         if self._accum > FIXED_DT * 6.0:
             self._accum = FIXED_DT * 4.0
@@ -3549,14 +2534,6 @@ class UE5GameHost:
         epoch = self.session.current.contact_epoch
         while self._accum >= FIXED_DT and steps < 4:
             before_tick = self.session.current.tick
-            pre_obs = None
-            if (self._demo_recording or self._dagger_capturing) and (self._sim_tick_count + 1) % 6 == 0:
-                sim = self.session.simulation
-                pre_obs = (
-                    extract_observation_from_raw(sim._raw, sim.road)
-                    if hasattr(sim, "_raw")
-                    else extract_observation_from_snapshot(self.session.current, sim.road)
-                )
             self.session.tick()
             snap = self.session.current
             if snap.contact_epoch != epoch:
@@ -3566,21 +2543,18 @@ class UE5GameHost:
             if snap.tick > before_tick:
                 impacts.extend(snap.impacts)
                 self._record_ghost_step()
-                if self._training_trial:
-                    sim = self.session.simulation
-                    if hasattr(sim, "_raw"):
-                        cur_s = float(sim._raw.road_s)
-                        if self.active_map.track == "coastal":
-                            delta_s = float(sim.road.delta(cur_s, self._trial_prev_s))
-                        else:
-                            delta_s = cur_s - self._trial_prev_s
-                        self._trial_prev_s = cur_s
-                        self._trial_progress_m = max(0.0, self._trial_progress_m + delta_s)
                 if self._telemetry_recording and self._telemetry_recorder is not None:
                     self._telemetry_recorder.append(
                         snap,
                         getattr(self.session.simulation, "last_vehicle_command", None),
-                        control_source=f"ai_{self._ai_policy_name}" if self._ai_enabled else None,
+                        policy_control=self.session.last_control,
+                        asphalt_mu=(self.session.simulation.asphalt_mu
+                                    if self.session.physics_backend == "fast_cpp" else None),
+                        control_source=(
+                            f"ai_{self.driving.profile.driver_policy_id}" if self.driving.takeover.ai_enabled
+                            else f"assist_{self.driving.profile.assist_mode}" if self.driving.assist_active
+                            else None
+                        ),
                     )
             if "player_reset" in snap.events:
                 self._impact_intensity = impact_peak = 0.0
@@ -3591,54 +2565,6 @@ class UE5GameHost:
             self._sim_tick_count += 1
             self._accum -= FIXED_DT
             steps += 1
-            if pre_obs is not None and snap.tick > before_tick:
-                ctrl = self.session.last_control
-                human_input = abs(ctrl.steering) > 1e-3 or ctrl.throttle > 1e-3 or ctrl.brake > 1e-3
-                now_t = time.perf_counter()
-                if human_input:
-                    self._last_human_input_t = now_t
-                # 救车期间区分「主动松油滑行（1.2 秒内仍有手操且车速 > 3 m/s）」与「松手空转」，减少有效过弯帧误删
-                active_coasting = (
-                    abs(float(snap.player.speed)) > 3.0
-                    and (now_t - self._last_human_input_t) <= 1.2
-                )
-                if int(ctrl.direction) >= 0 and (not self._dagger_capturing or human_input or active_coasting):
-                    self._demo_obs_buf.append(pre_obs)
-                    self._demo_act_buf.append([float(ctrl.steering), float(ctrl.throttle) - float(ctrl.brake)])
-                    if not self._ai_xray_enabled and (now_t - self._last_demo_state_sync_t) >= 0.25:
-                        self._last_demo_state_sync_t = now_t
-                        self._state_dirty = True
-            if self._dagger_capturing:
-                self._dagger_ticks_left -= 1
-                if self._dagger_ticks_left <= 0:
-                    self._dagger_capturing = False
-                    self._state_dirty = True
-            # 20 Hz 采集实时赞/踩环形缓冲与零切图原地示范走线
-            if self._training_trial and self.session.phase == Phase.DRIVING and (self._sim_tick_count % 6 == 0):
-                sim = self.session.simulation
-                mu_live = float(getattr(sim, "asphalt_mu", 1.0)) if hasattr(sim, "_raw") else 1.0
-                live_obs = (
-                    extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu_live)
-                    if hasattr(sim, "_raw")
-                    else extract_observation_from_snapshot(snap, sim.road, asphalt_mu=mu_live)
-                )
-                if self._ai_enabled and self._ai_controller is not None:
-                    self._ai_live_ring.append((live_obs.copy(), [float(self._ai_controller.last_action[0]), float(self._ai_controller.last_action[1])]))
-                    if len(self._ai_live_ring) > 80:
-                        self._ai_live_ring = self._ai_live_ring[-80:]
-                elif self._inplace_teaching:
-                    ctrl = self.session.last_control
-                    if int(ctrl.direction) >= 0 and abs(float(snap.player.speed)) > 1.5:
-                        self._inplace_teach_obs.append(live_obs.copy())
-                        self._inplace_teach_act.append([float(ctrl.steering), float(ctrl.throttle) - float(ctrl.brake)])
-                        px = float(snap.player.position[0])
-                        py = float(snap.player.position[1]) + float(snap.origin_y)
-                        pz = float(snap.player.position[2]) - float(self.session.vehicle_config.center_of_mass_height) + 0.25
-                        self._inplace_ref_pts.append((px, py, pz))
-                        if len(self._inplace_ref_pts) > 240:
-                            self._inplace_ref_pts = self._inplace_ref_pts[-240:]
-            if self._rival_dueller is not None and self.session.phase == Phase.DRIVING:
-                self._rival_dueller.step_with_player(FIXED_DT)
             if self.session.phase == Phase.RESULTS:
                 self._handle_run_finished()
                 break
@@ -3647,10 +2573,6 @@ class UE5GameHost:
             return 0, 0.0, ()
         if self.session.current.collisions != self._last_collisions:
             self._last_collisions = int(self.session.current.collisions)
-            if self._training_trial and self._last_collisions > 0:
-                self._emit_toast(
-                    f"试跑发生碰撞（第 {self._last_collisions} 次）— 可按 A/D/S 救车示范，按 R 复位，按 Esc 暂停或返回工坊"
-                )
             self._state_dirty = True
         diag = self.session.current.solver_diagnostics
         if diag.fail_count < self._last_solver_fail_count:
@@ -3681,7 +2603,7 @@ class UE5GameHost:
             wy = float(p.position[1]) + float(self.session.current.origin_y)
             s_now = self._project_progress(wx, wy, float(p.position[2]))
             if s_now >= self.active_map.wrap_max or s_now <= self.active_map.wrap_min:
-                self._restart_run(wrapped=True)
+                self._restart_run()
                 self.status_notice = f"已驶完{self.active_map.name}全段，已回到起点继续巡游"
                 self._state_dirty = True
                 return steps, 0.0, ()
@@ -3701,13 +2623,6 @@ class UE5GameHost:
                 if not self.running:
                     break
                 now = time.perf_counter()
-                if now - self._last_training_check >= 0.25:
-                    self._last_training_check = now
-                    training_view = self.ai_training.view()
-                    if training_view != self._training_view:
-                        self._training_view = training_view
-                        self._state_dirty = True
-
                 if now - self._last_parent_check_t >= 1.0:
                     self._last_parent_check_t = now
                     if self.parent_pid > 0 and not _is_parent_alive(self.parent_pid):
@@ -3721,19 +2636,7 @@ class UE5GameHost:
                 self._last_tick_t = now
                 stepped, impact_peak, impacts = 0, 0.0, ()
                 in_active_drive = self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING)
-                if self._live_evo is not None and self.session.phase == Phase.DRIVING:
-                    stepped = self._live_evo.step_realtime(dt)
-                    if stepped > 0:
-                        self._arena_render_t += (stepped * (2.0 * FIXED_DT)) / max(1.0, self._live_evo.speed_multiplier)
-                elif self._grand_prix is not None and self.session.phase == Phase.DRIVING:
-                    stepped = self._grand_prix.step_realtime(dt)
-                    if stepped > 0:
-                        self._arena_render_t += (stepped * (2.0 * FIXED_DT)) / max(1.0, self._grand_prix.speed_multiplier)
-                    if self._grand_prix.finished and not self._gp_result_recorded:
-                        self.ai_training.record_gp_standings(self._grand_prix.standings())
-                        self._gp_result_recorded = True
-                        self._state_dirty = True
-                elif in_active_drive:
+                if in_active_drive:
                     stepped, impact_peak, impacts = self._step_driving_ticks(dt)
                 self._weather_accum += dt
                 weather_period = (1.0 / 30.0) if in_active_drive else 0.08
@@ -3792,11 +2695,7 @@ class UE5GameHost:
                     self._send_state()
 
                 if not stepped:
-                    if self._live_evo is not None and self.session.phase == Phase.DRIVING:
-                        sleep_s = self._live_evo.next_step_sleep_s()
-                    elif self._grand_prix is not None and self.session.phase == Phase.DRIVING:
-                        sleep_s = self._grand_prix.next_step_sleep_s()
-                    elif in_active_drive:
+                    if in_active_drive:
                         rem = FIXED_DT - self._accum
                         sleep_s = max(0.0005, min(0.007, rem - 0.0004)) if rem > 0.0008 else 0.0002
                     else:
@@ -3814,10 +2713,6 @@ class UE5GameHost:
 
     def close(self) -> None:
         try:
-            try:
-                self._close_arena_modes(commit_evo=True)
-            finally:
-                self.ai_training.close()
             if self._telemetry_recorder is not None:
                 self._stop_and_export_telemetry(emit_toast=False)
             if self.soundscape is not None:

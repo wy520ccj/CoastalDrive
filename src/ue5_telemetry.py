@@ -42,6 +42,7 @@ class UE5TelemetryRecorder:
         run_mode: str,
         control_source: str = "human",
         controller_profile: dict | None = None,
+        road: dict | None = None,
     ) -> None:
         self.vehicle_design_id = str(vehicle_design_id)
         self.vehicle_name = str(vehicle_name)
@@ -51,7 +52,10 @@ class UE5TelemetryRecorder:
         self._default_control_source = str(control_source)
         self.controller_profile = None if controller_profile is None else dict(controller_profile)
         self._snapshots: list = []
+        self.road = road
         self._commands: list[VehicleCommand] = []
+        self._policy_actions: list[list[float] | None] = []
+        self._asphalt_mu: list[float | None] = []
         self._control_starts: list[tuple[int, str]] = []
         self._contact_epoch: int | None = None
         self.truncated = False
@@ -69,7 +73,8 @@ class UE5TelemetryRecorder:
             return "mixed"
         return next(iter(sources), self._default_control_source)
 
-    def append(self, snapshot, command: VehicleCommand | None, *, control_source: str | None = None) -> None:
+    def append(self, snapshot, command: VehicleCommand | None, *, control_source: str | None = None,
+               policy_control=None, asphalt_mu: float | None = None) -> None:
         if self.truncated:
             return
         cmd = VehicleCommand() if command is None else command
@@ -80,6 +85,8 @@ class UE5TelemetryRecorder:
             if snapshot.contact_epoch != self._contact_epoch or snapshot.tick != prev.tick + 1:
                 self._snapshots.clear()
                 self._commands.clear()
+                self._policy_actions.clear()
+                self._asphalt_mu.clear()
                 self._control_starts.clear()
         if len(self._snapshots) >= MAX_LIVE_TELEMETRY_TICKS:
             self.truncated = True
@@ -90,6 +97,10 @@ class UE5TelemetryRecorder:
             self._control_starts.append((snapshot.tick, source))
         self._snapshots.append(snapshot)
         self._commands.append(cmd)
+        self._policy_actions.append(None if policy_control is None else [
+            policy_control.steering, policy_control.throttle - policy_control.brake,
+        ])
+        self._asphalt_mu.append(asphalt_mu)
 
     def build_record(self) -> LabRecord:
         from lab_experiment import LabOptions
@@ -185,6 +196,9 @@ class UE5TelemetryRecorder:
                 "control_source": self.control_source,
                 "controller_profile": self.controller_profile,
                 "truncated": self.truncated,
+                **({"road": self.road} if self.road is not None else {}),
+                **({"policy_actions": self._policy_actions} if None not in self._policy_actions else {}),
+                **({"asphalt_mu": self._asphalt_mu} if None not in self._asphalt_mu else {}),
             },
             "controller_trace": None,
             "source_start": self._source_start,

@@ -82,7 +82,19 @@ STDLIB_SKIP_DIRS = {
 }
 
 SRC_SKIP_DIRS = {"__pycache__", "ui", "environment"}
-SRC_SKIP_FILES = {"scene.py", "application.py", "lab_application.py", "lab_scene.py", "main.py"}
+SRC_SKIP_FILES = {
+    "scene.py", "application.py", "lab_application.py", "lab_scene.py", "main.py",
+    "ai/ppo_training.py", "ai/live_evolution.py", "ai/highway_env.py", "ai/evolution_scenarios.py", "ai/xray.py",
+    "ads/gym_env.py", "ads/lab_registry.py", "ads/vision_e2e.py",
+}
+
+
+def _ignore_sim_source(folder: str, names: list[str]) -> set[str]:
+    relative = Path(folder).relative_to(REPO_ROOT / "src")
+    return {
+        name for name in names
+        if name in SRC_SKIP_DIRS or name.endswith(".pyc") or (relative / name).as_posix() in SRC_SKIP_FILES
+    }
 
 
 def _ignore_pycache(_src: str, names: list[str]) -> set[str]:
@@ -169,7 +181,7 @@ def build_sim_bundle(target_dir: Path) -> None:
         if item.name in SRC_SKIP_DIRS or item.name in SRC_SKIP_FILES:
             continue
         if item.is_dir():
-            shutil.copytree(item, src_dst / item.name, ignore=_ignore_pycache)
+            shutil.copytree(item, src_dst / item.name, ignore=_ignore_sim_source)
         elif item.is_file() and item.suffix in (".py", ".pyd"):
             shutil.copy2(item, src_dst / item.name)
 
@@ -187,7 +199,7 @@ def build_sim_bundle(target_dir: Path) -> None:
         )
 
     # 8) 复制运行时必需数据资产（全部音频 WAV/JSON + 车辆配置 JSON + 规则与纯 NumPy AI 权重）
-    for sub in ("audio", "vehicle-configs", "rules", "ai"):
+    for sub in ("audio", "vehicle-configs", "rules", "ai", "driving-systems"):
         src_sub = REPO_ROOT / "assets" / "game" / sub
         if src_sub.is_dir():
             shutil.copytree(src_sub, target_dir / "assets" / "game" / sub)
@@ -217,6 +229,14 @@ def verify_sim_bundle_isolated(target_dir: Path) -> None:
         "import json, math, socket, sys, tempfile, threading, time, numpy, panda3d.core, wheel_contact_kernels\n"
         "from pathlib import Path\n"
         "import ue5_game_host\n"
+        "from importlib.util import find_spec\n"
+        "from driving_systems.catalog import StrategyCatalog\n"
+        "from driving_systems.profile import PRESETS\n"
+        "from driving_systems.runtime import DrivingSystemRuntime\n"
+        "for name in ('torch', 'stable_baselines3', 'gymnasium', 'scipy', 'ai.highway_env', 'ads.gym_env'):\n"
+        "    assert find_spec(name) is None and name not in sys.modules, name\n"
+        "catalog = StrategyCatalog(published_dir=Path('isolation-test-empty-catalog'))\n"
+        "assert all(entry.compatible for entry in catalog.strategies.values()), catalog.to_dict()\n"
         "from game_fast_backend import fast_game_backend_available\n"
         "from panda3d.core import AudioManager\n"
         "from race import GameMode\n"
@@ -244,6 +264,12 @@ def verify_sim_bundle_isolated(target_dir: Path) -> None:
         "    s = Session(m.seed, track=m.track, road_shape=m.road_shape, physics_workers=0, independent_clock=False, physics_backend='fast_cpp')\n"
         "    assert s.physics_backend == 'fast_cpp'\n"
         "    s.start(m.seed, countdown=False, mode=GameMode.FREE_DRIVE, track=m.track, traffic_count=(None if m.is_endless else 0))\n"
+        "    from vehicle_state import Control, FIXED_DT\n"
+        "    runtime = DrivingSystemRuntime(PRESETS['ai_cruise'], catalog)\n"
+        "    runtime.bind(s.simulation, vehicle_id='gr86-2022-premium-6mt', map_id=m.id, ai_allowed=True)\n"
+        "    assert runtime.ai_ready and runtime.toggle_ai(), runtime.status()\n"
+        "    command = runtime.step(Control(), FIXED_DT)\n"
+        "    assert runtime.takeover.state == 'BLENDING_TO_AI' and command.throttle > 0, runtime.status()\n"
         "    t0 = time.perf_counter()\n"
         "    for _ in range(30):\n"
         "        s.tick()\n"

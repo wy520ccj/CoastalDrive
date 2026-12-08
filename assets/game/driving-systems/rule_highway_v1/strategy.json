@@ -1,0 +1,17 @@
+{
+  "schema": "coastal-driving-strategy-v1",
+  "version": "1.0",
+  "supported_vehicles": [
+    "*"
+  ],
+  "supported_maps": [
+    "*"
+  ],
+  "id": "rule_highway_v1",
+  "display_name": "规则高速巡航",
+  "algorithm": "Rule",
+  "runtime_format": "builtin_rule",
+  "observation_contract": "obs-44d-v2",
+  "action_contract": "direct-2d-v1",
+  "obs_dim": 44
+}

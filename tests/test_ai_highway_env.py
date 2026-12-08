@@ -240,3 +240,36 @@ def test_ai_controller_outputs_valid_control_at_20hz():
         assert ctrl_obj.status_label == "AI待命"
     finally:
         env.close()
+
+
+def test_44dim_v2_observation_parity_on_2lane_and_3lane_worlds() -> None:
+    from ai.evolution_scenarios import SCENARIO_BY_ID
+    from ai.observation import extract_observation_from_raw
+
+    for sc_id, tc, mu in (
+        ("coastal-corridor", 12, 1.0),
+        ("mountain-touge", 0, 1.0),
+        ("metro-interchange", 12, 0.68),
+    ):
+        sc = SCENARIO_BY_ID[sc_id]
+        env = CoastalHighwayEnv(
+            mode="highway" if tc > 0 else "track",
+            track=sc.track,
+            road_shape=sc.road_shape,
+            road_seed=sc.road_seed,
+            traffic_count=tc,
+            asphalt_mu=mu,
+            seed=101,
+        )
+        try:
+            obs, _ = env.reset(seed=101)
+            assert obs.shape == (OBS_DIM,)
+            py_obs = extract_observation_from_raw(env.sim._raw, env.sim.road, asphalt_mu=mu)
+            assert float(np.max(np.abs(obs - py_obs))) < 1e-5
+            if sc_id == "mountain-touge":
+                assert 4.0 < float(obs[15]) * 7.0 < 5.0
+            else:
+                assert 6.0 < float(obs[15]) * 7.0 < 7.2
+            assert abs(float(obs[27]) - mu) < 1e-4
+        finally:
+            env.close()

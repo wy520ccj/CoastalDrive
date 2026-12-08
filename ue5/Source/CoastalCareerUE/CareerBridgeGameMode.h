@@ -102,7 +102,6 @@ enum class EAtelierScreen : uint8
     Settings = 4,
     MapSelect = 5,
     EndlessHighway = 6,
-    AiTraining = 7,
 };
 
 struct FSimMapItem
@@ -272,155 +271,64 @@ struct FCareerWorldCallout
     bool bPrimary = false;
 };
 
-struct FAiDriverItem
-{
-    FString DriverId;
-    FString Name;
-    FString ParentId;
-    int32 Generation = 1;
-    FString Algo = TEXT("ppo");
-    int32 HiddenDim = 96;
-    FString ScenarioId = TEXT("coastal-corridor");
-    FString SurfaceId = TEXT("dry");
-    int32 TotalSteps = 0;
-    double BestDistanceM = 0.0;
-    double BestSpeedKmh = 0.0;
-    int32 BestCollisions = 0;
-    FString LicenseTier = TEXT("未考");
-    double LicenseScore = 0.0;
-    int32 GpRaces = 0;
-    int32 GpWins = 0;
-    TArray<FString> StyleTags;
-    int32 ChallengeClearedCount = 0;
-};
-
-struct FAiChallengeItem
+struct FDrivingPolicyOption
 {
     FString Id;
-    int32 Order = 1;
-    FString Title;
-    FString ShortTitle;
-    FString Subtitle;
-    FString ScenarioId;
-    FString SurfaceId = TEXT("dry");
-    int32 Traffic = 0;
-    double TargetDistanceM = 400.0;
-    double MaxSeconds = 16.0;
-    double MinSpeedKmh = 0.0;
-    int32 MinOvertakes = 0;
-    FString DefaultInitMode = TEXT("continue");
-    FString RecommendedStyle = TEXT("balanced");
-    bool bBeatRule = false;
-    bool bCleared = false;
+    FString DisplayName;
+    FString Version;
+    FString Algorithm;
+    FString ActionKind;      // direct | residual | planner_driven
+    FString RequiresPlanner; // none | frenet_lattice
+    bool bCompatible = true;
+    FString IncompatibleReason;
+    FString Source;          // builtin | published
+    FString EvalSummary;
 };
 
-struct FAiFleetCarState
+struct FDrivingNamedOption
 {
-    int32 SlotId = 0;
-    FVector WorldPosCm = FVector::ZeroVector;
-    FRotator Rot = FRotator::ZeroRotator;
-    double SpeedMps = 0.0;
-    double SteerDeg = 0.0;
-    int32 Role = 0; // 0=候选存活(青), 1=领跑(金), 2=撞毁(红), 3=上代参考(银), 4=锦标赛实体车
-    int32 SkinIdx = 0;
-    FString Label;
+    FString Id;
+    FString DisplayName;
 };
 
-struct FAiGateMarker
+struct FVehicleDrivingSystemConfig
 {
-    int32 Kind = 0; // 0=历史纪录光门, 1=课题终点龙门
-    FVector WorldPosCm = FVector::ZeroVector;
-    double YawDeg = 0.0;
-    double DistM = 0.0;
-    FString Label;
+    FString PresetName = TEXT("stock");
+    FString HandlingMode = TEXT("game");
+    FString DriverPolicyId = TEXT("none");
+    FString PlannerId = TEXT("none");
+    FString TrackerId = TEXT("none");
+    FString AssistMode = TEXT("none");
+    bool bShadowModeDefault = false;
+    FString ChassisMode = TEXT("stock_esc");
+    FString ChassisVersion = TEXT("v4.0");
+    FString ChassisFeedback = TEXT("truth");
+    bool bAbsEnabled = true;
+    bool bTcsEnabled = true;
+    bool bEscEnabled = true;
 };
 
-struct FAiEvoHudState
+struct FDrivingSystemStatus
 {
-    bool bActive = false;
-    int32 Generation = 1;
-    int32 Alive = 0;
-    int32 Total = 12;
-    double LeadM = 0.0;
-    double RecordM = 0.0;
-    double DeltaM = 0.0;
-    double TargetM = 400.0;
-    double SpeedMult = 2.0;
-    bool bPaused = false;
-    FString ChallengeId;
-    FString ChallengeTitle;
-    bool bChallengeCleared = false;
-    FString Banner;
-    int32 TotalSteps = 0;
-    int32 SolverIssues = 0;
-    double RecvSec = -10.0;
-};
-
-struct FAiGpStandingRow
-{
-    int32 Rank = 1;
-    FString Name;
-    int32 SkinIdx = 0;
-    double DistanceM = 0.0;
-    double GapM = 0.0;
-    double SpeedKmh = 0.0;
-    int32 Collisions = 0;
-    int32 Overtakes = 0;
-    bool bFinished = false;
-    bool bFocused = false;
-};
-
-struct FAiRaceHudState
-{
-    bool bActive = false;
-    bool bFinished = false;
-    double ElapsedS = 0.0;
-    double TargetM = 900.0;
-    FString ScenarioName;
-    FString FocusLabel;
-    bool bAutoDirector = true;
-    FString Banner;
-    int32 SolverIssues = 0;
-    TArray<FAiGpStandingRow> Standings;
-    double RecvSec = -10.0;
-};
-
-struct FAiCoachHudState
-{
-    bool bActive = false;
-    int32 CmdCode = 0;
-    bool bInplaceTeaching = false;
-    int32 BufferedFrames = 0;
-    FString Intent;
-    double RecvSec = -10.0;
-};
-
-struct FAiLicenseItem
-{
-    FString Label;
-    FString ScenarioId;
-    FString SurfaceId;
-    int32 Traffic = 0;
-    double Score = 0.0;
-    double DistanceM = 0.0;
-    double SpeedKmh = 0.0;
-    int32 Collisions = 0;
-    bool bPassed = false;
-};
-
-struct FAiScenarioRecord
-{
-    double BestDistanceM = -1.0;
-    double BestSpeedKmh = -1.0;
-    int32 BestCollisions = 0;
-    double BestSafetyPct = -1.0;
-    int32 BestOvertakes = 0;
+    FString ControlState = TEXT("MANUAL");
+    bool bAiAllowed = true;
+    bool bAiReady = false;
+    FString AiBlockedReason;
+    FString ActivePolicyName;
+    FString ActiveStackLabel;
+    FString ChassisLabel = TEXT("原厂 ABS/TCS/ESC");
+    bool bShadowActive = false;
+    float BlendAlpha = 0.0f;
+    float ShadowSteer = 0.0f;
+    float ShadowThrottle = 0.0f;
+    float ShadowBrake = 0.0f;
+    FString Notice;
 };
 
 struct FAiXrayState
 {
     bool bActive = false;
-    int32 ModeFlag = 0; // 1=AI驾驶, 2=人工示教/DAgger采集
+    int32 ModeFlag = 0; // 1=AI接管, 2=影子模式
     float Steer = 0.0f;
     float Accel = 0.0f;
     float SpeedKph = 0.0f;
@@ -428,22 +336,9 @@ struct FAiXrayState
     float MinTtc = 99.0f;
     float FrontGaps[3] = { 180.0f, 180.0f, 180.0f };
     float RearGaps[3] = { 100.0f, 100.0f, 100.0f };
-    float RewardTerms[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     float Curvatures[3] = { 0.0f, 0.0f, 0.0f };
-    int32 DaggerFrames = 0;
     FString Label;
     FString ScenarioName;
-    double RecvSec = -10.0;
-};
-
-struct FAiGhostCompareState
-{
-    bool bActive = false;
-    float DeltaM = 0.0f;
-    int32 EndedFlag = 0; // 0=行驶中, 1=已完赛, 2=已碰撞
-    float EndedDistM = 0.0f;
-    int32 DemoFrames = 0;
-    FString Label;
     double RecvSec = -10.0;
 };
 
@@ -523,101 +418,19 @@ public:
     int32 TelemetryFrames = 0;
     FString VehicleControllerMode = TEXT("原厂 ESC");
     bool bAiDrivingEnabled = false;
-    bool bAiXrayEnabled = true;
-    bool bAiDemoRecording = false;
-    bool bAiDaggerCapturing = false;
+    bool bAiXrayEnabled = false;
     FString AiStatusLabel = TEXT("");
-    int32 AiDemoBufferedFrames = 0;
-    FString AiGhostLabel;
-    FString AiTrainingStatus;
-    FString AiTrainingPhaseLabel;
-    FString AiTrainingResult;
-    FString AiLastFailureSpot;
-    FString AiGhostOpponent = TEXT("auto");
-    FString AiLicenseTierNote;
-    bool bHasAiWeakestExam = false;
-    FAiLicenseItem AiWeakestExamItem;
-    FString AiTrainingScenarioId = TEXT("coastal-corridor");
-    FString AiTrainingScenarioName = TEXT("暮金红岩弯坡高速");
-    FString AiTrainingSurfaceId = TEXT("dry");
-    FString AiTrainingSurfaceName = TEXT("干爽沥青");
-    FString AiHistoryScenarioId = TEXT("coastal-corridor");
-    FString AiHistorySurfaceId = TEXT("dry");
-    FString AiTrainingAlgo = TEXT("ppo");
-    int32 AiTrainingHiddenDim = 96;
-    FString AiTrainingInitMode = TEXT("continue");
-    bool bAiTrainingCurriculum = false;
-    int32 AiTrainingCurriculumStage = 0;
-    FString AiTrainingCurriculumLabel;
-    FString AiTrainingAdvice;
-    FString AiTrainingDriverId;
-    FString AiTrainingDriverName = TEXT("海岸一号");
-    int32 AiTrainingGeneration = 1;
-    FString AiTrainingLicenseTier = TEXT("未考");
-    double AiTrainingLicenseScore = 0.0;
-    int32 AiTrainingElapsed = 0;
-    int32 AiTrainingDuration = 0;
-    int32 AiTrainingPreferredDuration = 60;
-    int32 AiTrainingUpdates = 0;
-    int32 AiTrainingTotalSteps = 0;
-    int32 AiTrainingStepsPerSec = 0;
-    int32 AiTrainingCollisions = 0;
-    int32 AiTrainingOvertakes = 0;
-    int32 AiTrainingTrafficCount = 6;
-    int32 AiTrainingRate = 1;
-    int32 AiTrainingExplore = 1;
-    bool bAiTrainingUseDemos = false;
-    FString AiTrainingRewardPreset = TEXT("balanced");
-    float AiTrainingRewardWeights[5] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-    bool bAiTrainingStateSynced = false;
-    int32 AiTrainingDemoCount = 0;
-    int32 AiTrainingDaggerCount = 0;
-    TMap<FString, int32> AiScenarioDemoCounts;
-    int32 GetUsableDemoCountForScenario(const FString& ScenarioId) const
-    {
-        if (const int32* Found = AiScenarioDemoCounts.Find(ScenarioId)) return *Found;
-        return AiTrainingDemoCount + AiTrainingDaggerCount;
-    }
-    bool bAiTrainingTrial = false;
-    double AiTrainingBaselineM = -1.0;
-    double AiTrainingBestM = -1.0;
-    double AiTrainingBaselineSpeedKmh = -1.0;
-    double AiTrainingBestSpeedKmh = -1.0;
-    double AiTrainingBestSafetyPct = -1.0;
-    TArray<float> AiTrainingPoints;
-    TArray<float> AiTrainingSpeedPoints;
-    TArray<float> AiTrainingSafetyPoints;
-    TArray<float> AiTrainingRewardPoints;
-    TArray<bool> AiTrainingPointAccepted;
-    int32 AiFailCollision = 0;
-    int32 AiFailOffroad = 0;
-    int32 AiFailStalled = 0;
-    int32 AiFailFinished = 0;
-    int32 AiFailTimeLimit = 0;
-    int32 AiRadar[5] = { 0, 0, 0, 0, 0 };
-    TArray<FAiDriverItem> AiRoster;
-    TArray<FAiLicenseItem> AiLicenseItems;
-    TMap<FString, FAiScenarioRecord> AiScenarioRecords;
-    const FAiScenarioRecord* FindAiScenarioRecord(const FString& ScenarioId, const FString& SurfaceId) const
-    {
-        return AiScenarioRecords.Find(FString::Printf(TEXT("%s/%s"), *ScenarioId, *SurfaceId));
-    }
+    FVehicleDrivingSystemConfig DrivingSystem;
+    FDrivingSystemStatus DrivingStatus;
+    TArray<FDrivingPolicyOption> DrivingPolicies;
+    TArray<FDrivingNamedOption> DrivingPlanners;
+    TArray<FDrivingNamedOption> DrivingTrackers;
+    TArray<FDrivingNamedOption> DrivingAssistModes;
+    TArray<FDrivingNamedOption> DrivingChassisModes;
+    TArray<FDrivingNamedOption> DrivingPresets;
+    uint32 DrivingCatalogRevision = 0;
     FAiXrayState AiXray;
-    FAiGhostCompareState AiGhostCompare;
     FDynamicWeatherState WeatherState;
-    TArray<FAiChallengeItem> AiChallenges;
-    TArray<FString> AiDriverStyleTags;
-    int32 AiChallengeClearedCount = 0;
-    int32 AiChallengeTotalCount = 6;
-    int32 AiDriverGpRaces = 0;
-    int32 AiDriverGpWins = 0;
-    int32 AiDriverGpPodiums = 0;
-    FString AiArenaMode = TEXT("normal");
-    int32 AiCoachCmd = 0;
-    bool bAiInplaceTeaching = false;
-    FAiEvoHudState AiEvoHud;
-    FAiRaceHudState AiRaceHud;
-    FAiCoachHudState AiCoachHud;
     bool IsDynamicWeatherActive() const { return WeatherState.bActive || true; }
     void CycleDynamicWeatherChapter();
     void ToggleDynamicWeatherLock();
@@ -631,18 +444,8 @@ public:
     FString GetHeadlightShortLabel() const;
     float GetWeatherSwitchPulse() const;
     bool IsAiXrayFresh() const;
-    bool IsAiGhostCompareFresh() const;
-    bool IsAiEvoFresh() const;
-    bool IsAiRaceFresh() const;
-    bool IsAiCoachFresh() const;
-    bool IsAiTrainingBusy() const { return AiTrainingStatus == TEXT("running") || AiTrainingStatus == TEXT("stopping"); }
-    void OpenAiTraining();
-    void LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount, const FString& ChallengeId = TEXT(""));
-    void LaunchAiLiveEvolution(const FString& ChallengeId, const FString& ScenarioId, const FString& SurfaceId,
-        const FString& StylePreset, const FString& InitMode, int32 TrafficCount);
-    void LaunchAiGrandPrix(const FString& ScenarioId, const FString& SurfaceId);
-    void LaunchAiRival1v1(const FString& ScenarioId, const FString& SurfaceId);
-    FString MapIdForAiScenario(const FString& ScenarioId) const;
+    void SendDrivingSystemConfig(const FVehicleDrivingSystemConfig& Cfg);
+    const FDrivingPolicyOption* FindDrivingPolicyById(const FString& PolicyId) const;
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;
@@ -758,7 +561,7 @@ public:
     int32 HomeSelectedCard = 0;       // 0=生涯赛事, 1=无限高速, 2=自由探索
     int32 BoardChapter = 1;           // 0=初次上路, 1=俱乐部挑战, 2=海岸杯
     FString SelectedEventId = TEXT("coast-first-drive");
-    int32 GarageSubTab = 0;           // 0=我的车辆, 1=车身颜色, 2=改装套件, 3=专业调校
+    int32 GarageSubTab = 0;           // 0=我的车辆, 1=车身颜色, 2=改装套件, 3=专业调校, 4=驾驶系统
     int32 SettingsCategory = 0;       // 0=画面, 1=声音, 2=驾驶辅助, 3=镜头与界面
     FString SettingsDetailTitle = TEXT("显示模式");
     FString SettingsDetailBody = TEXT("在窗口、无边框全屏或独占全屏之间切换。无边框全屏兼顾切屏便捷与沉浸感。");
@@ -1120,7 +923,6 @@ private:
     bool bCachedIsMetroMap = false;
     bool bAppliedSunCastShadow = true;
     bool bAnyTrafficVisible = false;
-    bool bAnyAiFleetVisible = false;
     bool bAnyCareerMarkerVisible = false;
     bool bAnyAdsDebugVisible = false;
     int32 RenderedLightningSeq = 0;
@@ -1325,16 +1127,6 @@ private:
     TArray<FTrafficCarState> LatestTrafficStates;
     FTrafficCarActorSlot TrafficPool[MAX_TRAFFIC_CARS];
 
-    // 3D 同屏群车演化 / 6 车 AI 锦标赛 / 1v1 宿敌渲染池（最多 16 辆）
-    static constexpr int32 MAX_AI_FLEET_CARS = 16;
-    TArray<FAiFleetCarState> LatestAiFleetStates;
-    FTrafficCarActorSlot AiFleetPool[MAX_AI_FLEET_CARS];
-    double AiFleetRecvSec = -10.0;
-    TArray<FAiGateMarker> AiGateMarkers;
-    double AiGateMarkersRecvSec = -10.0;
-    TArray<FVector> AdsRefWorldPtsCm;
-    double AdsRefRecvSec = -10.0;
-
     double TrafficSnapshotReceivedSec = -1.0;
 
     // 只读最佳圈幽灵车渲染槽（无碰撞、零物理参与）
@@ -1439,26 +1231,12 @@ private:
     void SendAnalogControlPacket(double Throttle, double Brake, double Steer, int32 ActionFlag, int32 KeysMask);
     bool PollHostPackets();
     void ParseStateJson(const FString& JsonText);
+    void ParseDrvSysPacket(const FString& Payload);
     void ParseAiXrayPacket(const FString& Payload);
-    void ParseAiGhostPacket(const FString& Payload);
-    void ParseAiFleetPacket(const FString& Payload);
-    void ParseAiMarkPacket(const FString& Payload);
-    void ParseAiEvoPacket(const FString& Payload);
-    void ParseAiRacePacket(const FString& Payload);
-    void ParseAiCoachPacket(const FString& Payload);
-    void ParseAdRefPacket(const FString& Payload);
-    void UpdateAiFleetVisuals(float DeltaSeconds);
     void ParseWeatherPacket(const FString& Payload);
     void EnsureWeatherFxActors();
     void RebuildLightningBoltGeometry(float AzimuthDeg, int32 SeedSeq);
     void UpdateDynamicWeatherVisuals(float DeltaSeconds);
-    int32 PendingAiAutoAction = 0; // 0=无, 2=试跑AI, 3=录制示范, 4=3D群车演化, 5=6车AI锦标赛, 6=1v1宿敌
-    FString PendingAiScenarioId;
-    FString PendingAiSurfaceId;
-    FString PendingAiChallengeId;
-    FString PendingAiStylePreset;
-    FString PendingAiInitMode;
-    int32 PendingAiTraffic = 6;
     void UpdateCamera(float DeltaSeconds);
     void ApplyPendingCameraCut();
     void UpdateInputMode();

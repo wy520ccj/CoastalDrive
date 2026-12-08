@@ -314,7 +314,9 @@ class Session:
         eff_traffic_span = float(density.spawn_span if traffic_span is None else traffic_span)
         if (track != self.simulation.track
                 or self.simulation.config is not self.vehicle_config
-                or self.simulation.input_config is not self.driving_mode.input_config):
+                or self.simulation.input_config is not self.driving_mode.input_config
+                or self.physics_backend == "fast_cpp"
+                and self.simulation.controller_profile != self.controller_profile):
             self.simulation.close()
             self.simulation = self._create_simulation(
                 self.seed, track=track, traffic_count=traffic_count,

@@ -3,29 +3,24 @@
 架构边界：
   1. AIController 实现 controls.Controller 协议，直接输出标准 Control(steer, throttle, brake, 1)，绝不模拟键盘；
   2. 常规推理与训练直接执行神经网络原始输出，不再叠加厚重规则外挂暗中代驾；
-  3. 仅当玩家在赛道带教中显式下达 [1~4] 现场战术指令时，才叠加透明、温和的战术意图偏置。
 """
 
 from __future__ import annotations
 
 import json
-import math
 import os
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from ai.highway_env import action_to_control
 from ai.observation import (
-    FRONT_RANGE_M,
     OBS_DIM,
     OBS_VERSION,
     extract_observation_from_raw,
     extract_observation_from_snapshot,
 )
 from ai.rule_policy import RuleBaselinePolicy
-from ai.scenarios import TACTICAL_COMMANDS
 from vehicle_state import Control
 
 DEFAULT_AI_WEIGHTS_REL = Path("assets") / "game" / "ai" / "highway-ppo-v1.npz"
@@ -80,6 +75,7 @@ class MLPPolicyRuntime:
         obs_mean: np.ndarray | None = None,
         obs_std: np.ndarray | None = None,
         metadata: dict | None = None,
+        obs_dim: int = OBS_DIM,
     ) -> None:
         self.W0 = np.asarray(W0, dtype=np.float32)
         self.b0 = np.asarray(b0, dtype=np.float32)
@@ -89,15 +85,23 @@ class MLPPolicyRuntime:
         self.b2 = np.asarray(b2, dtype=np.float32)
         self.obs_mean = None if obs_mean is None else np.asarray(obs_mean, dtype=np.float32)
         self.obs_std = None if obs_std is None else np.asarray(obs_std, dtype=np.float32)
-        self._inv_safe_std = (
-            None if self.obs_std is None else (1.0 / np.maximum(self.obs_std, 0.25)).astype(np.float32)
-        )
+        self.obs_dim = obs_dim
         self.metadata = dict(metadata or {})
+        min_std = self.metadata.get("obs_min_std", 0.25)
+        self.obs_clip = self.metadata.get("obs_clip", 4.0)
+        self.hidden_act = self.metadata.get("hidden_act", "tanh")
+        self.squash_output = self.metadata.get("squash_output", True)
+        if (self.hidden_act not in ("tanh", "relu") or type(self.squash_output) is not bool
+                or type(min_std) not in (float, int) or not np.isfinite(min_std) or min_std < 0):
+            raise ValueError("MLP 激活函数或归一化下限无效")
+        self._inv_safe_std = (
+            None if self.obs_std is None else (1.0 / np.maximum(self.obs_std, min_std)).astype(np.float32)
+        )
         self._validate()
 
     def _validate(self) -> None:
-        if self.W0.ndim != 2 or self.W0.shape[0] != OBS_DIM:
-            raise ValueError(f"W0 形状无效：{self.W0.shape}，期望 ({OBS_DIM}, H1)")
+        if self.W0.ndim != 2 or self.W0.shape[0] != self.obs_dim:
+            raise ValueError(f"W0 形状无效：{self.W0.shape}，期望 ({self.obs_dim}, H1)")
         h1 = self.W0.shape[1]
         if self.b0.shape != (h1,):
             raise ValueError(f"b0 形状无效：{self.b0.shape}")
@@ -119,11 +123,11 @@ class MLPPolicyRuntime:
             if not np.all(np.isfinite(arr)):
                 raise ValueError(f"模型参数 {name} 含 NaN/Inf")
         if self.obs_mean is not None and (
-            self.obs_mean.shape != (OBS_DIM,) or not np.all(np.isfinite(self.obs_mean))
+            self.obs_mean.shape != (self.obs_dim,) or not np.all(np.isfinite(self.obs_mean))
         ):
             raise ValueError("obs_mean 形状或数值无效")
         if self.obs_std is not None and (
-            self.obs_std.shape != (OBS_DIM,) or not np.all(np.isfinite(self.obs_std))
+            self.obs_std.shape != (self.obs_dim,) or not np.all(np.isfinite(self.obs_std))
         ):
             raise ValueError("obs_std 形状或数值无效")
 
@@ -162,10 +166,15 @@ class MLPPolicyRuntime:
         del dt
         x = obs if (isinstance(obs, np.ndarray) and obs.dtype == np.float32) else np.asarray(obs, dtype=np.float32)
         if self.obs_mean is not None and self._inv_safe_std is not None:
-            x = np.clip((x - self.obs_mean) * self._inv_safe_std, -4.0, 4.0)
-        h1 = np.tanh(x @ self.W0 + self.b0)
-        h2 = np.tanh(h1 @ self.W1 + self.b1)
-        out = np.tanh(h2 @ self.W2 + self.b2)
+            x = (x - self.obs_mean) * self._inv_safe_std
+            if self.obs_clip is not None:
+                x = np.clip(x, -self.obs_clip, self.obs_clip)
+        z1 = x @ self.W0 + self.b0
+        h1 = np.maximum(z1, 0.0) if self.hidden_act == "relu" else np.tanh(z1)
+        z2 = h1 @ self.W1 + self.b1
+        h2 = np.maximum(z2, 0.0) if self.hidden_act == "relu" else np.tanh(z2)
+        z3 = h2 @ self.W2 + self.b2
+        out = np.tanh(z3) if self.squash_output else np.clip(z3, -1., 1.)
         if out.dtype != np.float32:
             out = out.astype(np.float32)
         label = "AI 巡航"
@@ -174,61 +183,6 @@ class MLPPolicyRuntime:
         elif abs(float(out[0])) > 0.22:
             label = "AI 过弯"
         return out, label
-
-
-def apply_coach_command(
-    obs: np.ndarray,
-    raw_action: np.ndarray,
-    *,
-    coach_command: int = 0,
-) -> tuple[np.ndarray, str]:
-    """仅响应玩家现场按 [1~4] 下达的战术指令，做轻量、透明的油门/抽头倾向偏置；0=完全自主发挥。"""
-    cmd = int(coach_command)
-    steer = float(raw_action[0])
-    accel = float(raw_action[1])
-    if cmd <= 0:
-        return np.array([max(-1.0, min(1.0, steer)), max(-1.0, min(1.0, accel))], dtype=np.float32), "自主发挥"
-
-    speed_kmh = max(0.0, float(obs[0]) * 50.0) * 3.6
-    curv_peak = max(abs(float(obs[23])), abs(float(obs[24]))) / 50.0
-    asphalt_mu = max(0.35, min(1.2, float(obs[27]) if float(obs[27]) > 0.1 else 1.0))
-    front_gap = float(obs[28]) * FRONT_RANGE_M
-    left_gap = float(obs[32]) * FRONT_RANGE_M
-    right_gap = float(obs[36]) * FRONT_RANGE_M
-    left_margin = float(obs[13]) * 10.0
-    right_margin = float(obs[14]) * 10.0
-
-    label = TACTICAL_COMMANDS.get(cmd, ("自主发挥", ""))[0]
-    if cmd == 1:
-        # 稳健保胎：压低巡航上限，弯前温和收油
-        cap_kmh = min(92.0, 3.6 * math.sqrt(3.6 * asphalt_mu / max(curv_peak, 1e-4)))
-        if speed_kmh > cap_kmh:
-            accel -= min(0.45, (speed_kmh - cap_kmh) / 35.0)
-        else:
-            accel -= 0.08
-    elif cmd == 2:
-        # 正常节奏：轻度限速稳定巡航
-        cap_kmh = min(115.0, 3.6 * math.sqrt(4.2 * asphalt_mu / max(curv_peak, 1e-4)))
-        if speed_kmh > cap_kmh + 6.0:
-            accel -= min(0.35, (speed_kmh - cap_kmh) / 40.0)
-    elif cmd == 3:
-        # 全力提速：直道与缓弯加推油门
-        if front_gap > 30.0 and curv_peak < 0.006:
-            accel += 0.22
-    elif cmd == 4:
-        # 伺机超车：前方遇慢车且侧方净空充足时给轻度抽头倾向
-        if front_gap < 48.0 and curv_peak < 0.008 and speed_kmh > 36.0:
-            if left_margin > 2.4 and left_gap > max(36.0, front_gap + 14.0) and left_gap >= right_gap:
-                steer -= 0.22
-                accel = max(accel, 0.25)
-                label = "指令 · 左侧超车"
-            elif right_margin > 2.4 and right_gap > max(36.0, front_gap + 14.0):
-                steer += 0.22
-                accel = max(accel, 0.25)
-                label = "指令 · 右侧超车"
-
-    out = np.array([max(-1.0, min(1.0, steer)), max(-1.0, min(1.0, accel))], dtype=np.float32)
-    return out, label
 
 
 class AIController:
@@ -242,14 +196,12 @@ class AIController:
         policy_name: str = "ppo",
         control_interval: float = 0.05,
         sim=None,
-        coach_command: int = 0,
     ) -> None:
         self.road = road
         self.sim = sim
         self.policy = policy
         self.policy_name = policy_name
         self.control_interval = float(control_interval)
-        self.coach_command = int(coach_command)
         self._accum_dt = self.control_interval
         self._last_control = Control()
         self.last_action = np.zeros(2, dtype=np.float32)
@@ -270,6 +222,8 @@ class AIController:
             self.policy.reset()
 
     def sample(self, state, dt: float) -> Control:
+        from driving_systems.runtime import action_to_control
+
         self._accum_dt += max(0.0, float(dt))
         if self._accum_dt + 1e-9 >= self.control_interval:
             self._accum_dt = 0.0
@@ -283,8 +237,6 @@ class AIController:
             prev_steer = float(self.last_action[0])
             action, label = self.policy.predict(obs, dt=self.control_interval)
             intent = label
-            if self.coach_command > 0 and not isinstance(self.policy, RuleBaselinePolicy):
-                action, intent = apply_coach_command(obs, action, coach_command=self.coach_command)
             self.last_obs = obs.copy()
             self.last_action = np.asarray(action, dtype=np.float32).reshape(2)
             self.last_steer_delta = float(self.last_action[0]) - prev_steer

@@ -1,0 +1,359 @@
+"""驾驶策略完整性、控制权与三旗舰世界闭环。"""
+
+import json
+from dataclasses import replace
+from hashlib import sha256
+
+import numpy as np
+import pytest
+
+from ads.stack import NumpyMLPModel
+from driving_systems.arbiter import (
+    CAREER_LOCKOUT,
+    TakeoverStateMachine,
+    validate_profile_compatibility,
+)
+from driving_systems.catalog import StrategyCatalog, load_model
+from driving_systems.profile import PRESETS, ChassisConfig, VehicleDrivingSystemProfile
+from driving_systems.runtime import DrivingSystemRuntime
+from game_fast_backend import FastGameSimulation
+from ue5 import ue5_game_host as bridge
+from vehicle_designs import vehicle_design
+from vehicle_state import FIXED_DT, Control
+from vehicle_workspace import WorkspaceVehicle
+
+PPO = "ppo_highway_44d_v1"
+RULE = "rule_highway_v1"
+CLASSIC = "classic_frenet_mpc_v1"
+CAR_ID = "gr86-2022-premium-6mt"
+FLAGSHIPS = ("coastal-corridor", "mountain-touge", "metro-interchange")
+
+
+def write_package(root, manifest, payload=None):
+    folder = root / manifest["id"]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "strategy.json").write_text(json.dumps(manifest), encoding="utf-8")
+    if payload is not None:
+        (folder / manifest["weights_file"]).write_bytes(payload)
+    return folder
+
+
+@pytest.fixture
+def catalog(tmp_path):
+    return StrategyCatalog(published_dir=tmp_path / "published")
+
+
+def test_catalog_reads_and_checks_real_builtin_weights(catalog):
+    assert set(catalog.strategies) == {PPO, RULE, CLASSIC}
+    assert all(entry.compatible for entry in catalog.strategies.values())
+    policy = catalog.strategies[PPO]
+    weight = policy.folder / "weights.npz"
+    assert sha256(weight.read_bytes()).hexdigest() == policy.manifest["weights_sha256"]
+    with np.load(weight, allow_pickle=False) as data:
+        assert data["W0"].shape == (44, 64)
+        assert data["W1"].shape == (64, 64)
+    assert {item["id"] for item in catalog.to_dict()["trackers"]} == {"none", "mpc", "pure_pursuit", "stanley"}
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("missing_manifest", "strategy.json"),
+    ("missing_weights", "缺少策略权重"),
+    ("bad_digest", "SHA-256"),
+    ("bad_dimension", "obs_dim"),
+    ("bad_archive", "权重"),
+])
+def test_invalid_user_override_is_explicit(catalog, case, reason):
+    builtin = catalog.strategies[PPO]
+    manifest = dict(builtin.manifest)
+    if case == "missing_manifest":
+        (catalog.published_dir / PPO).mkdir(parents=True)
+    else:
+        payload = b"bad"
+        if case == "bad_dimension":
+            manifest["obs_dim"] = 48
+        if case == "bad_archive":
+            manifest["weights_sha256"] = sha256(payload).hexdigest()
+        write_package(catalog.published_dir, manifest, None if case == "missing_weights" else payload)
+    catalog.refresh()
+    entry = catalog.strategies[PPO]
+    assert entry.source == "published" and not entry.compatible
+    assert reason in entry.incompatible_reason
+    result = validate_profile_compatibility(PRESETS["ai_cruise"], catalog)
+    assert not result.ok and reason in result.errors[0]
+
+
+@pytest.fixture
+def residual_catalog(catalog):
+    source = catalog.strategies[PPO]
+    manifest = dict(
+        source.manifest, id="residual", action_contract="residual-frenet-2d-v1",
+        requires_planner="frenet_lattice", compatible_trackers=["mpc", "pure_pursuit", "stanley"],
+        supported_vehicles=[CAR_ID], supported_maps=["coastal-corridor"],
+    )
+    write_package(catalog.published_dir, manifest, (source.folder / "weights.npz").read_bytes())
+    catalog.refresh()
+    return catalog
+
+
+@pytest.mark.parametrize("policy,planner,tracker,assist,expected", [
+    ("none", "none", "none", "none", True),
+    ("none", "none", "none", "acc", True),
+    ("none", "none", "none", "lka", True),
+    (PPO, "none", "none", "lka", True),
+    (PPO, "frenet_lattice", "mpc", "none", False),
+    (PPO, "none", "mpc", "none", False),
+    (RULE, "frenet_lattice", "pure_pursuit", "none", False),
+    ("residual", "none", "none", "none", False),
+    ("residual", "frenet_lattice", "mpc", "none", True),
+    ("residual", "frenet_lattice", "pure_pursuit", "none", True),
+    ("residual", "frenet_lattice", "stanley", "none", True),
+    (CLASSIC, "frenet_lattice", "mpc", "none", True),
+    (CLASSIC, "frenet_lattice", "pure_pursuit", "acc", True),
+    (CLASSIC, "frenet_lattice", "stanley", "lka", True),
+    (CLASSIC, "frenet_lattice", "none", "none", False),
+    (CLASSIC, "frenet_lattice", "unknown", "none", False),
+])
+def test_compatibility_matrix(residual_catalog, policy, planner, tracker, assist, expected):
+    chassis = ChassisConfig(mode="coord_abs_dyc", feedback="observer", tcs_enabled=False)
+    profile = VehicleDrivingSystemProfile(
+        driver_policy_id=policy, planner_id=planner, tracker_id=tracker, assist_mode=assist, chassis=chassis,
+    )
+    result = validate_profile_compatibility(profile, residual_catalog)
+    assert result.ok is expected
+    assert bool(result.errors) is not expected
+    assert result.effective_chassis_flags == {"abs_enabled": False, "tcs_enabled": False, "esc_enabled": False}
+    assert "协调 ABS-DYC 已接管原厂 ABS 与 ESC" in result.warnings
+
+
+def test_strategy_vehicle_and_map_restrictions(residual_catalog):
+    profile = VehicleDrivingSystemProfile(driver_policy_id="residual", planner_id="frenet_lattice", tracker_id="mpc")
+    ok = validate_profile_compatibility(profile, residual_catalog, vehicle_id=CAR_ID, map_id=FLAGSHIPS[0])
+    bad = validate_profile_compatibility(profile, residual_catalog, vehicle_id="other", map_id=FLAGSHIPS[1])
+    assert ok.ok and not bad.ok
+    assert len(bad.errors) == 2
+
+
+def test_takeover_ramps_caps_steering_and_returns_cleanly():
+    machine = TakeoverStateMachine()
+    human = Control(steering=-0.4, throttle=0.2)
+    assert machine.step(human, Control(), FIXED_DT) == human
+    human = Control(throttle=0.2)
+    ai = Control(steering=0.8, throttle=0.7)
+    assert machine.request_engage()
+    assert machine.state == "BLENDING_TO_AI"
+    prev = -0.4
+    for _ in range(30):
+        cmd = machine.step(human, ai, FIXED_DT)
+        assert abs(cmd.steering - prev) <= 3 * FIXED_DT + 1e-10
+        prev = cmd.steering
+    assert machine.state == "AI_ACTIVE" and machine.blend_alpha == 1
+    machine.request_disengage()
+    assert machine.state == "BLENDING_TO_MANUAL"
+    for _ in range(45):
+        cmd = machine.step(human, ai, FIXED_DT)
+        assert abs(cmd.steering - prev) <= 3 * FIXED_DT + 1e-10
+        prev = cmd.steering
+    assert machine.state == "MANUAL" and cmd == human
+
+
+@pytest.mark.parametrize("human,keys", [(Control(steering=0.26), False), (Control(brake=0.21), False), (Control(), True)])
+def test_takeover_immediate_human_override(human, keys):
+    machine = TakeoverStateMachine()
+    machine.request_engage()
+    machine.step(Control(), Control(throttle=1), FIXED_DT)
+    assert machine.step(human, Control(throttle=1), FIXED_DT, keyboard_override=keys) == human
+    assert machine.state == "MANUAL" and machine.blend_alpha == 0
+
+
+def test_career_lockout():
+    machine = TakeoverStateMachine(ai_allowed=False)
+    assert not machine.request_engage() and machine.notice == CAREER_LOCKOUT
+    assert not machine.request_shadow() and machine.state == "MANUAL"
+
+
+@pytest.fixture
+def live_sim():
+    sim = FastGameSimulation(53, track="endless", road_shape="hills", traffic_count=0)
+    try:
+        yield sim
+    finally:
+        sim.close()
+
+
+@pytest.mark.parametrize("fault", [np.nan, np.inf, RuntimeError("策略出错")])
+def test_runtime_failsafe_on_nonfinite_or_exception(catalog, live_sim, monkeypatch, fault):
+    runtime = DrivingSystemRuntime(PRESETS["ai_cruise"], catalog)
+    runtime.bind(live_sim, vehicle_id=CAR_ID, map_id=FLAGSHIPS[0], ai_allowed=True)
+
+    def fail(*args, **kwargs):
+        if isinstance(fault, Exception):
+            raise fault
+        return np.array([0.0, fault]), ""
+
+    monkeypatch.setattr(runtime.policy, "predict", fail)
+    assert runtime.toggle_ai()
+    result = runtime.step(Control(), FIXED_DT)
+    assert runtime.takeover.state == "FAILSAFE"
+    assert result.throttle == 0 and 0 < result.brake <= 0.2
+    assert "驾驶策略运行失败" in runtime.status()["notice"]
+    assert runtime.step(Control(), FIXED_DT) == Control()
+    assert runtime.takeover.state == "MANUAL"
+
+
+def test_runtime_shadow_and_20_hz_hold(catalog, live_sim, monkeypatch):
+    runtime = DrivingSystemRuntime(PRESETS["ai_cruise"], catalog)
+    runtime.bind(live_sim, vehicle_id=CAR_ID, map_id=FLAGSHIPS[0], ai_allowed=True)
+    calls = 0
+
+    def predict(obs, dt):
+        nonlocal calls
+        assert obs.shape == (44,) and dt == 0.05
+        calls += 1
+        return np.array([-0.5, 0.8]), "影子测试"
+
+    monkeypatch.setattr(runtime.policy, "predict", predict)
+    assert runtime.toggle_shadow()
+    human = Control(steering=0.75, throttle=0.1)
+    for _ in range(12):
+        assert runtime.step(human, FIXED_DT) is human
+    assert calls == 2
+    assert runtime.status()["shadow_steer"] == -0.5
+    assert runtime.build_xray_packet("海滨").startswith("AIXRAY 2 ")
+    assert runtime.build_traj_points()[1]
+
+
+@pytest.mark.parametrize("assist", ["acc", "lka"])
+def test_partial_assists_yield_to_ai_and_resume_in_manual(catalog, live_sim, assist):
+    runtime = DrivingSystemRuntime(replace(PRESETS["ai_cruise"], assist_mode=assist), catalog)
+    runtime.bind(live_sim, vehicle_id=CAR_ID, map_id=FLAGSHIPS[0], ai_allowed=True)
+    live_sim._raw.speed = 12.0
+    live_sim._raw.heading = 8.0
+    live_sim._raw.on_asphalt = 1
+    human = Control(steering=0.12) if assist == "acc" else Control(throttle=0.4, brake=0.12)
+    assisted = runtime.step(human, FIXED_DT)
+    assert runtime.assist_active
+    if assist == "acc":
+        assert assisted.steering == human.steering and assisted.throttle > 0
+    else:
+        assert assisted.steering != human.steering
+        assert (assisted.throttle, assisted.brake) == (human.throttle, human.brake)
+
+    assert runtime.toggle_ai()
+    for _ in range(31):
+        runtime.step(human, FIXED_DT)
+        assert not runtime.assist_active
+    assert runtime.takeover.state == "AI_ACTIVE"
+    assert runtime.step(Control(brake=0.30), FIXED_DT) == Control(brake=0.30)
+    runtime.step(human, FIXED_DT)
+    assert runtime.assist_active
+
+
+def test_published_ads_v1_residual_uses_embedded_normalization(catalog, live_sim):
+    source = catalog.strategies[PPO]
+    model = NumpyMLPModel.random_init(72, hidden=8, seed=17)
+    model.obs_mean = np.full(72, 0.5, dtype=np.float32)
+    model.obs_std = np.full(72, 2.0, dtype=np.float32)
+    staging = catalog.published_dir.parent / "ads-v1.npz"
+    model.save_npz(staging)
+    payload = staging.read_bytes()
+    manifest = dict(
+        source.manifest, id="ads_residual_v1", runtime_format="numpy_mlp_v1", observation_contract="obs-72d-v1",
+        action_contract="residual-frenet-2d-v1", obs_dim=72, hidden_sizes=[8, 8], weights_sha256=sha256(payload).hexdigest(),
+        requires_planner="frenet_lattice", compatible_trackers=["stanley"],
+    )
+    write_package(catalog.published_dir, manifest, payload)
+    catalog.refresh()
+    entry = catalog.strategies["ads_residual_v1"]
+    assert entry.compatible, entry.incompatible_reason
+    loaded = load_model(entry)
+    observation = np.ones(72, dtype=np.float32)
+    normalized = (observation - model.obs_mean) / model.obs_std
+    model.obs_mean = model.obs_std = None
+    assert np.allclose(loaded.predict(observation)[0], model.predict(normalized)[0])
+    profile = VehicleDrivingSystemProfile(
+        driver_policy_id=entry.id, planner_id="frenet_lattice", tracker_id="stanley",
+    )
+    runtime = DrivingSystemRuntime(profile, catalog)
+    runtime.bind(live_sim, vehicle_id=CAR_ID, map_id=FLAGSHIPS[0], ai_allowed=True)
+    assert runtime.toggle_ai()
+    runtime.step(Control(), FIXED_DT)
+    assert runtime.trajectory is not None
+
+
+@pytest.mark.parametrize("map_id", FLAGSHIPS)
+@pytest.mark.parametrize("strategy,tracker", [
+    (PPO, "none"), (RULE, "none"), (CLASSIC, "mpc"), (CLASSIC, "pure_pursuit"), (CLASSIC, "stanley"),
+])
+def test_closed_loop_flagship_worlds(catalog, map_id, strategy, tracker):
+    map_spec = bridge.MAP_BY_ID[map_id]
+    config = vehicle_design(CAR_ID).config
+    sim = FastGameSimulation(
+        map_spec.seed, track=map_spec.track, road_shape=map_spec.road_shape, config=config, traffic_count=0,
+    )
+    try:
+        profile = VehicleDrivingSystemProfile(
+            driver_policy_id=strategy, planner_id="none" if tracker == "none" else "frenet_lattice", tracker_id=tracker,
+        )
+        runtime = DrivingSystemRuntime(profile, catalog)
+        runtime.bind(sim, vehicle_id=CAR_ID, map_id=map_id, ai_allowed=True)
+        assert runtime.toggle_ai(), runtime.status()
+        start = sim._raw.road_s
+        for _ in range(720):
+            sim.step(runtime.step(Control(), FIXED_DT))
+        assert runtime.takeover.state == "AI_ACTIVE", runtime.status()
+        assert sim.road.delta(sim._raw.road_s, start) > 15
+        assert sim.collision_count == 0
+        assert sim.solver_diagnostics.emergency_damped_count == 0
+    finally:
+        sim.close()
+
+
+def test_vehicle_profile_persists_across_car_map_and_host_restart(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    first = VehicleDrivingSystemProfile(
+        preset_name="lab_custom", handling_mode="simulation", driver_policy_id=RULE, assist_mode="lka",
+        chassis=ChassisConfig(mode="coord_abs_dyc", feedback="sensor_ekf", tcs_enabled=False),
+    )
+    second_id = next(car.design_id for car in bridge.GARAGE_CARS if car.design_id != CAR_ID)
+    host = bridge.UE5GameHost(65500, disable_audio=True, physics_backend="fast_cpp")
+    workspace_path = host.workspace_path
+    try:
+        host._apply_command(1, {"op": "set_driving_system", "driving_system": first.to_dict()})
+        assert host.vehicle.driving_profile == first
+        host._apply_command(2, {"op": "select_car", "design_id": second_id})
+        assert host.vehicle.driving_profile == VehicleDrivingSystemProfile.from_legacy(host.vehicle.config, None)
+        host._apply_command(3, {"op": "set_abs", "enabled": False})
+        host._apply_command(4, {"op": "select_car", "design_id": CAR_ID})
+        host._apply_command(5, {"op": "select_map", "map_id": "metro-interchange"})
+        assert host.vehicle.driving_profile == first
+        assert host.session.simulation._chassis_controller.feedback_source == "sensor_ekf"
+        host._apply_command(6, {"op": "start_free_drive"})
+        assert host.session.driving_mode is bridge.DrivingMode.SIMULATION
+        assert not host.session.tcs_enabled
+    finally:
+        host.close()
+    assert WorkspaceVehicle.load(workspace_path).driving_profile == first
+    saved = WorkspaceVehicle.load(tmp_path / "CoastalDrive/career-garage" / f"{second_id}.json")
+    assert not saved.driving_profile.chassis.abs_enabled
+
+    reopened = bridge.UE5GameHost(65500, disable_audio=True, physics_backend="fast_cpp")
+    try:
+        assert reopened.vehicle.driving_profile == first
+        assert reopened.session.simulation.controller_profile == first.chassis.controller_profile()
+    finally:
+        reopened.close()
+
+
+def test_workspace_legacy_controller_and_electronics_are_migrated(tmp_path):
+    design = vehicle_design(CAR_ID)
+    profile = ChassisConfig(mode="coord_abs_dyc", feedback="observer", tcs_enabled=False)
+    vehicle = WorkspaceVehicle(CAR_ID, design.config).with_driving_system(VehicleDrivingSystemProfile(chassis=profile))
+    path = tmp_path / "vehicle.json"
+    vehicle.save(path)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document.pop("driving_system")
+    path.write_text(json.dumps(document), encoding="utf-8")
+    migrated = WorkspaceVehicle.load(path)
+    assert migrated.driving_system["chassis"]["feedback"] == "observer"
+    assert migrated.driving_profile.chassis == profile
+    assert migrated.controller_profile == profile.controller_profile()

@@ -492,3 +492,54 @@ def test_snapshot_physics_telemetry_and_legacy_buffer():
         assert legacy_buffer[old_size:] == marker
     finally:
         sim.close()
+
+
+@pytest.mark.parametrize("feedback", ["truth", "sensor_ekf", "observer"])
+def test_coordinated_chassis_disables_native_abs_esc_and_tracks_estimate(feedback):
+    from dataclasses import replace
+
+    from vehicle_config import CAR
+
+    cfg = replace(CAR, traction=replace(CAR.traction, tcs_enabled=False))
+    sim = FastGameSimulation(0, track="endless", traffic_count=0, config=cfg)
+    try:
+        assert (sim._make_world_config().abs_enabled, sim._make_world_config().esc_enabled) == (1, 1)
+        sim.set_controller_profile({"mode": "coord_abs_dyc", "feedback": feedback})
+        world = sim._make_world_config()
+        assert (world.abs_enabled, world.tcs_enabled, world.esc_enabled) == (0, 0, 0)
+        assert sim._chassis_controller.feedback_source == feedback
+        for _ in range(360):
+            sim.step(Control(throttle=0.65))
+        assert sim._raw.speed > 1.5
+        sim.step(VehicleCommand(brake=0.5))
+        assert sim.last_vehicle_command.wheel_brakes is not None
+        assert sim._chassis_controller.telemetry()["feedback_source"] == feedback
+        sim.set_controller_profile({"mode": "stock_esc"})
+        assert sim._chassis_controller is None
+        world = sim._make_world_config()
+        assert (world.abs_enabled, world.tcs_enabled, world.esc_enabled) == (1, 0, 1)
+    finally:
+        sim.close()
+
+
+def test_coordinated_chassis_yaw_intervention_without_driver_brake():
+    sim = FastGameSimulation(0, track="endless", traffic_count=0,
+                             controller_profile={"mode": "coord_abs_dyc"})
+    try:
+        for _ in range(600):
+            sim.step(Control(throttle=0.7))
+        assert sim._raw.speed > 5.0
+        sim.step(VehicleCommand())
+        assert sim.last_vehicle_command.wheel_brakes is None
+        # 注入侧滑读数和超额横摆，验证控制分支及真实提交到原生分轮制动的命令。
+        sim._raw.sideslip = 5.0
+        sim._raw.yaw_rate = 0.65
+        sim._cached_snapshot = None
+        sim.step(VehicleCommand())
+        pressures = sim.last_vehicle_command.wheel_brakes
+        assert pressures is not None and max(pressures) > 0.0
+        assert max(pressures) > min(pressures)
+        assert sim.last_vehicle_command.brake == 0.0
+        assert sim._c_cmd.has_wheel_brakes == 1
+    finally:
+        sim.close()

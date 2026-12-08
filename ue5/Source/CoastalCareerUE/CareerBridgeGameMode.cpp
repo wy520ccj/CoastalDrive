@@ -436,7 +436,6 @@ namespace
         if (Low == TEXT("settings")) { OutScreen = EAtelierScreen::Settings; return true; }
         if (Low == TEXT("maps") || Low == TEXT("mapselect")) { OutScreen = EAtelierScreen::MapSelect; return true; }
         if (Low == TEXT("endless") || Low == TEXT("endlesshighway") || Low == TEXT("highway")) { OutScreen = EAtelierScreen::EndlessHighway; return true; }
-        if (Low == TEXT("aitraining")) { OutScreen = EAtelierScreen::AiTraining; return true; }
         return false;
     }
 
@@ -1083,148 +1082,50 @@ void ACareerBridgeGameMode::OpenGarageFrom(EAtelierScreen ReturnTarget)
     NavigateTo(EAtelierScreen::Garage);
 }
 
-FString ACareerBridgeGameMode::MapIdForAiScenario(const FString& ScenarioId) const
+const FDrivingPolicyOption* ACareerBridgeGameMode::FindDrivingPolicyById(const FString& PolicyId) const
 {
-    if (ScenarioId == TEXT("ridge-club") || ScenarioId == TEXT("mountain-touge")) return TEXT("mountain-touge");
-    if (ScenarioId == TEXT("coastal-loop") || ScenarioId == TEXT("adversarial-amber")
-        || ScenarioId == TEXT("metro-interchange"))
+    for (const FDrivingPolicyOption& Opt : DrivingPolicies)
     {
-        return TEXT("metro-interchange");
+        if (Opt.Id == PolicyId)
+        {
+            return &Opt;
+        }
     }
-    return TEXT("coastal-corridor");
+    return nullptr;
 }
 
-void ACareerBridgeGameMode::LaunchAiTrialOnScenario(
-    const FString& ScenarioId,
-    const FString& SurfaceId,
-    int32 TrafficCount,
-    const FString& ChallengeId)
+void ACareerBridgeGameMode::SendDrivingSystemConfig(const FVehicleDrivingSystemConfig& Cfg)
 {
-    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
-    const FSimMapItem* Map = FindMapById(TargetMapId);
-    const FString JsonCmd = FString::Printf(
-        TEXT("{\"op\":\"trial_ai_training\",\"challenge_id\":\"%s\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
-        *ChallengeId, *ScenarioId, *SurfaceId, TrafficCount);
-    if (!Map || IsOnUeLevel(Map->UeLevel))
+    DrivingSystem = Cfg;
+    bAbsEnabled = Cfg.bAbsEnabled;
+    bTcsEnabled = Cfg.bTcsEnabled;
+    bEscEnabled = Cfg.bEscEnabled;
+    DrivingModeStr = Cfg.HandlingMode;
+
+    const auto Esc = [](const FString& In) -> FString
     {
-        SendJsonCommand(JsonCmd);
-        return;
-    }
-    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
-    bLevelTransitioning = true;
-    bLaunchingRun = true;
-    StatusNotice = TEXT("载入赛道带教场景…");
+        FString Out = In;
+        Out.ReplaceInline(TEXT("\\"), TEXT("\\\\"));
+        Out.ReplaceInline(TEXT("\""), TEXT("\\\""));
+        return Out;
+    };
+    const FString Json = FString::Printf(
+        TEXT("{\"op\":\"set_driving_system\",\"driving_system\":{\"preset_name\":\"%s\",\"handling_mode\":\"%s\",\"driver_policy_id\":\"%s\",\"planner_id\":\"%s\",\"tracker_id\":\"%s\",\"assist_mode\":\"%s\",\"shadow_mode_default\":%s,\"chassis\":{\"mode\":\"%s\",\"version\":\"%s\",\"feedback\":\"%s\",\"abs_enabled\":%s,\"tcs_enabled\":%s,\"esc_enabled\":%s}}}"),
+        *Esc(Cfg.PresetName),
+        *Esc(Cfg.HandlingMode),
+        *Esc(Cfg.DriverPolicyId),
+        *Esc(Cfg.PlannerId),
+        *Esc(Cfg.TrackerId),
+        *Esc(Cfg.AssistMode),
+        Cfg.bShadowModeDefault ? TEXT("true") : TEXT("false"),
+        *Esc(Cfg.ChassisMode),
+        *Esc(Cfg.ChassisVersion),
+        *Esc(Cfg.ChassisFeedback),
+        Cfg.bAbsEnabled ? TEXT("true") : TEXT("false"),
+        Cfg.bTcsEnabled ? TEXT("true") : TEXT("false"),
+        Cfg.bEscEnabled ? TEXT("true") : TEXT("false"));
+    SendJsonCommand(Json);
     ++StateRevision;
-    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
-    ShutdownEmbeddedSimBackend();
-    ShutdownUdpBridge();
-    const FString ModeStr = Map->bIsEndless ? TEXT("endless") : TEXT("free_drive");
-    const FString Options = FString::Printf(
-        TEXT("?MapId=%s?RunMode=%s?AutoStart=2?Screen=AiTraining?AiChallenge=%s?AiScenario=%s?AiSurface=%s?AiTraffic=%d?Redirected=1"),
-        *Map->Id, *ModeStr, *ChallengeId, *ScenarioId, *SurfaceId, TrafficCount);
-    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
-}
-
-void ACareerBridgeGameMode::LaunchAiLiveEvolution(
-    const FString& ChallengeId,
-    const FString& ScenarioId,
-    const FString& SurfaceId,
-    const FString& StylePreset,
-    const FString& InitMode,
-    int32 TrafficCount)
-{
-    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
-    const FSimMapItem* Map = FindMapById(TargetMapId);
-    const FString JsonCmd = FString::Printf(
-        TEXT("{\"op\":\"start_live_evolution\",\"challenge_id\":\"%s\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"style_preset\":\"%s\",\"init_mode\":\"%s\",\"traffic\":%d}"),
-        *ChallengeId, *ScenarioId, *SurfaceId, *StylePreset, *InitMode, TrafficCount);
-    if (!Map || IsOnUeLevel(Map->UeLevel))
-    {
-        SendJsonCommand(JsonCmd);
-        return;
-    }
-    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
-    bLevelTransitioning = true;
-    bLaunchingRun = true;
-    StatusNotice = TEXT("载入 3D 群车演化赛道…");
-    ++StateRevision;
-    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
-    ShutdownEmbeddedSimBackend();
-    ShutdownUdpBridge();
-    const FString ModeStr = Map->bIsEndless ? TEXT("endless") : TEXT("free_drive");
-    const FString Options = FString::Printf(
-        TEXT("?MapId=%s?RunMode=%s?AutoStart=4?Screen=AiTraining?AiScenario=%s?AiSurface=%s?AiTraffic=%d?AiChallenge=%s?AiStyle=%s?AiInit=%s?Redirected=1"),
-        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId, TrafficCount, *ChallengeId, *StylePreset, *InitMode);
-    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
-}
-
-void ACareerBridgeGameMode::LaunchAiGrandPrix(const FString& ScenarioId, const FString& SurfaceId)
-{
-    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
-    const FSimMapItem* Map = FindMapById(TargetMapId);
-    const FString JsonCmd = FString::Printf(
-        TEXT("{\"op\":\"start_ai_grand_prix\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-        *ScenarioId, *SurfaceId);
-    if (!Map || IsOnUeLevel(Map->UeLevel))
-    {
-        SendJsonCommand(JsonCmd);
-        return;
-    }
-    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
-    bLevelTransitioning = true;
-    bLaunchingRun = true;
-    StatusNotice = TEXT("载入 6 车 AI 锦标赛赛道…");
-    ++StateRevision;
-    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
-    ShutdownEmbeddedSimBackend();
-    ShutdownUdpBridge();
-    const FString ModeStr = Map->bIsEndless ? TEXT("endless") : TEXT("free_drive");
-    const FString Options = FString::Printf(
-        TEXT("?MapId=%s?RunMode=%s?AutoStart=5?Screen=AiTraining?AiScenario=%s?AiSurface=%s?Redirected=1"),
-        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId);
-    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
-}
-
-void ACareerBridgeGameMode::LaunchAiRival1v1(const FString& ScenarioId, const FString& SurfaceId)
-{
-    const FString TargetMapId = MapIdForAiScenario(ScenarioId);
-    const FSimMapItem* Map = FindMapById(TargetMapId);
-    const FString JsonCmd = FString::Printf(
-        TEXT("{\"op\":\"start_ai_rival_1v1\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-        *ScenarioId, *SurfaceId);
-    if (!Map || IsOnUeLevel(Map->UeLevel))
-    {
-        SendJsonCommand(JsonCmd);
-        return;
-    }
-    if (bLevelTransitioning || Map->UeLevel.IsEmpty()) return;
-    bLevelTransitioning = true;
-    bLaunchingRun = true;
-    StatusNotice = TEXT("载入 1v1 宿敌对决赛道…");
-    ++StateRevision;
-    SendJsonCommand(TEXT("{\"op\":\"set_music_preview\",\"enabled\":false}"));
-    ShutdownEmbeddedSimBackend();
-    ShutdownUdpBridge();
-    const FString ModeStr = Map->bIsEndless ? TEXT("endless") : TEXT("free_drive");
-    const FString Options = FString::Printf(
-        TEXT("?MapId=%s?RunMode=%s?AutoStart=6?Screen=AiTraining?AiScenario=%s?AiSurface=%s?Redirected=1"),
-        *Map->Id, *ModeStr, *ScenarioId, *SurfaceId);
-    UGameplayStatics::OpenLevel(this, FName(*Map->UeLevel), true, Options);
-}
-
-void ACareerBridgeGameMode::OpenAiTraining()
-{
-    const FSimMapItem* Map = FindMapById(TEXT("coastal-corridor"));
-    if (!Map)
-    {
-        return;
-    }
-    if (IsOnUeLevel(Map->UeLevel))
-    {
-        NavigateTo(EAtelierScreen::AiTraining);
-        return;
-    }
-    SwitchToLevel(Map->UeLevel, Map->Id, Map->DefaultEventId, TEXT("endless"), false, TEXT("AiTraining"));
 }
 
 void ACareerBridgeGameMode::NavigateBack()
@@ -3054,300 +2955,98 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
     Root->TryGetNumberField(TEXT("telemetry_frames"), TelemetryFrames);
     Root->TryGetBoolField(TEXT("ai_enabled"), bAiDrivingEnabled);
     Root->TryGetBoolField(TEXT("ai_xray_enabled"), bAiXrayEnabled);
-    Root->TryGetBoolField(TEXT("ai_demo_recording"), bAiDemoRecording);
-    Root->TryGetBoolField(TEXT("ai_dagger_capturing"), bAiDaggerCapturing);
-    Root->TryGetNumberField(TEXT("ai_demo_frames"), AiDemoBufferedFrames);
-    Root->TryGetStringField(TEXT("ai_ghost_label"), AiGhostLabel);
-    Root->TryGetBoolField(TEXT("ai_training_trial"), bAiTrainingTrial);
     Root->TryGetStringField(TEXT("ai_label"), AiStatusLabel);
-    if (const TSharedPtr<FJsonObject>* Training = nullptr;
-        Root->TryGetObjectField(TEXT("ai_training"), Training) && Training && Training->IsValid())
+    if (const TSharedPtr<FJsonObject>* DrvObj = nullptr;
+        Root->TryGetObjectField(TEXT("driving_system"), DrvObj) && DrvObj && DrvObj->IsValid())
     {
-        const FJsonObject& Data = **Training;
-        Data.TryGetStringField(TEXT("status"), AiTrainingStatus);
-        AiTrainingPhaseLabel.Reset();
-        Data.TryGetStringField(TEXT("phase_label"), AiTrainingPhaseLabel);
-        AiLastFailureSpot.Reset();
-        Data.TryGetStringField(TEXT("last_failure_spot"), AiLastFailureSpot);
-        Data.TryGetStringField(TEXT("ghost_opponent"), AiGhostOpponent);
-        Data.TryGetStringField(TEXT("scenario_id"), AiTrainingScenarioId);
-        Data.TryGetStringField(TEXT("scenario_name"), AiTrainingScenarioName);
-        Data.TryGetStringField(TEXT("surface_id"), AiTrainingSurfaceId);
-        Data.TryGetStringField(TEXT("surface_name"), AiTrainingSurfaceName);
-        AiHistoryScenarioId = AiTrainingScenarioId;
-        AiHistorySurfaceId = AiTrainingSurfaceId;
-        Data.TryGetStringField(TEXT("history_scenario_id"), AiHistoryScenarioId);
-        Data.TryGetStringField(TEXT("history_surface_id"), AiHistorySurfaceId);
-        Data.TryGetStringField(TEXT("algo"), AiTrainingAlgo);
-        Data.TryGetNumberField(TEXT("hidden_dim"), AiTrainingHiddenDim);
-        Data.TryGetStringField(TEXT("init_mode"), AiTrainingInitMode);
-        Data.TryGetBoolField(TEXT("curriculum"), bAiTrainingCurriculum);
-        Data.TryGetNumberField(TEXT("curriculum_stage"), AiTrainingCurriculumStage);
-        Data.TryGetStringField(TEXT("curriculum_label"), AiTrainingCurriculumLabel);
-        Data.TryGetStringField(TEXT("advice"), AiTrainingAdvice);
-        Data.TryGetStringField(TEXT("driver_id"), AiTrainingDriverId);
-        Data.TryGetStringField(TEXT("driver_name"), AiTrainingDriverName);
-        Data.TryGetNumberField(TEXT("generation"), AiTrainingGeneration);
-        Data.TryGetStringField(TEXT("license_tier"), AiTrainingLicenseTier);
-        Data.TryGetNumberField(TEXT("license_score"), AiTrainingLicenseScore);
-        Data.TryGetNumberField(TEXT("elapsed"), AiTrainingElapsed);
-        Data.TryGetNumberField(TEXT("duration"), AiTrainingDuration);
-        Data.TryGetNumberField(TEXT("train_duration"), AiTrainingPreferredDuration);
-        Data.TryGetNumberField(TEXT("updates"), AiTrainingUpdates);
-        Data.TryGetNumberField(TEXT("total_env_steps"), AiTrainingTotalSteps);
-        Data.TryGetNumberField(TEXT("steps_per_sec"), AiTrainingStepsPerSec);
-        Data.TryGetNumberField(TEXT("best_collisions"), AiTrainingCollisions);
-        Data.TryGetNumberField(TEXT("best_overtakes"), AiTrainingOvertakes);
-        Data.TryGetNumberField(TEXT("traffic"), AiTrainingTrafficCount);
-        Data.TryGetNumberField(TEXT("rate_index"), AiTrainingRate);
-        Data.TryGetNumberField(TEXT("explore_index"), AiTrainingExplore);
-        Data.TryGetBoolField(TEXT("use_demos"), bAiTrainingUseDemos);
-        Data.TryGetStringField(TEXT("reward_preset"), AiTrainingRewardPreset);
-        if (const TSharedPtr<FJsonObject>* Rw = nullptr;
-            Data.TryGetObjectField(TEXT("reward_weights"), Rw) && Rw && Rw->IsValid())
+        const FJsonObject& D = **DrvObj;
+        D.TryGetStringField(TEXT("preset_name"), DrivingSystem.PresetName);
+        D.TryGetStringField(TEXT("handling_mode"), DrivingSystem.HandlingMode);
+        D.TryGetStringField(TEXT("driver_policy_id"), DrivingSystem.DriverPolicyId);
+        D.TryGetStringField(TEXT("planner_id"), DrivingSystem.PlannerId);
+        D.TryGetStringField(TEXT("tracker_id"), DrivingSystem.TrackerId);
+        D.TryGetStringField(TEXT("assist_mode"), DrivingSystem.AssistMode);
+        D.TryGetBoolField(TEXT("shadow_mode_default"), DrivingSystem.bShadowModeDefault);
+        if (const TSharedPtr<FJsonObject>* ChObj = nullptr;
+            D.TryGetObjectField(TEXT("chassis"), ChObj) && ChObj && ChObj->IsValid())
         {
-            double Wv = 1.0;
-            if ((*Rw)->TryGetNumberField(TEXT("speed_weight"), Wv)) AiTrainingRewardWeights[0] = static_cast<float>(Wv);
-            if ((*Rw)->TryGetNumberField(TEXT("safety_weight"), Wv)) AiTrainingRewardWeights[1] = static_cast<float>(Wv);
-            if ((*Rw)->TryGetNumberField(TEXT("lane_weight"), Wv)) AiTrainingRewardWeights[2] = static_cast<float>(Wv);
-            if ((*Rw)->TryGetNumberField(TEXT("smooth_weight"), Wv)) AiTrainingRewardWeights[3] = static_cast<float>(Wv);
-            if ((*Rw)->TryGetNumberField(TEXT("overtake_weight"), Wv)) AiTrainingRewardWeights[4] = static_cast<float>(Wv);
+            (*ChObj)->TryGetStringField(TEXT("mode"), DrivingSystem.ChassisMode);
+            (*ChObj)->TryGetStringField(TEXT("version"), DrivingSystem.ChassisVersion);
+            (*ChObj)->TryGetStringField(TEXT("feedback"), DrivingSystem.ChassisFeedback);
+            (*ChObj)->TryGetBoolField(TEXT("abs_enabled"), DrivingSystem.bAbsEnabled);
+            (*ChObj)->TryGetBoolField(TEXT("tcs_enabled"), DrivingSystem.bTcsEnabled);
+            (*ChObj)->TryGetBoolField(TEXT("esc_enabled"), DrivingSystem.bEscEnabled);
         }
-        bAiTrainingStateSynced = true;
-        Data.TryGetNumberField(TEXT("demo_count"), AiTrainingDemoCount);
-        Data.TryGetNumberField(TEXT("dagger_count"), AiTrainingDaggerCount);
-        AiScenarioDemoCounts.Reset();
-        if (const TSharedPtr<FJsonObject>* ScDemos = nullptr;
-            Data.TryGetObjectField(TEXT("scenario_demo_counts"), ScDemos) && ScDemos && ScDemos->IsValid())
+    }
+    if (const TSharedPtr<FJsonObject>* StObj = nullptr;
+        Root->TryGetObjectField(TEXT("driving_status"), StObj) && StObj && StObj->IsValid())
+    {
+        const FJsonObject& S = **StObj;
+        S.TryGetStringField(TEXT("control_state"), DrivingStatus.ControlState);
+        S.TryGetBoolField(TEXT("ai_allowed"), DrivingStatus.bAiAllowed);
+        S.TryGetBoolField(TEXT("ai_ready"), DrivingStatus.bAiReady);
+        DrivingStatus.AiBlockedReason.Reset();
+        S.TryGetStringField(TEXT("ai_blocked_reason"), DrivingStatus.AiBlockedReason);
+        S.TryGetStringField(TEXT("active_policy_name"), DrivingStatus.ActivePolicyName);
+        S.TryGetStringField(TEXT("active_stack_label"), DrivingStatus.ActiveStackLabel);
+        S.TryGetStringField(TEXT("chassis_label"), DrivingStatus.ChassisLabel);
+        S.TryGetBoolField(TEXT("shadow_active"), DrivingStatus.bShadowActive);
+        double Val = 0.0;
+        if (S.TryGetNumberField(TEXT("blend_alpha"), Val)) DrivingStatus.BlendAlpha = static_cast<float>(Val);
+        if (S.TryGetNumberField(TEXT("shadow_steer"), Val)) DrivingStatus.ShadowSteer = static_cast<float>(Val);
+        if (S.TryGetNumberField(TEXT("shadow_throttle"), Val)) DrivingStatus.ShadowThrottle = static_cast<float>(Val);
+        if (S.TryGetNumberField(TEXT("shadow_brake"), Val)) DrivingStatus.ShadowBrake = static_cast<float>(Val);
+        DrivingStatus.Notice.Reset();
+        S.TryGetStringField(TEXT("notice"), DrivingStatus.Notice);
+    }
+    if (const TSharedPtr<FJsonObject>* CatObj = nullptr;
+        Root->TryGetObjectField(TEXT("driving_catalog"), CatObj) && CatObj && CatObj->IsValid())
+    {
+        const FJsonObject& C = **CatObj;
+        DrivingPolicies.Reset();
+        if (const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr; C.TryGetArrayField(TEXT("policies"), Arr) && Arr)
         {
-            for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ScDemos)->Values)
+            for (const TSharedPtr<FJsonValue>& V : *Arr)
             {
-                if (Pair.Value.IsValid())
-                {
-                    AiScenarioDemoCounts.Add(Pair.Key, FMath::Max(0, static_cast<int32>(Pair.Value->AsNumber())));
-                }
+                const TSharedPtr<FJsonObject>* Obj = nullptr;
+                if (!V.IsValid() || !V->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
+                FDrivingPolicyOption Opt;
+                (*Obj)->TryGetStringField(TEXT("id"), Opt.Id);
+                (*Obj)->TryGetStringField(TEXT("display_name"), Opt.DisplayName);
+                (*Obj)->TryGetStringField(TEXT("version"), Opt.Version);
+                (*Obj)->TryGetStringField(TEXT("algorithm"), Opt.Algorithm);
+                (*Obj)->TryGetStringField(TEXT("action_kind"), Opt.ActionKind);
+                (*Obj)->TryGetStringField(TEXT("requires_planner"), Opt.RequiresPlanner);
+                (*Obj)->TryGetBoolField(TEXT("compatible"), Opt.bCompatible);
+                (*Obj)->TryGetStringField(TEXT("incompatible_reason"), Opt.IncompatibleReason);
+                (*Obj)->TryGetStringField(TEXT("source"), Opt.Source);
+                (*Obj)->TryGetStringField(TEXT("eval_summary"), Opt.EvalSummary);
+                DrivingPolicies.Add(MoveTemp(Opt));
             }
         }
-        AiTrainingBaselineM = -1.0;
-        AiTrainingBestM = -1.0;
-        AiTrainingBaselineSpeedKmh = -1.0;
-        AiTrainingBestSpeedKmh = -1.0;
-        AiTrainingBestSafetyPct = -1.0;
-        Data.TryGetNumberField(TEXT("baseline_m"), AiTrainingBaselineM);
-        Data.TryGetNumberField(TEXT("best_m"), AiTrainingBestM);
-        Data.TryGetNumberField(TEXT("baseline_speed_kmh"), AiTrainingBaselineSpeedKmh);
-        Data.TryGetNumberField(TEXT("best_speed_kmh"), AiTrainingBestSpeedKmh);
-        Data.TryGetNumberField(TEXT("best_safety_pct"), AiTrainingBestSafetyPct);
-
-        const auto ReadFloatArr = [&Data](const TCHAR* Key, TArray<float>& Dest)
+        const auto ReadNamedList = [&C](const TCHAR* Key, TArray<FDrivingNamedOption>& Out)
         {
-            Dest.Reset();
-            if (const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr; Data.TryGetArrayField(Key, Arr) && Arr)
+            Out.Reset();
+            if (const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr; C.TryGetArrayField(Key, Arr) && Arr)
             {
-                for (const TSharedPtr<FJsonValue>& Item : *Arr)
+                for (const TSharedPtr<FJsonValue>& V : *Arr)
                 {
-                    Dest.Add(static_cast<float>(Item->AsNumber()));
+                    const TSharedPtr<FJsonObject>* Obj = nullptr;
+                    if (!V.IsValid() || !V->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
+                    FDrivingNamedOption Item;
+                    (*Obj)->TryGetStringField(TEXT("id"), Item.Id);
+                    (*Obj)->TryGetStringField(TEXT("display_name"), Item.DisplayName);
+                    Out.Add(MoveTemp(Item));
                 }
             }
         };
-        ReadFloatArr(TEXT("points"), AiTrainingPoints);
-        ReadFloatArr(TEXT("speed_points"), AiTrainingSpeedPoints);
-        ReadFloatArr(TEXT("safety_points"), AiTrainingSafetyPoints);
-        ReadFloatArr(TEXT("reward_points"), AiTrainingRewardPoints);
-        AiTrainingPointAccepted.Reset();
-        if (const TArray<TSharedPtr<FJsonValue>>* AccArr = nullptr;
-            Data.TryGetArrayField(TEXT("point_accepted"), AccArr) && AccArr)
-        {
-            for (const TSharedPtr<FJsonValue>& Item : *AccArr)
-            {
-                AiTrainingPointAccepted.Add(Item.IsValid() && Item->AsBool());
-            }
-        }
-
-        AiFailCollision = AiFailOffroad = AiFailStalled = AiFailFinished = AiFailTimeLimit = 0;
-        if (const TSharedPtr<FJsonObject>* Fails = nullptr;
-            Data.TryGetObjectField(TEXT("failure_counts"), Fails) && Fails && Fails->IsValid())
-        {
-            (*Fails)->TryGetNumberField(TEXT("collision"), AiFailCollision);
-            (*Fails)->TryGetNumberField(TEXT("offroad"), AiFailOffroad);
-            (*Fails)->TryGetNumberField(TEXT("stalled"), AiFailStalled);
-            (*Fails)->TryGetNumberField(TEXT("finished"), AiFailFinished);
-            (*Fails)->TryGetNumberField(TEXT("time_limit"), AiFailTimeLimit);
-        }
-
-        if (const TSharedPtr<FJsonObject>* Radar = nullptr;
-            Data.TryGetObjectField(TEXT("radar"), Radar) && Radar && Radar->IsValid())
-        {
-            (*Radar)->TryGetNumberField(TEXT("speed"), AiRadar[0]);
-            (*Radar)->TryGetNumberField(TEXT("safety"), AiRadar[1]);
-            (*Radar)->TryGetNumberField(TEXT("smooth"), AiRadar[2]);
-            (*Radar)->TryGetNumberField(TEXT("overtake"), AiRadar[3]);
-            (*Radar)->TryGetNumberField(TEXT("wet_adapt"), AiRadar[4]);
-        }
-
-        AiRoster.Reset();
-        if (const TArray<TSharedPtr<FJsonValue>>* RosterArr = nullptr;
-            Data.TryGetArrayField(TEXT("roster"), RosterArr) && RosterArr)
-        {
-            for (const TSharedPtr<FJsonValue>& Val : *RosterArr)
-            {
-                const TSharedPtr<FJsonObject>* Obj = nullptr;
-                if (!Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
-                FAiDriverItem Item;
-                (*Obj)->TryGetStringField(TEXT("driver_id"), Item.DriverId);
-                (*Obj)->TryGetStringField(TEXT("name"), Item.Name);
-                (*Obj)->TryGetStringField(TEXT("parent_id"), Item.ParentId);
-                (*Obj)->TryGetNumberField(TEXT("generation"), Item.Generation);
-                (*Obj)->TryGetStringField(TEXT("algo"), Item.Algo);
-                (*Obj)->TryGetNumberField(TEXT("hidden_dim"), Item.HiddenDim);
-                (*Obj)->TryGetStringField(TEXT("scenario_id"), Item.ScenarioId);
-                (*Obj)->TryGetStringField(TEXT("surface_id"), Item.SurfaceId);
-                (*Obj)->TryGetNumberField(TEXT("total_steps"), Item.TotalSteps);
-                (*Obj)->TryGetNumberField(TEXT("best_distance_m"), Item.BestDistanceM);
-                (*Obj)->TryGetNumberField(TEXT("best_speed_kmh"), Item.BestSpeedKmh);
-                (*Obj)->TryGetNumberField(TEXT("best_collisions"), Item.BestCollisions);
-                (*Obj)->TryGetStringField(TEXT("license_tier"), Item.LicenseTier);
-                (*Obj)->TryGetNumberField(TEXT("license_score"), Item.LicenseScore);
-                (*Obj)->TryGetNumberField(TEXT("gp_races"), Item.GpRaces);
-                (*Obj)->TryGetNumberField(TEXT("gp_wins"), Item.GpWins);
-                if (const TArray<TSharedPtr<FJsonValue>>* TagArr = nullptr;
-                    (*Obj)->TryGetArrayField(TEXT("style_tags"), TagArr) && TagArr)
-                {
-                    for (const TSharedPtr<FJsonValue>& TV : *TagArr)
-                    {
-                        if (TV.IsValid()) Item.StyleTags.Add(TV->AsString());
-                    }
-                }
-                if (const TArray<TSharedPtr<FJsonValue>>* ClArr = nullptr;
-                    (*Obj)->TryGetArrayField(TEXT("challenge_cleared"), ClArr) && ClArr)
-                {
-                    Item.ChallengeClearedCount = ClArr->Num();
-                }
-                AiRoster.Add(MoveTemp(Item));
-            }
-        }
-
-        AiDriverStyleTags.Reset();
-        if (const TArray<TSharedPtr<FJsonValue>>* ActiveTags = nullptr;
-            Data.TryGetArrayField(TEXT("style_tags"), ActiveTags) && ActiveTags)
-        {
-            for (const TSharedPtr<FJsonValue>& TV : *ActiveTags)
-            {
-                if (TV.IsValid()) AiDriverStyleTags.Add(TV->AsString());
-            }
-        }
-        Data.TryGetNumberField(TEXT("challenge_cleared_count"), AiChallengeClearedCount);
-        Data.TryGetNumberField(TEXT("challenge_total_count"), AiChallengeTotalCount);
-        Data.TryGetNumberField(TEXT("gp_races"), AiDriverGpRaces);
-        Data.TryGetNumberField(TEXT("gp_wins"), AiDriverGpWins);
-        Data.TryGetNumberField(TEXT("gp_podiums"), AiDriverGpPodiums);
-
-        AiChallenges.Reset();
-        if (const TArray<TSharedPtr<FJsonValue>>* ChArr = nullptr;
-            Data.TryGetArrayField(TEXT("challenges"), ChArr) && ChArr)
-        {
-            for (const TSharedPtr<FJsonValue>& Val : *ChArr)
-            {
-                const TSharedPtr<FJsonObject>* Obj = nullptr;
-                if (!Val.IsValid() || !Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
-                FAiChallengeItem Ch;
-                (*Obj)->TryGetStringField(TEXT("id"), Ch.Id);
-                (*Obj)->TryGetNumberField(TEXT("order"), Ch.Order);
-                (*Obj)->TryGetStringField(TEXT("title"), Ch.Title);
-                (*Obj)->TryGetStringField(TEXT("short_title"), Ch.ShortTitle);
-                (*Obj)->TryGetStringField(TEXT("subtitle"), Ch.Subtitle);
-                (*Obj)->TryGetStringField(TEXT("scenario_id"), Ch.ScenarioId);
-                (*Obj)->TryGetStringField(TEXT("surface_id"), Ch.SurfaceId);
-                (*Obj)->TryGetNumberField(TEXT("traffic"), Ch.Traffic);
-                (*Obj)->TryGetNumberField(TEXT("target_distance_m"), Ch.TargetDistanceM);
-                (*Obj)->TryGetNumberField(TEXT("max_seconds"), Ch.MaxSeconds);
-                (*Obj)->TryGetNumberField(TEXT("min_speed_kmh"), Ch.MinSpeedKmh);
-                (*Obj)->TryGetNumberField(TEXT("min_overtakes"), Ch.MinOvertakes);
-                (*Obj)->TryGetStringField(TEXT("default_init_mode"), Ch.DefaultInitMode);
-                (*Obj)->TryGetStringField(TEXT("recommended_style"), Ch.RecommendedStyle);
-                (*Obj)->TryGetBoolField(TEXT("beat_rule"), Ch.bBeatRule);
-                (*Obj)->TryGetBoolField(TEXT("cleared"), Ch.bCleared);
-                AiChallenges.Add(MoveTemp(Ch));
-            }
-        }
-
-        AiScenarioRecords.Reset();
-        if (const TSharedPtr<FJsonObject>* ScRecs = nullptr;
-            Data.TryGetObjectField(TEXT("scenario_records"), ScRecs) && ScRecs && ScRecs->IsValid())
-        {
-            for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ScRecs)->Values)
-            {
-                const TSharedPtr<FJsonObject>* RecObj = nullptr;
-                if (!Pair.Value.IsValid() || !Pair.Value->TryGetObject(RecObj) || !RecObj || !RecObj->IsValid())
-                {
-                    continue;
-                }
-                FAiScenarioRecord Rec;
-                (*RecObj)->TryGetNumberField(TEXT("best_m"), Rec.BestDistanceM);
-                (*RecObj)->TryGetNumberField(TEXT("best_speed_kmh"), Rec.BestSpeedKmh);
-                (*RecObj)->TryGetNumberField(TEXT("best_collisions"), Rec.BestCollisions);
-                (*RecObj)->TryGetNumberField(TEXT("best_safety_pct"), Rec.BestSafetyPct);
-                (*RecObj)->TryGetNumberField(TEXT("best_overtakes"), Rec.BestOvertakes);
-                if (Rec.BestDistanceM >= 0.0)
-                {
-                    AiScenarioRecords.Add(Pair.Key, Rec);
-                }
-            }
-        }
-
-        AiLicenseItems.Reset();
-        AiLicenseTierNote.Reset();
-        bHasAiWeakestExam = false;
-        if (const TSharedPtr<FJsonObject>* Lic = nullptr;
-            Data.TryGetObjectField(TEXT("license_report"), Lic) && Lic && Lic->IsValid())
-        {
-            (*Lic)->TryGetStringField(TEXT("tier_note"), AiLicenseTierNote);
-            if (const TSharedPtr<FJsonObject>* WeakObj = nullptr;
-                (*Lic)->TryGetObjectField(TEXT("weakest_item"), WeakObj) && WeakObj && WeakObj->IsValid())
-            {
-                FAiLicenseItem Weak;
-                (*WeakObj)->TryGetStringField(TEXT("label"), Weak.Label);
-                (*WeakObj)->TryGetStringField(TEXT("scenario_id"), Weak.ScenarioId);
-                (*WeakObj)->TryGetStringField(TEXT("surface_id"), Weak.SurfaceId);
-                (*WeakObj)->TryGetNumberField(TEXT("traffic"), Weak.Traffic);
-                (*WeakObj)->TryGetNumberField(TEXT("score"), Weak.Score);
-                if (!Weak.ScenarioId.IsEmpty())
-                {
-                    AiWeakestExamItem = MoveTemp(Weak);
-                    bHasAiWeakestExam = true;
-                }
-            }
-            if (const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
-                (*Lic)->TryGetArrayField(TEXT("items"), Items) && Items)
-            {
-                for (const TSharedPtr<FJsonValue>& Val : *Items)
-                {
-                    const TSharedPtr<FJsonObject>* Obj = nullptr;
-                    if (!Val->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
-                    FAiLicenseItem Row;
-                    (*Obj)->TryGetStringField(TEXT("label"), Row.Label);
-                    (*Obj)->TryGetStringField(TEXT("scenario_id"), Row.ScenarioId);
-                    (*Obj)->TryGetStringField(TEXT("surface_id"), Row.SurfaceId);
-                    (*Obj)->TryGetNumberField(TEXT("traffic"), Row.Traffic);
-                    (*Obj)->TryGetNumberField(TEXT("score"), Row.Score);
-                    (*Obj)->TryGetNumberField(TEXT("distance_m"), Row.DistanceM);
-                    (*Obj)->TryGetNumberField(TEXT("speed_kmh"), Row.SpeedKmh);
-                    (*Obj)->TryGetNumberField(TEXT("collisions"), Row.Collisions);
-                    (*Obj)->TryGetBoolField(TEXT("passed"), Row.bPassed);
-                    AiLicenseItems.Add(MoveTemp(Row));
-                }
-            }
-        }
+        ReadNamedList(TEXT("planners"), DrivingPlanners);
+        ReadNamedList(TEXT("trackers"), DrivingTrackers);
+        ReadNamedList(TEXT("assist_modes"), DrivingAssistModes);
+        ReadNamedList(TEXT("chassis_modes"), DrivingChassisModes);
+        ReadNamedList(TEXT("presets"), DrivingPresets);
+        ++DrivingCatalogRevision;
     }
-    AiTrainingResult.Reset();
-    if (const TSharedPtr<FJsonObject>* Trial = nullptr;
-        Root->TryGetObjectField(TEXT("ai_training_result"), Trial) && Trial && Trial->IsValid())
-    {
-        (*Trial)->TryGetStringField(TEXT("notice"), AiTrainingResult);
-    }
-    Root->TryGetStringField(TEXT("ai_arena_mode"), AiArenaMode);
-    Root->TryGetNumberField(TEXT("ai_coach_cmd"), AiCoachCmd);
-    Root->TryGetBoolField(TEXT("ai_inplace_teaching"), bAiInplaceTeaching);
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
     Root->TryGetStringField(TEXT("active_ue_level"), ActiveUeLevel);
     Root->TryGetStringField(TEXT("active_spline_name"), ActiveSplineName);
@@ -3697,45 +3396,7 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         if (RacePhaseCode == 0)
         {
             bLaunchingRun = false;
-            if (PendingAiAutoAction == 2)
-            {
-                PendingAiAutoAction = 0;
-                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("coastal-corridor") : PendingAiScenarioId;
-                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
-                StartRunJsonSafe(FString::Printf(
-                    TEXT("{\"op\":\"trial_ai_training\",\"challenge_id\":\"%s\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"traffic\":%d}"),
-                    *PendingAiChallengeId, *Sc, *Sf, PendingAiTraffic));
-            }
-            else if (PendingAiAutoAction == 4)
-            {
-                PendingAiAutoAction = 0;
-                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("coastal-corridor") : PendingAiScenarioId;
-                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
-                const FString St = PendingAiStylePreset.IsEmpty() ? TEXT("balanced") : PendingAiStylePreset;
-                const FString In = PendingAiInitMode.IsEmpty() ? TEXT("continue") : PendingAiInitMode;
-                StartRunJsonSafe(FString::Printf(
-                    TEXT("{\"op\":\"start_live_evolution\",\"challenge_id\":\"%s\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\",\"style_preset\":\"%s\",\"init_mode\":\"%s\",\"traffic\":%d}"),
-                    *PendingAiChallengeId, *Sc, *Sf, *St, *In, PendingAiTraffic));
-            }
-            else if (PendingAiAutoAction == 5)
-            {
-                PendingAiAutoAction = 0;
-                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("metro-interchange") : PendingAiScenarioId;
-                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
-                StartRunJsonSafe(FString::Printf(
-                    TEXT("{\"op\":\"start_ai_grand_prix\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-                    *Sc, *Sf));
-            }
-            else if (PendingAiAutoAction == 6)
-            {
-                PendingAiAutoAction = 0;
-                const FString Sc = PendingAiScenarioId.IsEmpty() ? TEXT("metro-interchange") : PendingAiScenarioId;
-                const FString Sf = PendingAiSurfaceId.IsEmpty() ? TEXT("dry") : PendingAiSurfaceId;
-                StartRunJsonSafe(FString::Printf(
-                    TEXT("{\"op\":\"start_ai_rival_1v1\",\"scenario_id\":\"%s\",\"surface_id\":\"%s\"}"),
-                    *Sc, *Sf));
-            }
-            else if (LaunchRunMode == TEXT("endless") || LaunchRunMode == TEXT("distance_challenge"))
+            if (LaunchRunMode == TEXT("endless") || LaunchRunMode == TEXT("distance_challenge"))
             {
                 const bool bChallenge = (LaunchRunMode == TEXT("distance_challenge"));
                 const FString UseDensity = !LaunchTrafficDensity.IsEmpty() ? LaunchTrafficDensity : TrafficDensity;
@@ -3814,37 +3475,13 @@ bool ACareerBridgeGameMode::PollHostPackets()
                 LastSnapshotTime = FPlatformTime::Seconds();
                 ParseStateJson(Line.Mid(6));
             }
+            else if (Line.StartsWith(TEXT("DRVSYS ")))
+            {
+                ParseDrvSysPacket(Line.Mid(7));
+            }
             else if (Line.StartsWith(TEXT("AIXRAY ")))
             {
                 ParseAiXrayPacket(Line.Mid(7));
-            }
-            else if (Line.StartsWith(TEXT("AIGHOST ")))
-            {
-                ParseAiGhostPacket(Line.Mid(8));
-            }
-            else if (Line.StartsWith(TEXT("AIFLEET ")))
-            {
-                ParseAiFleetPacket(Line.Mid(8));
-            }
-            else if (Line.StartsWith(TEXT("AIMARK ")))
-            {
-                ParseAiMarkPacket(Line.Mid(7));
-            }
-            else if (Line.StartsWith(TEXT("AIEVO ")))
-            {
-                ParseAiEvoPacket(Line.Mid(6));
-            }
-            else if (Line.StartsWith(TEXT("AIRACE ")))
-            {
-                ParseAiRacePacket(Line.Mid(7));
-            }
-            else if (Line.StartsWith(TEXT("AICOACH ")))
-            {
-                ParseAiCoachPacket(Line.Mid(8));
-            }
-            else if (Line.StartsWith(TEXT("ADREF ")))
-            {
-                ParseAdRefPacket(Line.Mid(6));
             }
             else if (Line.StartsWith(TEXT("ADTRAJ ")))
             {
@@ -4446,433 +4083,24 @@ bool ACareerBridgeGameMode::IsAiXrayFresh() const
     return AiXray.bActive && (FPlatformTime::Seconds() - AiXray.RecvSec) < 1.5;
 }
 
-bool ACareerBridgeGameMode::IsAiGhostCompareFresh() const
+void ACareerBridgeGameMode::ParseDrvSysPacket(const FString& Payload)
 {
-    return AiGhostCompare.bActive && (FPlatformTime::Seconds() - AiGhostCompare.RecvSec) < 1.5;
-}
-
-bool ACareerBridgeGameMode::IsAiEvoFresh() const
-{
-    return AiEvoHud.bActive && (FPlatformTime::Seconds() - AiEvoHud.RecvSec) < 2.0;
-}
-
-bool ACareerBridgeGameMode::IsAiRaceFresh() const
-{
-    return AiRaceHud.bActive && (FPlatformTime::Seconds() - AiRaceHud.RecvSec) < 2.0;
-}
-
-bool ACareerBridgeGameMode::IsAiCoachFresh() const
-{
-    return AiCoachHud.bActive && (FPlatformTime::Seconds() - AiCoachHud.RecvSec) < 2.0;
-}
-
-void ACareerBridgeGameMode::ParseAiFleetPacket(const FString& Payload)
-{
-    LatestAiFleetStates.Reset();
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    FString Head, Body;
-    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
-    {
-        AiFleetRecvSec = -10.0;
-        return;
-    }
-    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
-    if (Count <= 0 || Body.IsEmpty())
-    {
-        AiFleetRecvSec = -10.0;
-        return;
-    }
-    TArray<FString> Entries;
-    Body.ParseIntoArray(Entries, TEXT(";"), true);
-    for (const FString& Entry : Entries)
-    {
-        if (LatestAiFleetStates.Num() >= MAX_AI_FLEET_CARS) break;
-        TArray<FString> F;
-        Entry.ParseIntoArray(F, TEXT(","), false);
-        if (F.Num() < 11) continue;
-        FAiFleetCarState St;
-        St.SlotId = FCString::Atoi(*F[0]);
-        St.WorldPosCm = CdToUeLocation(FCString::Atod(*F[1]), FCString::Atod(*F[2]), FCString::Atod(*F[3]));
-        const double Hdg = FCString::Atod(*F[4]);
-        const double Pitch = FCString::Atod(*F[5]);
-        const double Roll = FCString::Atod(*F[6]);
-        St.Rot = FRotator(Pitch, CdHeadingToUeYaw(Hdg), -Roll);
-        St.SpeedMps = FCString::Atod(*F[7]);
-        St.SteerDeg = FCString::Atod(*F[8]);
-        St.Role = FCString::Atoi(*F[9]);
-        St.SkinIdx = FCString::Atoi(*F[10]);
-        if (F.Num() >= 12) St.Label = F[11];
-        LatestAiFleetStates.Add(MoveTemp(St));
-    }
-    AiFleetRecvSec = FPlatformTime::Seconds();
-}
-
-void ACareerBridgeGameMode::ParseAiMarkPacket(const FString& Payload)
-{
-    AiGateMarkers.Reset();
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    FString Head, Body;
-    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
-    {
-        AiGateMarkersRecvSec = -10.0;
-        return;
-    }
-    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
-    if (Count <= 0 || Body.IsEmpty())
-    {
-        AiGateMarkersRecvSec = -10.0;
-        return;
-    }
-    TArray<FString> Entries;
-    Body.ParseIntoArray(Entries, TEXT(";"), true);
-    for (const FString& Entry : Entries)
-    {
-        if (AiGateMarkers.Num() >= 4) break;
-        TArray<FString> F;
-        Entry.ParseIntoArray(F, TEXT(","), false);
-        if (F.Num() < 6) continue;
-        FAiGateMarker Mk;
-        Mk.Kind = FCString::Atoi(*F[0]);
-        Mk.WorldPosCm = CdToUeLocation(FCString::Atod(*F[1]), FCString::Atod(*F[2]), FCString::Atod(*F[3]));
-        Mk.YawDeg = CdHeadingToUeYaw(FCString::Atod(*F[4]));
-        Mk.DistM = FCString::Atod(*F[5]);
-        if (F.Num() >= 7) Mk.Label = F[6];
-        AiGateMarkers.Add(MoveTemp(Mk));
-    }
-    AiGateMarkersRecvSec = FPlatformTime::Seconds();
-}
-
-void ACareerBridgeGameMode::ParseAiEvoPacket(const FString& Payload)
-{
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
-    {
-        AiEvoHud.bActive = false;
-        AiEvoHud.RecvSec = -10.0;
-        return;
-    }
-    TSharedPtr<FJsonObject> Obj;
-    const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Trimmed);
-    if (!FJsonSerializer::Deserialize(Reader, Obj) || !Obj.IsValid())
-    {
-        return;
-    }
-    AiEvoHud.bActive = true;
-    Obj->TryGetNumberField(TEXT("generation"), AiEvoHud.Generation);
-    Obj->TryGetNumberField(TEXT("alive"), AiEvoHud.Alive);
-    Obj->TryGetNumberField(TEXT("total"), AiEvoHud.Total);
-    Obj->TryGetNumberField(TEXT("lead_m"), AiEvoHud.LeadM);
-    Obj->TryGetNumberField(TEXT("record_m"), AiEvoHud.RecordM);
-    Obj->TryGetNumberField(TEXT("delta_m"), AiEvoHud.DeltaM);
-    Obj->TryGetNumberField(TEXT("target_m"), AiEvoHud.TargetM);
-    Obj->TryGetNumberField(TEXT("speed_mult"), AiEvoHud.SpeedMult);
-    Obj->TryGetBoolField(TEXT("paused"), AiEvoHud.bPaused);
-    Obj->TryGetStringField(TEXT("challenge_id"), AiEvoHud.ChallengeId);
-    Obj->TryGetStringField(TEXT("challenge_title"), AiEvoHud.ChallengeTitle);
-    Obj->TryGetBoolField(TEXT("challenge_cleared"), AiEvoHud.bChallengeCleared);
-    Obj->TryGetStringField(TEXT("banner"), AiEvoHud.Banner);
-    Obj->TryGetNumberField(TEXT("total_steps"), AiEvoHud.TotalSteps);
-    Obj->TryGetNumberField(TEXT("solver_issues"), AiEvoHud.SolverIssues);
-    AiEvoHud.RecvSec = FPlatformTime::Seconds();
-}
-
-void ACareerBridgeGameMode::ParseAiRacePacket(const FString& Payload)
-{
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
-    {
-        AiRaceHud.bActive = false;
-        AiRaceHud.RecvSec = -10.0;
-        return;
-    }
-    TSharedPtr<FJsonObject> Obj;
-    const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Trimmed);
-    if (!FJsonSerializer::Deserialize(Reader, Obj) || !Obj.IsValid())
-    {
-        return;
-    }
-    AiRaceHud.bActive = true;
-    Obj->TryGetBoolField(TEXT("finished"), AiRaceHud.bFinished);
-    Obj->TryGetNumberField(TEXT("elapsed_s"), AiRaceHud.ElapsedS);
-    Obj->TryGetNumberField(TEXT("target_m"), AiRaceHud.TargetM);
-    Obj->TryGetStringField(TEXT("scenario_name"), AiRaceHud.ScenarioName);
-    Obj->TryGetStringField(TEXT("focus_label"), AiRaceHud.FocusLabel);
-    Obj->TryGetBoolField(TEXT("auto_director"), AiRaceHud.bAutoDirector);
-    Obj->TryGetStringField(TEXT("banner"), AiRaceHud.Banner);
-    Obj->TryGetNumberField(TEXT("solver_issues"), AiRaceHud.SolverIssues);
-    AiRaceHud.Standings.Reset();
-    if (const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
-        Obj->TryGetArrayField(TEXT("standings"), Arr) && Arr)
-    {
-        for (const TSharedPtr<FJsonValue>& Val : *Arr)
-        {
-            const TSharedPtr<FJsonObject>* RowObj = nullptr;
-            if (!Val.IsValid() || !Val->TryGetObject(RowObj) || !RowObj || !RowObj->IsValid()) continue;
-            FAiGpStandingRow Row;
-            (*RowObj)->TryGetNumberField(TEXT("rank"), Row.Rank);
-            (*RowObj)->TryGetStringField(TEXT("name"), Row.Name);
-            (*RowObj)->TryGetNumberField(TEXT("skin_idx"), Row.SkinIdx);
-            (*RowObj)->TryGetNumberField(TEXT("distance_m"), Row.DistanceM);
-            (*RowObj)->TryGetNumberField(TEXT("gap_m"), Row.GapM);
-            (*RowObj)->TryGetNumberField(TEXT("speed_kmh"), Row.SpeedKmh);
-            (*RowObj)->TryGetNumberField(TEXT("collisions"), Row.Collisions);
-            (*RowObj)->TryGetNumberField(TEXT("overtakes"), Row.Overtakes);
-            (*RowObj)->TryGetBoolField(TEXT("finished"), Row.bFinished);
-            (*RowObj)->TryGetBoolField(TEXT("focused"), Row.bFocused);
-            AiRaceHud.Standings.Add(MoveTemp(Row));
-        }
-    }
-    AiRaceHud.RecvSec = FPlatformTime::Seconds();
-}
-
-void ACareerBridgeGameMode::ParseAiCoachPacket(const FString& Payload)
-{
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
-    {
-        AiCoachHud.bActive = false;
-        AiCoachHud.RecvSec = -10.0;
-        return;
-    }
-    TArray<FString> Parts;
-    Trimmed.ParseIntoArray(Parts, TEXT("|"), false);
-    if (Parts.Num() < 5 || FCString::Atoi(*Parts[0]) <= 0)
-    {
-        AiCoachHud.bActive = false;
-        AiCoachHud.RecvSec = -10.0;
-        return;
-    }
-    AiCoachHud.bActive = true;
-    AiCoachHud.CmdCode = FCString::Atoi(*Parts[1]);
-    AiCoachHud.bInplaceTeaching = FCString::Atoi(*Parts[2]) != 0;
-    AiCoachHud.BufferedFrames = FCString::Atoi(*Parts[3]);
-    AiCoachHud.Intent = Parts[4];
-    AiCoachHud.RecvSec = FPlatformTime::Seconds();
-}
-
-void ACareerBridgeGameMode::ParseAdRefPacket(const FString& Payload)
-{
-    AdsRefWorldPtsCm.Reset();
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    FString Head, Body;
-    if (!Trimmed.Split(TEXT("|"), &Head, &Body))
-    {
-        AdsRefRecvSec = -10.0;
-        return;
-    }
-    const int32 Count = FCString::Atoi(*Head.TrimStartAndEnd());
-    if (Count <= 0 || Body.IsEmpty())
-    {
-        AdsRefRecvSec = -10.0;
-        return;
-    }
-    TArray<FString> Entries;
-    Body.ParseIntoArray(Entries, TEXT(";"), true);
-    for (const FString& Entry : Entries)
-    {
-        if (AdsRefWorldPtsCm.Num() >= 40) break;
-        TArray<FString> Coords;
-        Entry.ParseIntoArray(Coords, TEXT(","), true);
-        if (Coords.Num() >= 3)
-        {
-            AdsRefWorldPtsCm.Add(CdToUeLocation(
-                FCString::Atod(*Coords[0]),
-                FCString::Atod(*Coords[1]),
-                FCString::Atod(*Coords[2])));
-        }
-    }
-    AdsRefRecvSec = FPlatformTime::Seconds();
-}
-
-void ACareerBridgeGameMode::UpdateAiFleetVisuals(float DeltaSeconds)
-{
-    static const FName PaintColorName(TEXT("PaintColor"));
-    static const FLinearColor RaceLiveries[6] = {
-        FLinearColor(0.92f, 0.14f, 0.14f, 1.0f), // 竞速红
-        FLinearColor(0.06f, 0.44f, 0.94f, 1.0f), // 海湾蓝
-        FLinearColor(0.10f, 0.78f, 0.44f, 1.0f), // 翡翠绿
-        FLinearColor(0.96f, 0.68f, 0.10f, 1.0f), // 琥珀金
-        FLinearColor(0.68f, 0.24f, 0.92f, 1.0f), // 电光紫
-        FLinearColor(0.92f, 0.94f, 0.98f, 1.0f), // 钛银白
-    };
-    const double Now = FPlatformTime::Seconds();
-    const bool bShowFleet = (RacePhaseCode == 1 || RacePhaseCode == 2 || RacePhaseCode == 3)
-        && LatestAiFleetStates.Num() > 0 && (Now - AiFleetRecvSec) <= 2.0;
-    if (!bShowFleet && !bAnyAiFleetVisible)
-    {
-        return;
-    }
-    const double Dt = FMath::Clamp(double(DeltaSeconds), 0.0005, 0.05);
-    const FVector ViewPosCm = bCamInitialized ? CamPosCm : CarPosCm;
-    const double SmoothAlpha = 1.0 - FMath::Exp(-24.0 * Dt);
-    const bool bArenaPaused = (RacePhaseCode == 3) || (AiArenaMode == TEXT("live_evo") && AiEvoHud.bPaused);
-    const double SpeedMult = (AiArenaMode == TEXT("live_evo") && IsAiEvoFresh())
-        ? FMath::Clamp(AiEvoHud.SpeedMult, 1.0, 4.0)
-        : 1.0;
-    // 60 Hz 视觉子步下的轻量速度前馈，消除 1x/2x/4x 倍速跟随滞后与帧间阶梯感
-    const double LeadSec = (!bArenaPaused && RacePhaseCode == 2)
-        ? FMath::Clamp(Now - AiFleetRecvSec, 0.0, 0.035) + 0.010
-        : 0.0;
-
-    // 按固定 SlotId 映射到专属渲染池槽位，杜绝领跑易主或淘汰消失引发的槽位错位飞车
-    const FAiFleetCarState* SlotState[MAX_AI_FLEET_CARS];
-    for (int32 i = 0; i < MAX_AI_FLEET_CARS; ++i)
-    {
-        SlotState[i] = nullptr;
-    }
-    if (bShowFleet)
-    {
-        for (const FAiFleetCarState& St : LatestAiFleetStates)
-        {
-            const int32 PoolIdx = (St.SlotId >= 0 && St.SlotId < MAX_AI_FLEET_CARS) ? St.SlotId : INDEX_NONE;
-            if (PoolIdx != INDEX_NONE && SlotState[PoolIdx] == nullptr)
-            {
-                SlotState[PoolIdx] = &St;
-            }
-            else
-            {
-                for (int32 k = 0; k < MAX_AI_FLEET_CARS; ++k)
-                {
-                    if (SlotState[k] == nullptr)
-                    {
-                        SlotState[k] = &St;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    bool bAnyFleetVisNow = false;
-    for (int32 i = 0; i < MAX_AI_FLEET_CARS; ++i)
-    {
-        FTrafficCarActorSlot& Slot = AiFleetPool[i];
-        const FAiFleetCarState* StPtr = SlotState[i];
-        if (!bShowFleet || StPtr == nullptr)
-        {
-            if (Slot.BodyActor && !Slot.BodyActor->IsHidden())
-            {
-                Slot.BodyActor->SetActorHiddenInGame(true);
-            }
-            Slot.bVisible = false;
-            Slot.bPoseValid = false;
-            continue;
-        }
-        bAnyFleetVisNow = true;
-        const FAiFleetCarState& St = *StPtr;
-        if (!Slot.BodyActor)
-        {
-            EnsureTrafficSlotModel(Slot, (St.Role == 4) ? (St.SkinIdx % 6) : 1);
-        }
-        if (!Slot.BodyActor) continue;
-
-        FLinearColor TargetPaint = RaceLiveries[FMath::Abs(St.SkinIdx) % 6];
-        if (St.Role == 0) TargetPaint = FLinearColor(0.06f, 0.84f, 0.92f, 1.0f);       // 演化探索车：电光青
-        else if (St.Role == 1) TargetPaint = FLinearColor(0.98f, 0.74f, 0.12f, 1.0f);  // 领跑车：耀金
-        else if (St.Role == 2) TargetPaint = FLinearColor(0.96f, 0.16f, 0.14f, 1.0f);  // 淘汰车：珊瑚红
-        else if (St.Role == 3) TargetPaint = FLinearColor(0.84f, 0.88f, 0.96f, 1.0f);  // 上代冠军：金属银
-
-        const int32 PaintCode = St.Role * 16 + (FMath::Abs(St.SkinIdx) % 6);
-        if (Slot.AppliedSkinIdx != PaintCode)
-        {
-            for (UMaterialInstanceDynamic* Mid : Slot.PaintMIDs)
-            {
-                if (Mid) Mid->SetVectorParameterValue(PaintColorName, TargetPaint);
-            }
-            Slot.AppliedSkinIdx = PaintCode;
-        }
-
-        const FQuat TargetQ = St.Rot.Quaternion();
-        const FVector TargetPos = (St.Role != 2 && LeadSec > 0.0)
-            ? (St.WorldPosCm + St.Rot.Vector() * (St.SpeedMps * 100.0 * SpeedMult * LeadSec))
-            : St.WorldPosCm;
-        const bool bIdentityChanged = (Slot.LastTrafficId != St.SlotId);
-        const bool bJump = !Slot.bPoseValid || bIdentityChanged
-            || FVector::DistSquared(Slot.SmoothedWorldPosCm, St.WorldPosCm) > 1500.0 * 1500.0;
-        Slot.LastTrafficId = St.SlotId;
-        if (bJump)
-        {
-            Slot.SmoothedWorldPosCm = St.WorldPosCm;
-            Slot.SmoothedQuat = TargetQ;
-            Slot.bPoseValid = true;
-        }
-        else if (!bArenaPaused)
-        {
-            Slot.SmoothedWorldPosCm = FMath::Lerp(Slot.SmoothedWorldPosCm, TargetPos, SmoothAlpha);
-            Slot.SmoothedQuat = FQuat::Slerp(Slot.SmoothedQuat, TargetQ, SmoothAlpha).GetNormalized();
-        }
-        const FVector RenderPos = Slot.SmoothedWorldPosCm - FVector(CellShiftCm, 0.0, 0.0);
-        const ETeleportType Teleport = (bJump || bTileRebasedThisFrame)
-            ? ETeleportType::TeleportPhysics : ETeleportType::None;
-        Slot.BodyActor->SetActorLocationAndRotation(RenderPos, Slot.SmoothedQuat.Rotator(), false, nullptr, Teleport);
-        if (Slot.BodyActor->IsHidden())
-        {
-            Slot.BodyActor->SetActorHiddenInGame(false);
-        }
-        Slot.bVisible = true;
-        if (!bArenaPaused)
-        {
-            Slot.WheelSpinDeg = FMath::Fmod(
-                Slot.WheelSpinDeg - (St.SpeedMps * SpeedMult / FMath::Max(0.15, Slot.WheelRadiusM)) * (180.0 / PI) * Dt,
-                360.0);
-        }
-        const double ViewDistSq = FVector::DistSquared(RenderPos, ViewPosCm);
-        if (ViewDistSq <= FMath::Square(14000.0))
-        {
-            for (int32 w = 0; w < 4; ++w)
-            {
-                if (Slot.WheelComps[w])
-                {
-                    const double Steer = (w < 2) ? St.SteerDeg : 0.0;
-                    Slot.WheelComps[w]->SetRelativeRotation(FRotator(Slot.WheelSpinDeg, Steer, 0.0));
-                }
-            }
-        }
-        if (!St.Label.IsEmpty() && CareerWorldCallouts.Num() < 12 && ViewDistSq <= FMath::Square(22000.0))
-        {
-            FCareerWorldCallout Tag;
-            Tag.WorldPosCm = RenderPos + FVector(0.0, 0.0, 195.0);
-            Tag.Title = St.Label;
-            Tag.Subtitle = (St.Role == 2) ? TEXT("失控淘汰") : FString::Printf(TEXT("%.0f km/h"), FMath::Abs(St.SpeedMps) * 3.6);
-            Tag.AccentColor = TargetPaint;
-            Tag.DistanceAheadM = FVector::Dist(RenderPos, CarPosCm) / 100.0;
-            Tag.bPrimary = (St.Role == 4 || St.Role == 3);
-            CareerWorldCallouts.Add(MoveTemp(Tag));
-        }
-    }
-    bAnyAiFleetVisible = bAnyFleetVisNow;
-}
-
-void ACareerBridgeGameMode::ParseAiGhostPacket(const FString& Payload)
-{
-    const FString Trimmed = Payload.TrimStartAndEnd();
-    if (Trimmed.IsEmpty() || Trimmed == TEXT("0"))
-    {
-        AiGhostCompare.bActive = false;
-        AiGhostCompare.RecvSec = -10.0;
-        return;
-    }
     TArray<FString> Tokens;
-    Trimmed.ParseIntoArrayWS(Tokens);
-    if (Tokens.Num() < 5 || FCString::Atoi(*Tokens[0]) <= 0)
+    Payload.TrimStartAndEnd().ParseIntoArrayWS(Tokens);
+    if (Tokens.Num() < 7)
     {
-        AiGhostCompare.bActive = false;
-        AiGhostCompare.RecvSec = -10.0;
         return;
     }
-    AiGhostCompare.bActive = true;
-    AiGhostCompare.DeltaM = FCString::Atof(*Tokens[1]);
-    AiGhostCompare.EndedFlag = FCString::Atoi(*Tokens[2]);
-    AiGhostCompare.EndedDistM = FCString::Atof(*Tokens[3]);
-    AiGhostCompare.DemoFrames = FCString::Atoi(*Tokens[4]);
-    FString Label;
-    for (int32 I = 5; I < Tokens.Num(); ++I)
-    {
-        if (!Label.IsEmpty()) Label += TEXT(" ");
-        Label += Tokens[I];
-    }
-    AiGhostCompare.Label = Label.IsEmpty() ? TEXT("幽灵对手") : Label;
-    AiGhostCompare.RecvSec = FPlatformTime::Seconds();
+    DrivingStatus.ControlState = Tokens[0];
+    DrivingStatus.BlendAlpha = FCString::Atof(*Tokens[1]);
+    DrivingStatus.ShadowSteer = FCString::Atof(*Tokens[2]);
+    DrivingStatus.ShadowThrottle = FCString::Atof(*Tokens[3]);
+    DrivingStatus.ShadowBrake = FCString::Atof(*Tokens[4]);
+    DrivingStatus.bAiReady = FCString::Atoi(*Tokens[5]) != 0;
+    DrivingStatus.bAiAllowed = FCString::Atoi(*Tokens[6]) != 0;
+    DrivingStatus.bShadowActive = (DrivingStatus.ControlState == TEXT("SHADOW"));
+    bAiDrivingEnabled = (DrivingStatus.ControlState == TEXT("AI_ACTIVE")
+        || DrivingStatus.ControlState == TEXT("BLENDING_TO_AI"));
 }
 
 void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
@@ -4890,6 +4118,7 @@ void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
     if (Tokens.Num() < 21)
     {
         AiXray.bActive = false;
+        AiXray.ModeFlag = 0;
         AiXray.RecvSec = -10.0;
         return;
     }
@@ -4915,15 +4144,9 @@ void ACareerBridgeGameMode::ParseAiXrayPacket(const FString& Payload)
     AiXray.RearGaps[0] = FCString::Atof(*Tokens[9]);
     AiXray.RearGaps[1] = FCString::Atof(*Tokens[10]);
     AiXray.RearGaps[2] = FCString::Atof(*Tokens[11]);
-    AiXray.RewardTerms[0] = FCString::Atof(*Tokens[12]);
-    AiXray.RewardTerms[1] = FCString::Atof(*Tokens[13]);
-    AiXray.RewardTerms[2] = FCString::Atof(*Tokens[14]);
-    AiXray.RewardTerms[3] = FCString::Atof(*Tokens[15]);
-    AiXray.RewardTerms[4] = FCString::Atof(*Tokens[16]);
     AiXray.Curvatures[0] = FCString::Atof(*Tokens[17]);
     AiXray.Curvatures[1] = FCString::Atof(*Tokens[18]);
     AiXray.Curvatures[2] = FCString::Atof(*Tokens[19]);
-    AiXray.DaggerFrames = FCString::Atoi(*Tokens[20]);
     FString Tail;
     for (int32 I = 21; I < Tokens.Num(); ++I)
     {
@@ -5091,12 +4314,10 @@ void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
 {
     const double Now = FPlatformTime::Seconds();
     const bool bHasTraj = (Now - AdsTrajRecvSec) <= 2.0 && AdsTrajWorldPtsCm.Num() >= 2;
-    const bool bHasRef = (Now - AdsRefRecvSec) <= 3.0 && AdsRefWorldPtsCm.Num() >= 2;
-    const bool bHasMarks = (Now - AiGateMarkersRecvSec) <= 2.5 && AiGateMarkers.Num() > 0;
     const bool bHasObs = (Now - AdsObsRecvSec) <= 2.5 && AdsObstacles.Num() > 0;
     const bool bHasPerc = (Now - AdsPercRecvSec) <= 2.0 && AdsPercBoxes.Num() > 0;
     const bool bHasPred = (Now - AdsPredRecvSec) <= 2.0 && AdsPredLines.Num() > 0;
-    if ((!bHasTraj && !bHasRef && !bHasMarks && !bHasObs && !bHasPerc && !bHasPred) || !MarkerCubeMesh || !MarkerCylinderMesh || !MarkerBaseMat)
+    if ((!bHasTraj && !bHasObs && !bHasPerc && !bHasPred) || !MarkerCubeMesh || !MarkerCylinderMesh || !MarkerBaseMat)
     {
         if (bAnyAdsDebugVisible)
         {
@@ -5260,59 +4481,6 @@ void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
                 }
                 AcquireAdsPiece(false, 0.5 * (P0 + P1), Delta.Rotation(), FVector(Len, 36.0, 5.0),
                     PredCol, Line.bThreat ? 2.8f : 1.7f, PredCol * 0.22f);
-            }
-        }
-    }
-
-    // 玩家原地示范发光青色参考走线 (ADREF)
-    if (bHasRef)
-    {
-        const FLinearColor RefCol(0.08f, 0.92f, 1.0f, 1.0f);
-        for (int32 i = 0; i + 1 < AdsRefWorldPtsCm.Num(); ++i)
-        {
-            const FVector P0 = AdsRefWorldPtsCm[i] - ShiftCm + FVector(0.0, 0.0, 18.0);
-            const FVector P1 = AdsRefWorldPtsCm[i + 1] - ShiftCm + FVector(0.0, 0.0, 18.0);
-            const FVector Delta = P1 - P0;
-            const double Len = Delta.Size();
-            if (Len < 12.0 || Len > 6000.0) continue;
-            AcquireAdsPiece(false, 0.5 * (P0 + P1), Delta.Rotation(), FVector(Len + 10.0, 62.0, 5.0),
-                RefCol, 2.4f, RefCol * 0.25f);
-        }
-    }
-
-    // 3D 演化历史纪录光门与课题终点龙门 (AIMARK)
-    if (bHasMarks)
-    {
-        for (const FAiGateMarker& Mk : AiGateMarkers)
-        {
-            const FVector Center = Mk.WorldPosCm - ShiftCm;
-            const FRotator GateRot(0.0, Mk.YawDeg, 0.0);
-            const FVector RightDir = FRotator(0.0, Mk.YawDeg + 90.0, 0.0).Vector();
-            const FLinearColor GateCol = (Mk.Kind == 1)
-                ? FLinearColor(1.0f, 0.76f, 0.14f, 1.0f)   // 课题终点：耀金
-                : FLinearColor(0.14f, 0.94f, 0.68f, 1.0f); // 历史纪录：翡翠青
-            // 两侧发光柱 + 顶部跨路光梁 + 地面光带（双车道盘山图自动收窄防穿山壁）
-            const double GateHalfW = (ActiveMapId == TEXT("mountain-touge")) ? 510.0 : 710.0;
-            const double BeamLen = GateHalfW * 2.0 + 40.0;
-            const double StripLen = GateHalfW * 2.0 - 60.0;
-            AcquireAdsPiece(true, Center - RightDir * GateHalfW + FVector(0.0, 0.0, 290.0), GateRot,
-                FVector(42.0, 42.0, 580.0), GateCol, 2.8f, GateCol * 0.28f);
-            AcquireAdsPiece(true, Center + RightDir * GateHalfW + FVector(0.0, 0.0, 290.0), GateRot,
-                FVector(42.0, 42.0, 580.0), GateCol, 2.8f, GateCol * 0.28f);
-            AcquireAdsPiece(false, Center + FVector(0.0, 0.0, 560.0), GateRot,
-                FVector(46.0, BeamLen, 42.0), GateCol, 3.0f, GateCol * 0.30f);
-            AcquireAdsPiece(false, Center + FVector(0.0, 0.0, 12.0), GateRot,
-                FVector(110.0, StripLen, 8.0), GateCol, 2.2f, GateCol * 0.22f);
-            if (!Mk.Label.IsEmpty() && CareerWorldCallouts.Num() < 12)
-            {
-                FCareerWorldCallout Tag;
-                Tag.WorldPosCm = Center + FVector(0.0, 0.0, 650.0);
-                Tag.Title = Mk.Label;
-                Tag.Subtitle = (Mk.Kind == 1) ? TEXT("冲过即通关") : TEXT("突破即刷纪录");
-                Tag.AccentColor = GateCol;
-                Tag.DistanceAheadM = FVector::Dist(Center, CarPosCm) / 100.0;
-                Tag.bPrimary = true;
-                CareerWorldCallouts.Add(MoveTemp(Tag));
             }
         }
     }
@@ -7610,13 +6778,13 @@ void ACareerBridgeGameMode::HandleMenuKeyboard(APlayerController* PC)
         {
             if (PC->WasInputKeyJustPressed(EKeys::Q))
             {
-                GarageSubTab = WrapIndex(GarageSubTab, -1, 4);
+                GarageSubTab = WrapIndex(GarageSubTab, -1, 5);
                 SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"select\"}"));
                 ++StateRevision;
             }
             else if (PC->WasInputKeyJustPressed(EKeys::E))
             {
-                GarageSubTab = WrapIndex(GarageSubTab, 1, 4);
+                GarageSubTab = WrapIndex(GarageSubTab, 1, 5);
                 SendJsonCommand(TEXT("{\"op\":\"ui_cue\",\"name\":\"select\"}"));
                 ++StateRevision;
             }
@@ -7663,11 +6831,7 @@ void ACareerBridgeGameMode::HandleMenuKeyboard(APlayerController* PC)
     {
         if (bEnter)
         {
-            if (bAiTrainingTrial || bAiDemoRecording)
-            {
-                CurrentScreen = EAtelierScreen::AiTraining;
-            }
-            else if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
+            if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
             {
                 CurrentScreen = EAtelierScreen::EndlessHighway;
             }
@@ -8355,22 +7519,6 @@ void ACareerBridgeGameMode::BeginPlay()
 
     const int32 AutoStartCode = (!OptAutoStart.IsEmpty()) ? FCString::Atoi(*OptAutoStart) : CliAutoStart;
     const bool bWantAutoStart = (AutoStartCode != 0);
-    if (AutoStartCode >= 2 && AutoStartCode <= 6)
-    {
-        PendingAiAutoAction = AutoStartCode;
-        PendingAiScenarioId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiScenario"));
-        if (PendingAiScenarioId.IsEmpty()) FParse::Value(CmdLine, TEXT("AiScenario="), PendingAiScenarioId);
-        PendingAiSurfaceId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiSurface"));
-        if (PendingAiSurfaceId.IsEmpty()) FParse::Value(CmdLine, TEXT("AiSurface="), PendingAiSurfaceId);
-        PendingAiChallengeId = UGameplayStatics::ParseOption(OptionsString, TEXT("AiChallenge"));
-        if (PendingAiChallengeId.IsEmpty()) FParse::Value(CmdLine, TEXT("AiChallenge="), PendingAiChallengeId);
-        PendingAiStylePreset = UGameplayStatics::ParseOption(OptionsString, TEXT("AiStyle"));
-        if (PendingAiStylePreset.IsEmpty()) FParse::Value(CmdLine, TEXT("AiStyle="), PendingAiStylePreset);
-        PendingAiInitMode = UGameplayStatics::ParseOption(OptionsString, TEXT("AiInit"));
-        if (PendingAiInitMode.IsEmpty()) FParse::Value(CmdLine, TEXT("AiInit="), PendingAiInitMode);
-        const FString OptAiTraffic = UGameplayStatics::ParseOption(OptionsString, TEXT("AiTraffic"));
-        PendingAiTraffic = OptAiTraffic.IsEmpty() ? 6 : FCString::Atoi(*OptAiTraffic);
-    }
     if (bWantAutoStart && !bPerfEndless && ShotStation < 0.0 && !bLiveGameHost)
     {
         bPendingAutoStart = true;
@@ -8390,6 +7538,10 @@ void ACareerBridgeGameMode::BeginPlay()
     else if (!CliScreen.IsEmpty() && ParseScreenToken(CliScreen, ParsedScreen))
     {
         CurrentScreen = ParsedScreen;
+    }
+    if (UiShotTab >= 0 && CurrentScreen == EAtelierScreen::Garage)
+    {
+        GarageSubTab = FMath::Clamp(UiShotTab, 0, 4);
     }
 
     InitEndlessTilePools();
@@ -8533,7 +7685,6 @@ void ACareerBridgeGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
     CareerMarkerRoot = nullptr;
     bAnyCareerMarkerVisible = false;
     bAnyTrafficVisible = false;
-    bAnyAiFleetVisible = false;
     bAnyAdsDebugVisible = false;
     bAnyMetroStreetLightVisible = false;
     bAnyMetroTunnelLightVisible = false;
@@ -8566,16 +7717,6 @@ void ACareerBridgeGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
             TrafficPool[i].WheelComps[w] = nullptr;
         }
         TrafficPool[i].PaintMIDs.Reset();
-    }
-    LatestAiFleetStates.Reset();
-    for (int32 i = 0; i < MAX_AI_FLEET_CARS; ++i)
-    {
-        AiFleetPool[i].BodyActor = nullptr;
-        for (int32 w = 0; w < 4; ++w)
-        {
-            AiFleetPool[i].WheelComps[w] = nullptr;
-        }
-        AiFleetPool[i].PaintMIDs.Reset();
     }
     UnmountAtelierHud();
     ShutdownEmbeddedSimBackend();
@@ -8722,16 +7863,10 @@ void ACareerBridgeGameMode::UpdateCamera(float DeltaSeconds)
         return;
     }
 
-    const bool bSpectatorArena = (AiArenaMode == TEXT("live_evo") || AiArenaMode == TEXT("grand_prix"));
     static const double ChaseDistCm[3] = { 645.0, 885.0, 1150.0 };
     static const double ChaseHeightCm[3] = { 225.0, 295.0, 385.0 };
     static const double ChaseLookDistCm[3] = { 1850.0, 2500.0, 3150.0 };
     static const double ChaseLookHeightCm[3] = { 110.0, 105.0, 95.0 };
-    // 群车演化与 6 车锦标赛采用更高更广的航拍观战视角，清晰俯瞰全车群弯道博弈与淘汰过程
-    static const double ArenaDistCm[3] = { 1380.0, 1850.0, 740.0 };
-    static const double ArenaHeightCm[3] = { 620.0, 1150.0, 260.0 };
-    static const double ArenaLookDistCm[3] = { 1150.0, 1250.0, 1950.0 };
-    static const double ArenaLookHeightCm[3] = { 70.0, 35.0, 100.0 };
     const int32 ModeIdx = FMath::Clamp(CameraModeIdx, 0, 2);
 
     const double ZAlpha = 1.0 - FMath::Exp(-16.0 * double(Dt));
@@ -8740,12 +7875,8 @@ void ACareerBridgeGameMode::UpdateCamera(float DeltaSeconds)
     FVector CameraBase = CarPosCm;
     CameraBase.Z = SmoothedCamZ;
     const FVector Forward = FRotator(0.0, SmoothedCamYawDeg + RearViewYaw, 0.0).Vector();
-    const double UseDist = bSpectatorArena ? ArenaDistCm[ModeIdx] : ChaseDistCm[ModeIdx];
-    const double UseHeight = bSpectatorArena ? ArenaHeightCm[ModeIdx] : ChaseHeightCm[ModeIdx];
-    const double UseLookDist = bSpectatorArena ? ArenaLookDistCm[ModeIdx] : ChaseLookDistCm[ModeIdx];
-    const double UseLookHeight = bSpectatorArena ? ArenaLookHeightCm[ModeIdx] : ChaseLookHeightCm[ModeIdx];
-    CamPosCm = CameraBase - Forward * UseDist + FVector(0.0, 0.0, UseHeight);
-    CamLookCm = CameraBase + Forward * UseLookDist + FVector(0.0, 0.0, UseLookHeight);
+    CamPosCm = CameraBase - Forward * ChaseDistCm[ModeIdx] + FVector(0.0, 0.0, ChaseHeightCm[ModeIdx]);
+    CamLookCm = CameraBase + Forward * ChaseLookDistCm[ModeIdx] + FVector(0.0, 0.0, ChaseLookHeightCm[ModeIdx]);
     bCamInitialized = true;
     ChaseCamera->SetActorLocationAndRotation(CamPosCm, (CamLookCm - CamPosCm).Rotation());
 }
@@ -9246,11 +8377,7 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
             }
             else if (RacePhaseCode == 4)
             {
-                if (bAiTrainingTrial || bAiDemoRecording)
-                {
-                    CurrentScreen = EAtelierScreen::AiTraining;
-                }
-                else if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
+                if (RunMode == TEXT("distance_challenge") || RunMode == TEXT("endless"))
                 {
                     CurrentScreen = EAtelierScreen::EndlessHighway;
                 }
@@ -9296,22 +8423,6 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
             {
                 bHudHintsManualOverride = true;
                 bHudHintsVisible = !bHudHintsVisible;
-            }
-            // AI 群车演化 / 赛道实时带教 / 6 车锦标赛快捷键
-            if (RacePhaseCode == 2 && (bAiTrainingTrial || AiArenaMode == TEXT("live_evo") || AiArenaMode == TEXT("grand_prix")))
-            {
-                if (PC->WasInputKeyJustPressed(EKeys::One)) ActionFlag = 10;
-                else if (PC->WasInputKeyJustPressed(EKeys::Two)) ActionFlag = 11;
-                else if (PC->WasInputKeyJustPressed(EKeys::Three)) ActionFlag = 12;
-                else if (PC->WasInputKeyJustPressed(EKeys::Four)) ActionFlag = 13;
-                else if (PC->WasInputKeyJustPressed(EKeys::G)) ActionFlag = 14;
-                else if (PC->WasInputKeyJustPressed(EKeys::B)) ActionFlag = 15;
-                else if (PC->WasInputKeyJustPressed(EKeys::F)) ActionFlag = 16;
-                else if (PC->WasInputKeyJustPressed(EKeys::SpaceBar))
-                {
-                    ActionFlag = bAiTrainingTrial ? 18 : 16;
-                }
-                else if (PC->WasInputKeyJustPressed(EKeys::Tab)) ActionFlag = 17;
             }
             bRearViewHeld = RacePhaseCode == 2
                 && (PC->IsInputKeyDown(EKeys::V) || PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder));
@@ -9384,9 +8495,7 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         {
             if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right)) KeysMask |= 64;
             if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) KeysMask |= 128;
-            const bool bAiArenaKeys = (RacePhaseCode == 2)
-                && (bAiTrainingTrial || AiArenaMode == TEXT("live_evo") || AiArenaMode == TEXT("grand_prix"));
-            if ((PC->WasInputKeyJustPressed(EKeys::B) && !bAiArenaKeys) || PC->WasInputKeyJustPressed(EKeys::RightBracket))
+            if (PC->WasInputKeyJustPressed(EKeys::B) || PC->WasInputKeyJustPressed(EKeys::RightBracket))
             {
                 SendJsonCommand(TEXT("{\"op\":\"next_track\",\"step\":1}"));
             }
@@ -9423,7 +8532,6 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         {
             FString DesiredMusicCtx = TEXT("home");
             if (CurrentScreen == EAtelierScreen::Garage) DesiredMusicCtx = TEXT("garage");
-            else if (CurrentScreen == EAtelierScreen::AiTraining) DesiredMusicCtx = TEXT("ai_training");
             else if (CurrentScreen == EAtelierScreen::CareerBrief) DesiredMusicCtx = TEXT("briefing");
             if (DesiredMusicCtx != LastSyncedMusicContext)
             {
@@ -9435,8 +8543,18 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         {
             SendSimpleCommand(TEXT("toggle_telemetry"));
         }
-        if ((PC->WasInputKeyJustPressed(EKeys::T) || PC->WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Left))
-            && (RacePhaseCode == 1 || RacePhaseCode == 2))
+        if (PC->WasInputKeyJustPressed(EKeys::T) && (RacePhaseCode == 1 || RacePhaseCode == 2))
+        {
+            if (PC->IsInputKeyDown(EKeys::LeftShift) || PC->IsInputKeyDown(EKeys::RightShift))
+            {
+                SendSimpleCommand(TEXT("toggle_ai_shadow"));
+            }
+            else
+            {
+                SendSimpleCommand(TEXT("toggle_ai"));
+            }
+        }
+        else if (PC->WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Left) && (RacePhaseCode == 1 || RacePhaseCode == 2))
         {
             SendSimpleCommand(TEXT("toggle_ai"));
         }
@@ -9491,7 +8609,30 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         }
         if (RacePhaseCode == 2)
         {
-            if (bEndlessTilesActive)
+            static bool bDriveShotAiSent = false;
+            const bool bWantShotAi = FParse::Param(FCommandLine::Get(), TEXT("DriveShotAi"));
+            const bool bWantShotShadow = FParse::Param(FCommandLine::Get(), TEXT("DriveShotShadow"));
+            if ((bWantShotAi || bWantShotShadow) && !bDriveShotAiSent && (FPlatformTime::Seconds() - DriveShotStartSec) >= 0.8)
+            {
+                bDriveShotAiSent = true;
+                if (bWantShotAi)
+                {
+                    SendJsonCommand(TEXT("{\"op\":\"apply_driving_preset\",\"preset\":\"ai_cruise\"}"));
+                    SendSimpleCommand(TEXT("toggle_ai"));
+                    SendSimpleCommand(TEXT("toggle_ai_xray"));
+                }
+                else if (bWantShotShadow)
+                {
+                    SendJsonCommand(TEXT("{\"op\":\"apply_driving_preset\",\"preset\":\"ai_cruise\"}"));
+                    SendSimpleCommand(TEXT("toggle_ai_shadow"));
+                    SendSimpleCommand(TEXT("toggle_ai_xray"));
+                }
+            }
+            if (bWantShotAi && bAiDrivingEnabled)
+            {
+                KeysMask = 0;
+            }
+            else if (bEndlessTilesActive)
             {
                 FCoastSplinePoint Ahead = SampleEndlessAnalytical(CarProgressM + 26.0, 0.0);
                 Ahead.PosCm.X -= CellShiftCm;
@@ -9552,7 +8693,6 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
     UpdateCamera(DeltaSeconds);
     ApplyPendingCameraCut();
     UpdateCareerMarkers();
-    UpdateAiFleetVisuals(DeltaSeconds);
     UpdateAdsDebugVisuals();
     TickOfflineCameraCapture(DeltaSeconds);
     const bool bBrakingNow = SimBrake > 0.08f;

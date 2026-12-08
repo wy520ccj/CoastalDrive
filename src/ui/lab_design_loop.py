@@ -1,7 +1,6 @@
 """已完成的参考试验：对照游戏积分配置，保存车辆并进入实际驾驶。"""
 
 import subprocess
-from dataclasses import replace
 from datetime import UTC, datetime
 
 from direct.gui import DirectGuiGlobals as DGG
@@ -96,7 +95,8 @@ class DesignLoopPanel:
                 if record is None:
                     raise ValueError("请先完成一次参考试验，再打开游戏试驾与对照。")
                 vehicle = reference_vehicle(record)
-            except (ValueError, KeyError, TypeError) as error:
+                published = app.published_strategies()
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 app.show_error("暂无可应用车辆", error)
                 return
             if app.run_state is not None:
@@ -108,10 +108,12 @@ class DesignLoopPanel:
                 self.progress.setText('选择计算对照，或保存这次试验的车去实际驾驶。')
             self.record = record
             summary = self.record.metadata["summary"]
+            compatible = sum(entry["compatible"] for entry in published)
             self.info.setText(f"{self.record.metadata['vehicle_name']} · 已完成 {summary['simulation_seconds']:.2f} s · "
                               f"参考每拍{vehicle.config.tire_substeps}个机械子步\n"
                               f"质量 {vehicle.config.mass:g} kg · 质心高度 {vehicle.config.center_of_mass_height:g} m · "
-                              f"轮胎参考载荷 {vehicle.config.tire_reference_load:g} N")
+                              f"轮胎参考载荷 {vehicle.config.tire_reference_load:g} N\n"
+                              f"已部署策略 {compatible}/{len(published)} 可用")
             self.present_metrics()
             self.refresh_buttons()
         self.root.show()
@@ -249,8 +251,7 @@ class DesignLoopPanel:
             vehicle = reference_vehicle(self.record)
             report = export_record(self.record, self.folder("-applied-vehicle"), baseline=self.app.baseline)
             profile = self.controller_profile_from_record(self.record)
-            vehicle = replace(vehicle, report_path=str(report), controller_profile=profile)
-            vehicle.save(self.app.workspace_path)
+            vehicle = self.app.save_test_drive_vehicle(vehicle, profile, report)
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.app.show_error("车辆未应用，当前试验保留", error)
             return
