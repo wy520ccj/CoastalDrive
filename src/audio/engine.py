@@ -35,6 +35,8 @@ class EngineAudio:
         self.gear = None
         self.shift_time = 0.0
         self.level = 0.0
+        self._last_vol = [-1.0] * len(self.loops)
+        self._last_rate = [-1.0] * len(self.loops)
 
     def update(self, player, throttle, dt, scale, active):
         if not active or scale <= 0:
@@ -58,18 +60,32 @@ class EngineAudio:
         self.level += (target - self.level) * (1 - math.exp(-dt / 0.035))
         for i, (coast, loaded) in enumerate(self.layers):
             mix = left if i == lower else right if i == upper else 0.0
-            coast.setPlayRate(self.rpm / RPM_BANDS[i])
-            loaded.setPlayRate(self.rpm / RPM_BANDS[i])
+            rate = self.rpm / RPM_BANDS[i]
+            idx_c = i * 2
+            idx_l = idx_c + 1
+            if abs(rate - self._last_rate[idx_c]) > 1e-3:
+                coast.setPlayRate(rate)
+                loaded.setPlayRate(rate)
+                self._last_rate[idx_c] = rate
+                self._last_rate[idx_l] = rate
             # 两层取自同段录音的不同麦克风混合，线性淡化避免半油门时同源叠加增响。
-            coast.setVolume(self.level * mix * (1 - self.load) * scale)
-            loaded.setVolume(self.level * mix * self.load * scale)
+            vol_c = self.level * mix * (1 - self.load) * scale
+            vol_l = self.level * mix * self.load * scale
+            if abs(vol_c - self._last_vol[idx_c]) > 5e-4 or (vol_c == 0.0 and self._last_vol[idx_c] != 0.0):
+                coast.setVolume(vol_c)
+                self._last_vol[idx_c] = vol_c
+            if abs(vol_l - self._last_vol[idx_l]) > 5e-4 or (vol_l == 0.0 and self._last_vol[idx_l] != 0.0):
+                loaded.setVolume(vol_l)
+                self._last_vol[idx_l] = vol_l
 
     def stop(self):
         if self.playing:
             for sound in self.loops:
                 sound.stop()
-        for sound in self.loops:
-            sound.setVolume(0)
+        for idx, sound in enumerate(self.loops):
+            if self._last_vol[idx] != 0.0:
+                sound.setVolume(0)
+                self._last_vol[idx] = 0.0
         self.playing = False
         self.gear = None
         self.shift_time = 0.0

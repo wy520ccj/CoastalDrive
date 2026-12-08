@@ -22,6 +22,7 @@ from coastal_map import RAIL_OFFSET as COASTAL_RAIL_OFFSET
 from coastal_map import ROAD_WIDTH as COASTAL_ROAD_WIDTH
 from coastal_map import SHOULDER_WIDTH as COASTAL_SHOULDER_WIDTH
 from driver_assist import GAME_INPUT, DriverAssist
+from flagship_roads import FLAGSHIP_ROAD_BUILDERS, get_flagship_road
 from impact_events import ContactState, ImpactEvent, new_contact_epoch
 from powertrain import PowertrainState
 from simulation import Snapshot, SolverDiagnostics
@@ -50,6 +51,8 @@ MAX_STATIC_OBSTACLES = 64
 MAX_SURFACE_ZONES = 16
 MAX_ACTOR_TRIGGERS = 16
 MAX_CROSSING_ACTORS = 8
+MAX_AI_RACERS = 6
+RL_OBS_DIM = 44
 
 ROAD_STRAIGHT = 0
 ROAD_HIGHWAY_CURVE = 1
@@ -179,6 +182,49 @@ class GameCrossingState(ctypes.Structure):
         ("half_width", ctypes.c_double),
         ("half_length", ctypes.c_double),
         ("height", ctypes.c_double),
+    ]
+
+
+class GameAiRacerSpawn(ctypes.Structure):
+    _fields_ = [
+        ("s", ctypes.c_double),
+        ("lateral", ctypes.c_double),
+        ("speed", ctypes.c_double),
+        ("active", ctypes.c_int),
+    ]
+
+
+class GameAiRacerControl(ctypes.Structure):
+    _fields_ = [
+        ("steering", ctypes.c_double),
+        ("throttle", ctypes.c_double),
+        ("brake", ctypes.c_double),
+    ]
+
+
+class GameAiRacerState(ctypes.Structure):
+    _fields_ = [
+        ("active", ctypes.c_int),
+        ("braking", ctypes.c_int),
+        ("on_asphalt", ctypes.c_int),
+        ("collisions", ctypes.c_int),
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("z", ctypes.c_double),
+        ("heading", ctypes.c_double),
+        ("pitch", ctypes.c_double),
+        ("roll", ctypes.c_double),
+        ("speed", ctypes.c_double),
+        ("accel", ctypes.c_double),
+        ("lateral_accel", ctypes.c_double),
+        ("yaw_rate", ctypes.c_double),
+        ("sideslip", ctypes.c_double),
+        ("steering", ctypes.c_double),
+        ("throttle", ctypes.c_double),
+        ("brake", ctypes.c_double),
+        ("s", ctypes.c_double),
+        ("lateral", ctypes.c_double),
+        ("grade", ctypes.c_double),
     ]
 
 
@@ -353,6 +399,9 @@ def _game_library() -> ctypes.CDLL:
         ("fast_game_set_actor_triggers", GameActorTrigger),
         ("fast_game_set_crossing_actors", GameCrossingActor),
         ("fast_game_get_crossing_actors", GameCrossingState),
+        ("fast_game_set_ai_racers", GameAiRacerSpawn),
+        ("fast_game_set_ai_racer_controls", GameAiRacerControl),
+        ("fast_game_get_ai_racers", GameAiRacerState),
     ):
         fn = getattr(lib, fn_name, None)
         if fn is not None:
@@ -389,6 +438,25 @@ def _game_library() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_float),
         ]
         reset_seed.restype = ctypes.c_int
+
+    set_profile = getattr(lib, "fast_game_set_road_profile", None)
+    if set_profile is not None:
+        set_profile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int,
+        ]
+        set_profile.restype = ctypes.c_int
+
+    extract_racer_obs = getattr(lib, "fast_game_extract_racer_obs", None)
+    if extract_racer_obs is not None:
+        extract_racer_obs.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        extract_racer_obs.restype = ctypes.c_int
 
     lib.fast_game_destroy.argtypes = [ctypes.c_void_p]
     lib.fast_game_destroy.restype = None
@@ -427,7 +495,28 @@ def _wheel_visual_quat(body_q, steer_deg: float, spin_rad: float):
 
 
 def _build_road_desc(track: str, road_shape: str, seed: int):
-    """把当前赛道/地图转换为 C++20 GameRoadDesc，并返回保活点数组。"""
+    """把当前赛道/地图转换为 C++20 GameRoadDesc，并返回保活点数组与可选超高/路宽数组。"""
+    if road_shape in FLAGSHIP_ROAD_BUILDERS:
+        flagship = get_flagship_road(road_shape)
+        assert flagship is not None
+        n = len(flagship.points)
+        pts = (GameRoadPoint * n)(
+            *(GameRoadPoint(p.x, p.y, p.z, p.heading, p.grade) for p in flagship.points)
+        )
+        banks = (ctypes.c_double * n)(*(p.bank_deg for p in flagship.points))
+        widths = (ctypes.c_double * n)(*(p.half_width for p in flagship.points))
+        desc = GameRoadDesc(
+            kind=ROAD_POLYLINE_CLOSED,
+            seed=seed,
+            hills=0,
+            point_count=n,
+            points=pts,
+            asphalt_half_width=flagship.asphalt_half_width,
+            shoulder_half_width=flagship.shoulder_half_width,
+            rail_half_width=flagship.rail_half_width,
+        )
+        return desc, pts, (banks, widths, n)
+
     if track == "coastal":
         pts = (GameRoadPoint * len(COASTAL_MAP_POINTS))(
             *(GameRoadPoint(p.x, p.y, p.z, p.heading, p.grade) for p in COASTAL_MAP_POINTS)
@@ -442,7 +531,7 @@ def _build_road_desc(track: str, road_shape: str, seed: int):
             shoulder_half_width=COASTAL_SHOULDER_WIDTH * 0.5,
             rail_half_width=COASTAL_RAIL_OFFSET - 0.12,
         )
-        return desc, pts
+        return desc, pts, None
 
     if road_shape in COURSES:
         course = CareerCourse(road_shape, seed)
@@ -459,7 +548,7 @@ def _build_road_desc(track: str, road_shape: str, seed: int):
             shoulder_half_width=8.50,
             rail_half_width=7.88,
         )
-        return desc, pts
+        return desc, pts, None
 
     if road_shape in ("curves", "hills"):
         desc = GameRoadDesc(
@@ -472,7 +561,7 @@ def _build_road_desc(track: str, road_shape: str, seed: int):
             shoulder_half_width=8.50,
             rail_half_width=7.88,
         )
-        return desc, None
+        return desc, None, None
 
     # Straight endless / highway / test fallback
     desc = GameRoadDesc(
@@ -485,7 +574,7 @@ def _build_road_desc(track: str, road_shape: str, seed: int):
         shoulder_half_width=8.50,
         rail_half_width=7.88,
     )
-    return desc, None
+    return desc, None, None
 
 
 def _prepare_solver_config(config):
@@ -537,6 +626,7 @@ class FastGameSimulation:
         asphalt_mu: float = 1.0,
         traffic_scenario: int = 0,
         traffic_intensity: float = 0.0,
+        road_seed: int | None = None,
         build_initial_snapshot: bool = True,
     ) -> None:
         from vehicle_workspace import validate_controller_profile
@@ -556,6 +646,8 @@ class FastGameSimulation:
         self.traffic_intensity = max(0.0, min(1.0, float(traffic_intensity)))
         self.track = track
         self.road_shape = road_shape
+        self.road_seed: int | None = None if road_seed is None else int(road_seed)
+        self.start_s = 0.0
         self.traffic_span = float(traffic_span)
         self.traffic_count = (
             (12 if track == "endless" else 8 if track == "highway" else 0)
@@ -570,9 +662,20 @@ class FastGameSimulation:
         self.player_collisions = 0
         self._handle = ctypes.c_void_p()
         self._raw = GameSnapshotStruct()
+        self._c_cmd = self._fs.SessionCommand()
+        self._rest_len = float(getattr(config, "suspension_rest_length", 0.35))
+        self._com_h = float(config.center_of_mass_height)
+        self._gear_ratios = tuple(float(r) * float(config.final_drive) for r in config.gear_ratios)
+        self._rev_ratio = -float(config.reverse_gear_ratio) * float(config.final_drive)
+        self._clutch_cap = float(config.clutch_capacity)
+        self._abs_on = bool(config.braking.abs_enabled)
+        self._tcs_on = bool(config.traction.tcs_enabled)
+        self._esc_on = bool(config.stability.esc_enabled)
         self._road_pts_keepalive = None
         self._vehicle_params = None
         self._created_wind: tuple[float, float, float] | None = None
+        self._created_road_shape: str | None = None
+        self._created_start_s: float = 0.0
         self._batch_cmds_cap = 8
         self._batch_cmds = (self._fs.SessionCommand * self._batch_cmds_cap)()
         self._obs_buf = None
@@ -595,6 +698,14 @@ class FastGameSimulation:
             self._handle = ctypes.c_void_p()
 
     def _spawn_pose(self) -> tuple[float, float, float, float, float]:
+        if self.road_shape in FLAGSHIP_ROAD_BUILDERS and self.road.curve is not None:
+            p = (
+                self.road.sample(max(0.0, float(self.start_s)), 1)
+                if len(self.road.lanes) >= 3
+                else self.road.sample_lateral(max(0.0, float(self.start_s)), 0.0)
+            )
+            sp = design_spawn((p.x, p.y, p.z + 0.55), self.config, p.heading, p.grade)
+            return float(sp[0]), float(sp[1]), float(sp[2]), float(p.heading), float(p.grade)
         if self.track == "coastal":
             p = COASTAL_MAP_POINTS[0]
             sp = design_spawn((p.x, p.y, p.z + 0.55), self.config, p.heading, p.grade)
@@ -637,7 +748,7 @@ class FastGameSimulation:
         if self._obs_buf is None:
             import numpy as np
 
-            self._obs_buf = np.zeros(48, dtype=np.float32)
+            self._obs_buf = np.zeros(RL_OBS_DIM, dtype=np.float32)
             self._obs_ptr = self._obs_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         return self._obs_buf, self._obs_ptr
 
@@ -647,6 +758,7 @@ class FastGameSimulation:
         build_snapshot = build_snapshot and (not self._skip_snapshot_on_reset)
         self._pending_events = ()
         self.seed = int(seed)
+        eff_road_seed = self.seed if self.road_seed is None else self.road_seed
         self.origin_y = 0.0
         self.contact_epoch = new_contact_epoch()
         self.collision_count = 0
@@ -658,18 +770,20 @@ class FastGameSimulation:
             bool(self._handle.value)
             and reset_seed_fn is not None
             and self._created_wind == self.wind
+            and self._created_road_shape == self.road_shape
+            and self._created_start_s == float(self.start_s)
             and self._chassis_controller is None
         )
         if can_reuse:
             # 复用已有 C++20 世界与稳态落车缓存，避免销毁重建与 180 拍重复落车
             if self.road.curve is not None and hasattr(self.road.curve, "reset_seed"):
-                self.road.curve.reset_seed(self.seed)
-            self.road.seed = self.seed
+                self.road.curve.reset_seed(eff_road_seed)
+            self.road.seed = eff_road_seed
             world_cfg = self._make_world_config(settle=True)
             obs_buf, obs_ptr = self._ensure_obs_buf() if extract_obs else (None, None)
             rc = reset_seed_fn(
                 self._handle,
-                int(self.seed),
+                int(eff_road_seed),
                 ctypes.byref(world_cfg),
                 ctypes.byref(self._raw),
                 obs_ptr,
@@ -685,13 +799,16 @@ class FastGameSimulation:
             return obs_buf.copy() if obs_buf is not None else None
 
         self._destroy_handle()
-        self.road = Road(self.track, seed=self.seed, shape=self.road_shape)
+        self.road = Road(self.track, seed=eff_road_seed, shape=self.road_shape)
         self._vehicle_params = self._fs.extract_vehicle_params(self._solver_config)
         self._vehicle_params.wind[:] = self.wind
         self._created_wind = self.wind
-        road_desc, pts_keepalive = _build_road_desc(self.track, self.road_shape, self.seed)
-        self._road_pts_keepalive = pts_keepalive
-        world_cfg = self._make_world_config(settle=True)
+        self._created_road_shape = self.road_shape
+        self._created_start_s = float(self.start_s)
+        road_desc, pts_keepalive, profile_keepalive = _build_road_desc(self.track, self.road_shape, eff_road_seed)
+        self._road_pts_keepalive = (pts_keepalive, profile_keepalive)
+        has_profile = profile_keepalive is not None and hasattr(self._lib, "fast_game_set_road_profile")
+        world_cfg = self._make_world_config(settle=not has_profile)
 
         handle = ctypes.c_void_p()
         rc = self._lib.fast_game_create(
@@ -704,6 +821,14 @@ class FastGameSimulation:
         if rc != 0 or not handle.value:
             raise RuntimeError(f"C++20 游戏物理初始化失败 (rc={rc}, track={self.track}, shape={self.road_shape})")
         self._handle = handle
+        if has_profile:
+            banks, widths, pcount = profile_keepalive
+            self._lib.fast_game_set_road_profile(self._handle, banks, widths, pcount)
+            settled_cfg = self._make_world_config(settle=True)
+            rc_rst = self._lib.fast_game_reset(self._handle, ctypes.byref(settled_cfg), None)
+            if rc_rst != 0:
+                self._destroy_handle()
+                raise RuntimeError(f"C++20 旗舰道路超高落车失败 (rc={rc_rst})")
         if self.traffic_scenario != 0 and hasattr(self._lib, "fast_game_set_traffic_scenario"):
             self._lib.fast_game_set_traffic_scenario(
                 self._handle, int(self.traffic_scenario), float(self.traffic_intensity)
@@ -865,6 +990,67 @@ class FastGameSimulation:
             return []
         return [buf[i] for i in range(cnt) if int(buf[i].active)]
 
+    def set_ai_racers(self, spawns: list[dict] | tuple[dict, ...]) -> None:
+        """在当前权威物理世界中布置 0..6 辆同世界 AI 参赛车（与玩家和车流真实刚体碰撞）。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_set_ai_racers"):
+            return
+        n = min(len(spawns), MAX_AI_RACERS)
+        if n == 0:
+            self._lib.fast_game_set_ai_racers(self._handle, None, 0)
+            return
+        arr = (GameAiRacerSpawn * n)()
+        for idx, it in enumerate(spawns[:n]):
+            arr[idx] = GameAiRacerSpawn(
+                s=float(it["s"]),
+                lateral=float(it["lateral"]),
+                speed=float(it.get("speed", 0.0)),
+                active=int(it.get("active", 1)),
+            )
+        rc = self._lib.fast_game_set_ai_racers(self._handle, arr, n)
+        if rc != 0:
+            raise RuntimeError(f"C++20 同世界 AI 参赛车布置失败 (rc={rc})")
+
+    def set_ai_racer_controls(self, controls: list[Control] | tuple[Control, ...]) -> None:
+        """向同世界 AI 参赛车批量写入转向/油门/制动控制量。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_set_ai_racer_controls"):
+            return
+        n = min(len(controls), MAX_AI_RACERS)
+        if n == 0:
+            return
+        arr = (GameAiRacerControl * n)()
+        for idx, ctrl in enumerate(controls[:n]):
+            arr[idx] = GameAiRacerControl(
+                steering=float(ctrl.steering),
+                throttle=float(ctrl.throttle),
+                brake=float(ctrl.brake),
+            )
+        rc = self._lib.fast_game_set_ai_racer_controls(self._handle, arr, n)
+        if rc != 0:
+            raise RuntimeError(f"C++20 同世界 AI 参赛车控制写入失败 (rc={rc})")
+
+    def get_ai_racers(self) -> list[GameAiRacerState]:
+        """读取同世界所有 AI 参赛车的 120 Hz 权威世界位姿、速度与碰撞状态。"""
+        if self.closed or not self._handle.value or not hasattr(self._lib, "fast_game_get_ai_racers"):
+            return []
+        buf = (GameAiRacerState * MAX_AI_RACERS)()
+        cnt = int(self._lib.fast_game_get_ai_racers(self._handle, buf, MAX_AI_RACERS))
+        if cnt <= 0:
+            return []
+        return [buf[i] for i in range(cnt)]
+
+    def extract_racer_obs(self, racer_index: int = -1):
+        """从 C++20 同世界提取玩家（-1）或第 racer_index 辆 AI 参赛车的 44 维自适应观测。"""
+        if self.closed or not self._handle.value:
+            raise RuntimeError("Simulation is closed")
+        obs_buf, obs_ptr = self._ensure_obs_buf()
+        fn = getattr(self._lib, "fast_game_extract_racer_obs", None)
+        if fn is None:
+            raise RuntimeError("当前 fast_game_engine.dll 缺少 fast_game_extract_racer_obs")
+        rc = int(fn(self._handle, int(racer_index), obs_ptr))
+        if rc != 0:
+            raise RuntimeError(f"C++20 车手观测提取失败 (racer_index={racer_index}, rc={rc})")
+        return obs_buf.copy()
+
     def recover_player(self) -> bool:
         """车位安全时，将玩家车停放在当前里程的道路中心。"""
         if self.closed or not self._handle.value:
@@ -907,7 +1093,19 @@ class FastGameSimulation:
             cmd = self._chassis_controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
         self.last_vehicle_command = cmd
 
-        c_cmd = self._fs.SessionCommand.from_controls(cmd)
+        c_cmd = self._c_cmd
+        c_cmd.steering = float(cmd.steering)
+        c_cmd.throttle = float(cmd.throttle)
+        c_cmd.brake = float(cmd.brake)
+        c_cmd.direction = int(cmd.direction)
+        c_cmd.gear = -2 if cmd.gear is None else int(cmd.gear)
+        c_cmd.clutch = -1.0 if cmd.clutch is None else float(cmd.clutch)
+        if cmd.wheel_brakes is not None:
+            c_cmd.has_wheel_brakes = 1
+            for i in range(4):
+                c_cmd.wheel_brakes[i] = float(cmd.wheel_brakes[i])
+        else:
+            c_cmd.has_wheel_brakes = 0
 
         rc = self._lib.fast_game_step(self._handle, ctypes.byref(c_cmd), None)
         if rc != 0:
@@ -1093,217 +1291,255 @@ class FastGameSimulation:
 
     def _convert_snapshot(self, raw: GameSnapshotStruct) -> Snapshot:
         tick = int(raw.tick)
-        body_q = tuple(float(raw.ref_quaternion[j]) for j in range(4))
-        rest_len = float(getattr(self.config, "suspension_rest_length", 0.35))
+        rq = raw.ref_quaternion
+        body_q = (rq[0], rq[1], rq[2], rq[3])
+        rest_len = self._rest_len
+        brake_val = float(raw.brake)
 
-        wheels = tuple(
-            WheelState(
-                position=(float(raw.wheel_pos[i][0]), float(raw.wheel_pos[i][1]), float(raw.wheel_pos[i][2])),
-                orientation=_wheel_visual_quat(body_q, float(raw.wheel_steering[i]), float(raw.wheel_rotation[i])),
+        w_pos = raw.wheel_pos
+        w_steer = raw.wheel_steering
+        w_rot = raw.wheel_rotation
+        w_ic = raw.wheel_in_contact
+        w_cp = raw.wheel_contact_point
+        w_cn = raw.wheel_contact_normal
+        w_sf = raw.wheel_suspension_force
+        w_nl = raw.wheel_normal_load
+        w_cmp = raw.wheel_compression
+        w_asp = raw.wheel_asphalt
+        w_om = raw.wheel_omega
+        w_vx = raw.wheel_vx
+        w_vy = raw.wheel_vy
+        w_kp = raw.wheel_kappa
+        w_al = raw.wheel_alpha
+        w_fx = raw.wheel_fx
+        w_fy = raw.wheel_fy
+        w_bp = raw.wheel_brake_pressure
+        w_abs = raw.wheel_abs_active
+
+        wheels_l = []
+        contacts_l = []
+        wdyn_l = []
+        brakes_l = []
+        for i in range(4):
+            wp = w_pos[i]
+            st_i = w_steer[i]
+            rt_i = w_rot[i]
+            wheels_l.append(WheelState((wp[0], wp[1], wp[2]), _wheel_visual_quat(body_q, st_i, rt_i)))
+            ic_i = w_ic[i] > 0.5
+            nl_i = w_nl[i]
+            if ic_i:
+                cp = w_cp[i]
+                cn = w_cn[i]
+                contacts_l.append(
+                    WheelContactState(
+                        True,
+                        (cp[0], cp[1], cp[2]),
+                        (cn[0], cn[1], cn[2]),
+                        w_sf[i],
+                        nl_i,
+                        rest_len - w_cmp[i],
+                        w_cmp[i],
+                        None,
+                        "asphalt" if w_asp[i] > 0.5 else "grass",
+                    )
+                )
+            else:
+                contacts_l.append(
+                    WheelContactState(False, None, None, w_sf[i], nl_i, rest_len - w_cmp[i], w_cmp[i], None, None)
+                )
+            om_i = w_om[i]
+            kp_i = w_kp[i]
+            wdyn_l.append(
+                WheelDynamicsState(
+                    omega=om_i,
+                    rotation=rt_i,
+                    relative_omega=om_i,
+                    longitudinal_speed=w_vx[i],
+                    lateral_speed=w_vy[i],
+                    kappa=kp_i,
+                    alpha=w_al[i],
+                    fx=w_fx[i],
+                    fy=w_fy[i],
+                    normal_load=nl_i,
+                    road_support=ic_i,
+                    steering=st_i,
+                    sample_support=ic_i,
+                    sample_tick=tick,
+                    force_mode="fast_cpp_game",
+                )
             )
-            for i in range(4)
-        )
-        wheel_contacts = tuple(
-            WheelContactState(
-                in_contact=bool(raw.wheel_in_contact[i] > 0.5),
-                contact_point=tuple(raw.wheel_contact_point[i]) if raw.wheel_in_contact[i] > 0.5 else None,
-                contact_normal=tuple(raw.wheel_contact_normal[i]) if raw.wheel_in_contact[i] > 0.5 else None,
-                suspension_force=float(raw.wheel_suspension_force[i]),
-                normal_load=float(raw.wheel_normal_load[i]),
-                suspension_length=rest_len - float(raw.wheel_compression[i]),
-                compression=float(raw.wheel_compression[i]),
-                skid=None,
-                surface=("asphalt" if raw.wheel_asphalt[i] > 0.5 else "grass")
-                if raw.wheel_in_contact[i] > 0.5
-                else None,
+            abs_i = w_abs[i] > 0.5
+            brakes_l.append(
+                BrakeState(
+                    brake_val,
+                    brake_val,
+                    w_bp[i],
+                    kp_i,
+                    abs_i,
+                    "abs" if abs_i else "direct",
+                    tick,
+                )
             )
-            for i in range(4)
-        )
-        wheel_dynamics = tuple(
-            WheelDynamicsState(
-                omega=float(raw.wheel_omega[i]),
-                rotation=float(raw.wheel_rotation[i]),
-                relative_omega=float(raw.wheel_omega[i]),
-                longitudinal_speed=float(raw.wheel_vx[i]),
-                lateral_speed=float(raw.wheel_vy[i]),
-                kappa=float(raw.wheel_kappa[i]),
-                alpha=float(raw.wheel_alpha[i]),
-                fx=float(raw.wheel_fx[i]),
-                fy=float(raw.wheel_fy[i]),
-                normal_load=float(raw.wheel_normal_load[i]),
-                road_support=bool(raw.wheel_in_contact[i] > 0.5),
-                steering=float(raw.wheel_steering[i]),
-                sample_support=bool(raw.wheel_in_contact[i] > 0.5),
-                sample_tick=tick,
-                force_mode="fast_cpp_game",
-            )
-            for i in range(4)
-        )
-        brake_states = tuple(
-            BrakeState(
-                requested=float(raw.brake),
-                commanded=float(raw.brake),
-                pressure=float(raw.wheel_brake_pressure[i]),
-                braking_slip=float(raw.wheel_kappa[i]),
-                abs_active=bool(raw.wheel_abs_active[i] > 0.5),
-                phase="abs" if raw.wheel_abs_active[i] > 0.5 else "direct",
-                feedback_tick=tick,
-            )
-            for i in range(4)
-        )
+
         gear = int(raw.gear)
-        gear_ratio = (
-            0.0
-            if gear == 0
-            else (-self.config.reverse_gear_ratio if gear < 0 else self.config.gear_ratios[gear - 1])
-            * self.config.final_drive
-        )
+        gear_ratio = 0.0 if gear == 0 else (self._rev_ratio if gear < 0 else self._gear_ratios[gear - 1])
+        zero3 = (0.0, 0.0, 0.0)
+        shaft_om = float(raw.shaft_omega)
+        clutch_pos = float(raw.clutch)
         powertrain_state = PowertrainState(
             engine_omega=float(raw.engine_omega),
-            engine_relative_omega=float(raw.rpm) * math.tau / 60.0,
+            engine_relative_omega=float(raw.rpm) * (math.tau / 60.0),
             gear=gear,
-            ratio=float(gear_ratio),
+            ratio=gear_ratio,
             throttle=float(raw.engine_throttle),
             engine_torque=float(raw.engine_torque),
             engine_drag_coefficient=0.0,
             shift_phase=("engaged", "releasing", "synchronizing", "engaging")[raw.shift_phase],
-            clutch_position=float(raw.clutch),
-            clutch_capacity=float(self.config.clutch_capacity * raw.clutch),
+            clutch_position=clutch_pos,
+            clutch_capacity=self._clutch_cap * clutch_pos,
             clutch_torque=float(raw.clutch_torque),
             clutch_slip=0.0,
             drive_torque=float(raw.drive_torque),
             gear_loss_torque=0.0,
             gear_input_speed=0.0,
-            engine_body_impulse=(0.0, 0.0, 0.0),
+            engine_body_impulse=zero3,
             engine_work=0.0,
             engine_drag_heat=0.0,
             clutch_heat=0.0,
             gear_heat=0.0,
-            differential_torques=(0.0, 0.0, 0.0),
-            differential_slips=(0.0, 0.0, 0.0),
-            differential_heat=(0.0, 0.0, 0.0),
-            shaft_omega=float(raw.shaft_omega),
-            shaft_relative_omega=float(raw.shaft_omega),
+            differential_torques=zero3,
+            differential_slips=zero3,
+            differential_heat=zero3,
+            shaft_omega=shaft_om,
+            shaft_relative_omega=shaft_om,
             gear_reaction=0.0,
             synchronizer_torque=0.0,
             synchronizer_slip=0.0,
             synchronizer_heat=0.0,
-            shaft_body_impulse=(0.0, 0.0, 0.0),
+            shaft_body_impulse=zero3,
             pending_gear=gear,
-            downstream_omega=(0.0, 0.0, 0.0),
-            downstream_relative_omega=(0.0, 0.0, 0.0),
-            downstream_kinetic_energy=(0.0, 0.0, 0.0),
-            downstream_numerical_dissipation=(0.0, 0.0, 0.0),
-            downstream_body_impulse=(0.0, 0.0, 0.0),
-            downstream_wheel_torques=(0.0, 0.0, 0.0),
+            downstream_omega=zero3,
+            downstream_relative_omega=zero3,
+            downstream_kinetic_energy=zero3,
+            downstream_numerical_dissipation=zero3,
+            downstream_body_impulse=zero3,
+            downstream_wheel_torques=zero3,
         )
         dynamics = DynamicsState(
-            aerodynamic_force=float(raw.aero_drag),
-            rolling_force=float(raw.rolling_drag),
-            grade_force=float(raw.grade_force),
-            front_load=float(raw.front_load),
-            rear_load=float(raw.rear_load),
-            yaw_rate=float(raw.yaw_rate),
-            sideslip=float(raw.sideslip),
-            traction_limited=bool(raw.traction_limited),
-            road_grade=float(raw.road_grade),
+            float(raw.aero_drag),
+            float(raw.rolling_drag),
+            float(raw.grade_force),
+            float(raw.front_load),
+            float(raw.rear_load),
+            float(raw.yaw_rate),
+            float(raw.sideslip),
+            bool(raw.traction_limited),
+            float(raw.road_grade),
         )
+        rp = raw.ref_position
+        rv = raw.velocity
         player = CarState(
-            position=(float(raw.ref_position[0]), float(raw.ref_position[1]), float(raw.ref_position[2])),
+            position=(rp[0], rp[1], rp[2]),
             heading=float(raw.heading),
             speed=float(raw.speed),
             pitch=float(raw.pitch),
             roll=float(raw.roll),
-            wheels=wheels,
+            wheels=tuple(wheels_l),
             surface="asphalt" if raw.on_asphalt else "grass",
             steering=float(raw.steering),
             throttle=float(raw.throttle),
-            brake=float(raw.brake),
+            brake=brake_val,
             rpm=float(raw.rpm),
             gear=gear,
             acceleration=float(raw.acceleration),
             lateral_acceleration=float(raw.lateral_acceleration),
             dynamics=dynamics,
-            velocity=(float(raw.velocity[0]), float(raw.velocity[1]), float(raw.velocity[2])),
-            wheel_contacts=wheel_contacts,
+            velocity=(rv[0], rv[1], rv[2]),
+            wheel_contacts=tuple(contacts_l),
             contact_tick=tick,
-            wheel_dynamics=wheel_dynamics,
-            brake_states=brake_states,
-            abs_enabled=bool(self.config.braking.abs_enabled),
-            tcs_enabled=bool(self.config.traction.tcs_enabled),
+            wheel_dynamics=tuple(wdyn_l),
+            brake_states=tuple(brakes_l),
+            abs_enabled=self._abs_on,
+            tcs_enabled=self._tcs_on,
             traction_state=TractionState(active=bool(raw.tcs_active)),
-            esc_enabled=bool(self.config.stability.esc_enabled),
+            esc_enabled=self._esc_on,
             stability_state=StabilityState(active=bool(raw.esc_active)),
             powertrain_state=powertrain_state,
             orientation=body_q,
         )
 
-        # Convert C++ AI traffic cars to CarState tuples for UE5 _send_traffic().
-        com_h = float(self.config.center_of_mass_height)
-        traffic_list: list[CarState] = []
-        for idx in range(int(raw.traffic_count)):
-            t = raw.traffic[idx]
-            traffic_list.append(
-                CarState(
-                    position=(float(t.x), float(t.y), float(t.z) + com_h),
-                    heading=float(t.heading),
-                    speed=float(t.speed),
-                    pitch=float(t.pitch),
-                    roll=float(t.roll),
-                    active=bool(t.active),
-                    generation=int(t.generation),
-                    signal=int(t.signal),
-                    hazards=bool(t.hazards),
-                    braking=bool(t.braking),
-                )
+        # Convert C++ AI traffic cars to lightweight slotted CarState tuples.
+        com_h = self._com_h
+        t_arr = raw.traffic
+        traffic_list = [
+            CarState(
+                position=(t.x, t.y, t.z + com_h),
+                heading=t.heading,
+                speed=t.speed,
+                pitch=t.pitch,
+                roll=t.roll,
+                active=bool(t.active),
+                generation=t.generation,
+                signal=t.signal,
+                hazards=bool(t.hazards),
+                braking=bool(t.braking),
             )
+            for t in (t_arr[idx] for idx in range(raw.traffic_count))
+        ]
 
-        # Convert barrier/vehicle impacts for Soundscape impact audio.
-        impacts: list[ImpactEvent] = []
-        contacts: list[ContactState] = []
-        for idx in range(int(raw.impact_count)):
-            imp = raw.impacts[idx]
-            mat = "metal_barrier" if imp.material == 1 else "vehicle"
-            zone = "right" if imp.side > 0 else ("left" if imp.side < 0 else "front")
-            local_n = (-1.0, 0.0, 0.0) if imp.side > 0 else (1.0, 0.0, 0.0)
-            impacts.append(
-                ImpactEvent(
-                    epoch=self.contact_epoch,
-                    tick=tick,
-                    index=idx,
-                    sources=(int(imp.source_id),),
-                    material=mat,
-                    raw_impulse=float(imp.normal_impulse),
-                    excess_impulse=float(imp.normal_impulse),
-                    normal_speed=float(imp.speed),
-                    tangential_speed=float(imp.tangent_speed),
-                    local_position=(float(imp.side) * 0.9, 0.0, 0.0),
-                    local_normal=local_n,
-                    zone=zone,
-                    contact_age_ticks=1,
+        # Convert barrier/vehicle impacts for Soundscape impact audio (common path: 0 impacts).
+        imp_cnt = int(raw.impact_count)
+        if imp_cnt == 0:
+            impacts_t: tuple[ImpactEvent, ...] = ()
+            contacts_t: tuple[ContactState, ...] = ()
+        else:
+            impacts: list[ImpactEvent] = []
+            contacts: list[ContactState] = []
+            for idx in range(imp_cnt):
+                imp = raw.impacts[idx]
+                mat = "metal_barrier" if imp.material == 1 else "vehicle"
+                zone = "right" if imp.side > 0 else ("left" if imp.side < 0 else "front")
+                local_n = (-1.0, 0.0, 0.0) if imp.side > 0 else (1.0, 0.0, 0.0)
+                impacts.append(
+                    ImpactEvent(
+                        epoch=self.contact_epoch,
+                        tick=tick,
+                        index=idx,
+                        sources=(int(imp.source_id),),
+                        material=mat,
+                        raw_impulse=float(imp.normal_impulse),
+                        excess_impulse=float(imp.normal_impulse),
+                        normal_speed=float(imp.speed),
+                        tangential_speed=float(imp.tangent_speed),
+                        local_position=(float(imp.side) * 0.9, 0.0, 0.0),
+                        local_normal=local_n,
+                        zone=zone,
+                        contact_age_ticks=1,
+                    )
                 )
-            )
-            contacts.append(
-                ContactState(
-                    sources=(int(imp.source_id),),
-                    material=mat,
-                    tick=tick,
-                    raw_impulse=float(imp.normal_impulse),
-                    normal_speed=float(imp.speed),
-                    tangential_speed=float(imp.tangent_speed),
-                    local_position=(float(imp.side) * 0.9, 0.0, 0.0),
-                    local_normal=local_n,
-                    zone=zone,
-                    contact_age_ticks=1,
+                contacts.append(
+                    ContactState(
+                        sources=(int(imp.source_id),),
+                        material=mat,
+                        tick=tick,
+                        raw_impulse=float(imp.normal_impulse),
+                        normal_speed=float(imp.speed),
+                        tangential_speed=float(imp.tangent_speed),
+                        local_position=(float(imp.side) * 0.9, 0.0, 0.0),
+                        local_normal=local_n,
+                        zone=zone,
+                        contact_age_ticks=1,
+                    )
                 )
-            )
+            impacts_t = tuple(impacts)
+            contacts_t = tuple(contacts)
 
         solver_diag = SolverDiagnostics(
-            substep_count=int(raw.solver_substep_count),
-            fail_count=int(raw.solver_fail_count),
-            half_step_retry_count=int(raw.half_step_retry_count),
-            emergency_damped_count=int(raw.emergency_damped_count),
-            last_status=int(raw.last_solver_status),
+            raw.solver_substep_count,
+            raw.solver_fail_count,
+            raw.half_step_retry_count,
+            raw.emergency_damped_count,
+            raw.last_solver_status,
         )
         return Snapshot(
             tick=tick,
@@ -1314,8 +1550,8 @@ class FastGameSimulation:
             origin_y=float(raw.origin_y),
             collisions=int(raw.collisions),
             contact_epoch=self.contact_epoch,
-            impacts=tuple(impacts),
-            contacts=tuple(contacts),
+            impacts=impacts_t,
+            contacts=contacts_t,
             solver_diagnostics=solver_diag,
         )
 

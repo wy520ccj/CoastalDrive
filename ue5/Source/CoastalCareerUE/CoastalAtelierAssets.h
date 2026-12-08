@@ -27,17 +27,20 @@ namespace AtelierTheme
     inline const FLinearColor Silver = FLinearColor::FromSRGBColor(FColor(207, 221, 241, 255));
     inline const FLinearColor Red = FLinearColor::FromSRGBColor(FColor(255, 104, 88, 255));
 
-    inline const FLinearColor Obsidian = FLinearColor::FromSRGBColor(FColor(16, 20, 29, 238));
-    inline const FLinearColor ObsidianDeep = FLinearColor::FromSRGBColor(FColor(12, 16, 24, 245));
-    inline const FLinearColor CarbonCard = FLinearColor::FromSRGBColor(FColor(22, 28, 40, 236));
-    inline const FLinearColor CarbonEdge = FLinearColor::FromSRGBColor(FColor(86, 102, 128, 215));
-    inline const FLinearColor Scrim = FLinearColor::FromSRGBColor(FColor(12, 16, 24, 214));
-    inline const FLinearColor Backdrop = FLinearColor::FromSRGBColor(FColor(10, 14, 22, 184));
-    inline const FLinearColor Pill = FLinearColor::FromSRGBColor(FColor(16, 22, 32, 228));
-    inline const FLinearColor KeyBorder = FLinearColor::FromSRGBColor(FColor(139, 154, 175, 221));
-    inline const FLinearColor TrackBg = FLinearColor::FromSRGBColor(FColor(200, 212, 226, 112));
-    inline const FLinearColor SegOff = FLinearColor::FromSRGBColor(FColor(47, 60, 79, 186));
-    inline const FLinearColor AssistOff = FLinearColor::FromSRGBColor(FColor(157, 171, 191, 230));
+    inline const FLinearColor Obsidian = FLinearColor::FromSRGBColor(FColor(14, 18, 27, 230));
+    inline const FLinearColor ObsidianDeep = FLinearColor::FromSRGBColor(FColor(10, 14, 22, 238));
+    inline const FLinearColor CarbonCard = FLinearColor::FromSRGBColor(FColor(20, 26, 38, 218));
+    inline const FLinearColor CarbonEdge = FLinearColor::FromSRGBColor(FColor(148, 168, 198, 68));
+    inline const FLinearColor CarbonEdgeStrong = FLinearColor::FromSRGBColor(FColor(156, 176, 206, 118));
+    inline const FLinearColor Divider = FLinearColor::FromSRGBColor(FColor(160, 180, 210, 46));
+    inline const FLinearColor Scrim = FLinearColor::FromSRGBColor(FColor(10, 14, 22, 196));
+    inline const FLinearColor Backdrop = FLinearColor::FromSRGBColor(FColor(9, 13, 21, 182));
+    inline const FLinearColor PauseBackdrop = FLinearColor::FromSRGBColor(FColor(7, 10, 18, 136));
+    inline const FLinearColor Pill = FLinearColor::FromSRGBColor(FColor(15, 20, 30, 214));
+    inline const FLinearColor KeyBorder = FLinearColor::FromSRGBColor(FColor(168, 184, 206, 140));
+    inline const FLinearColor TrackBg = FLinearColor::FromSRGBColor(FColor(200, 212, 226, 92));
+    inline const FLinearColor SegOff = FLinearColor::FromSRGBColor(FColor(47, 60, 79, 168));
+    inline const FLinearColor AssistOff = FLinearColor::FromSRGBColor(FColor(157, 171, 191, 210));
     inline const FLinearColor Shadow = FLinearColor::FromSRGBColor(FColor(0, 0, 0, 204));
 
     FSlateFontInfo FontBold(float SizePt);
@@ -51,22 +54,50 @@ namespace AtelierTheme
     {
         FSlateRoundedBoxBrush Primary{Amber, 8.0f, AmberBright, 1.0f};
         FSlateRoundedBoxBrush PrimaryHover{AmberBright, 8.0f, Amber, 1.0f};
-        FSlateRoundedBoxBrush Ghost{Pill, 8.0f, CarbonEdge, 1.0f};
-        FSlateRoundedBoxBrush GhostHover{AmberWash, 8.0f, Amber, 1.0f};
+        FSlateRoundedBoxBrush Ghost{Pill, 8.0f, CarbonEdgeStrong, 1.0f};
+        FSlateRoundedBoxBrush GhostHover{AmberWash, 8.0f, Amber, 1.25f};
         FSlateRoundedBoxBrush Disabled{Obsidian, 8.0f, CarbonEdge, 1.0f};
         FSlateRoundedBoxBrush CardIdle{CarbonCard, 8.0f, CarbonEdge, 1.0f};
         FSlateRoundedBoxBrush CardActive{AmberWash, 8.0f, Amber, 1.5f};
-        FSlateRoundedBoxBrush RadioIdle{Pill, 10.0f, CarbonEdge, 1.0f, FVector2f(20.0f, 20.0f)};
+        FSlateRoundedBoxBrush RadioIdle{Pill, 10.0f, CarbonEdgeStrong, 1.0f, FVector2f(20.0f, 20.0f)};
         FSlateRoundedBoxBrush RadioActive{Amber, 10.0f, AmberBright, 1.0f, FVector2f(20.0f, 20.0f)};
-        FSlateRoundedBoxBrush Dock{ObsidianDeep, 10.0f, CarbonEdge, 1.0f};
-        FSlateRoundedBoxBrush Bar{ObsidianDeep, 6.0f, CarbonEdge, 1.0f};
+        FSlateRoundedBoxBrush Dock{ObsidianDeep, 12.0f, CarbonEdge, 1.0f};
+        FSlateRoundedBoxBrush Bar{ObsidianDeep, 0.0f, CarbonEdge, 0.0f};
         FSlateRoundedBoxBrush VehicleStrip{Obsidian, 10.0f, CarbonEdge, 1.0f};
         FSlateRoundedBoxBrush LeftTab{Obsidian, 8.0f, CarbonEdge, 1.0f};
         FSlateRoundedBoxBrush LeftTabHover{AmberWash, 8.0f, Amber, 1.0f};
-        FSlateRoundedBoxBrush HudPanel{Scrim, 8.0f, CarbonEdge, 1.0f};
-        FSlateRoundedBoxBrush HudPill{Pill, 7.0f, CarbonEdge, 1.0f};
-        FSlateRoundedBoxBrush Keycap{Pill, 4.0f, KeyBorder, 1.0f};
-        FSlateRoundedBoxBrush TintedPill{FLinearColor::White, 5.0f, CarbonEdge, 1.0f};
+        FSlateRoundedBoxBrush HudPanel{Scrim, 10.0f, CarbonEdge, 1.0f};
+        FSlateRoundedBoxBrush HudPill{Pill, 8.0f, CarbonEdge, 1.0f};
+        FSlateRoundedBoxBrush Keycap{Pill, 5.0f, KeyBorder, 1.0f};
+        FSlateRoundedBoxBrush KeycapOnPrimary{FLinearColor::FromSRGBColor(FColor(16, 20, 28, 36)), 5.0f, FLinearColor::FromSRGBColor(FColor(16, 20, 28, 84)), 1.0f};
+        FSlateRoundedBoxBrush TintedPill{FLinearColor::White, 5.0f, FLinearColor::Transparent, 0.0f};
+        FSlateRoundedBoxBrush SubCard{CarbonCard, 8.0f, CarbonEdge, 1.0f};
+        // 顶部灵动岛浮窗与全圆胶囊画刷（外层季节微光环 + 内层黑曜石玻璃胶囊，半高大圆角）
+        FSlateRoundedBoxBrush DynamicIslandRim{
+            FLinearColor::White,
+            22.0f,
+            FLinearColor::Transparent,
+            0.0f};
+        FSlateRoundedBoxBrush DynamicIslandShell{
+            FLinearColor::FromSRGBColor(FColor(9, 13, 21, 238)),
+            20.75f,
+            FLinearColor::Transparent,
+            0.0f};
+        FSlateRoundedBoxBrush DynamicIslandOrb{
+            FLinearColor::White,
+            7.0f,
+            FLinearColor::Transparent,
+            0.0f};
+        FSlateRoundedBoxBrush DynamicIslandDot{
+            FLinearColor::White,
+            2.5f,
+            FLinearColor::Transparent,
+            0.0f};
+        FSlateRoundedBoxBrush DynamicIslandKey{
+            FLinearColor::FromSRGBColor(FColor(255, 255, 255, 24)),
+            9.0f,
+            FLinearColor::FromSRGBColor(FColor(255, 255, 255, 58)),
+            1.0f};
     };
 
     const FSurfaces& Surfaces();

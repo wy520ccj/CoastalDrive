@@ -13,6 +13,7 @@ import ctypes
 import json
 import math
 import os
+import select
 import socket
 import sys
 import tempfile
@@ -46,16 +47,7 @@ loadPrcFileData("", "window-type none")
 loadPrcFileData("", "audio-library-name p3openal_audio")
 loadPrcFileData("", "notify-level warning")
 
-from ai.game_training import (
-    ALGORITHMS,
-    DURATIONS,
-    EXPLORE_STDS,
-    HIDDEN_DIMS,
-    INIT_MODES,
-    LEARNING_RATES,
-    TRAFFIC_OPTIONS,
-    GameAITraining,
-)
+from ai.game_training import GameAITraining
 from ai.grand_prix import GrandPrixEntrant, GrandPrixSession, RivalDueller
 from ai.live_evolution import LiveEvolutionSession
 from ai.observation import extract_observation_from_raw, extract_observation_from_snapshot
@@ -72,6 +64,7 @@ from ai.scenarios import (
     SURFACE_BY_ID,
     TACTICAL_COMMANDS,
     RewardConfig,
+    resolve_scenario_id,
     scenario_catalog_payload,
 )
 from ai.xray import (
@@ -80,8 +73,7 @@ from ai.xray import (
     record_reference_ghost_lap,
 )
 from audio.music import SCENE_LABELS, STATIONS
-from career import CHAPTERS, EVENT_BY_ID, EVENTS, PARTS, CareerProgress
-from career_courses import COURSES
+from career import PARTS
 from career_garage import (
     CAR_BY_DESIGN,
     DEFAULT_PAINT,
@@ -99,7 +91,20 @@ from coastal_map import map_length as coastal_map_length
 from coastal_map import project as coastal_project
 from controls import AnalogController
 from driving_modes import DrivingMode
-from dynamic_weather import DynamicWeatherDirector, WeatherSnapshot, format_weather_packet
+from dynamic_weather import (
+    CHAPTERS as WEATHER_CHAPTERS,
+)
+from dynamic_weather import (
+    DynamicWeatherDirector,
+    WeatherSnapshot,
+    format_weather_packet,
+)
+from flagship_roads import (
+    FLAGSHIP_ROAD_BUILDERS,
+    build_metro_interchange_road,
+    build_mountain_touge_road,
+    get_flagship_road,
+)
 from garage_setup import (
     BY_KEY as SETUP_BY_KEY,
 )
@@ -119,7 +124,7 @@ from garage_setup import (
     values as garage_setup_values,
 )
 from highway_curve import HighwayCurve
-from highway_run import TRAFFIC_DENSITIES
+from highway_run import TRAFFIC_DENSITIES, HighwayRun
 from impact_events import ImpactEvent
 from paths import user_data
 from race import GameMode
@@ -133,6 +138,21 @@ from tire_tuning import install as install_front_tire
 from tire_tuning import install_brakes as install_brake_balance
 from tire_tuning import previous_path as tuning_previous_path
 from tire_tuning import restore as restore_tuning
+from ue5_career import (
+    UE5_CHAPTERS as CHAPTERS,
+)
+from ue5_career import (
+    UE5_EVENT_BY_ID as EVENT_BY_ID,
+)
+from ue5_career import (
+    UE5_EVENTS as EVENTS,
+)
+from ue5_career import (
+    UE5CareerProgress as CareerProgress,
+)
+from ue5_career import (
+    resolve_ue5_event_id,
+)
 from ue5_ghost import UE5GhostLap, UE5GhostRecorder, UE5GhostStore, compute_physics_version
 from ue5_telemetry import UE5TelemetryRecorder, live_telemetry_root
 from vehicle_designs import vehicle_design
@@ -164,184 +184,108 @@ class UE5MapSpec:
 
 
 COASTAL_LOOP_LENGTH = round(float(coastal_map_length()), 1)
+MOUNTAIN_TOUGE_LENGTH = round(float(build_mountain_touge_road().total_length), 1)
+METRO_INTERCHANGE_LENGTH = round(float(build_metro_interchange_road().total_length), 1)
 AMBER_TILE_ADVANCE_M = float(HighwayCurve(23, hills=True).advance)
 VALID_TRAFFIC_DENSITIES = tuple(TRAFFIC_DENSITIES.keys())
 VALID_RUN_MODES = ("career", "free_drive", "time_trial", "endless", "distance_challenge")
 
+# 三大高差异度旗舰世界（全局动态四季/天时/雷暴/夜幕全图通用）
 UE5_MAPS: tuple[UE5MapSpec, ...] = (
     UE5MapSpec(
-        id="coast-club",
-        name="沿海冲刺",
-        theme="明媚海岸",
-        subtitle="900 m 碧海悬崖组合弯 · 经典俱乐部赛段",
-        ue_level="/Game/CoastSprint/CoastSprint",
-        spline_name="CoastSprint",
-        track="endless",
-        road_shape="coast-club",
-        seed=17,
-        distance=900.0,
-        category="赛季赛道",
-        thumb="maps/coast-club.png",
-        drive_tip="沿海崖路连续过弯，入弯前减速，车身回正后再加速。",
-        default_event_id="coast-sprint",
-        wrap_max=955.0,
-    ),
-    UE5MapSpec(
-        id="ridge-club",
-        name="金秋红叶山脊",
-        theme="金秋云海",
-        subtitle="1000 m 红叶盘山与双回头弯 · 谷底云海秋阳",
-        ue_level="/Game/Maps/RidgeClub/RidgeClub",
-        spline_name="RidgeClub",
-        track="endless",
-        road_shape="ridge-club",
-        seed=0,
-        distance=1000.0,
-        category="赛季赛道",
-        thumb="maps/ridge-club.png",
-        drive_tip="山脊有两处回头弯，下坡提前减速，出弯再逐步加油。",
-        default_event_id="ridge-run",
-        wrap_max=1055.0,
-    ),
-    UE5MapSpec(
-        id="coast-final",
-        name="熔金晚霞海岬",
-        theme="落日熔金",
-        subtitle="1800 m 赤壁灯塔长距决赛 · 组合弯接双回头弯",
-        ue_level="/Game/Maps/CoastFinal/CoastFinal",
-        spline_name="CoastFinal",
-        track="endless",
-        road_shape="coast-final",
-        seed=17,
-        distance=1800.0,
-        category="赛季赛道",
-        thumb="maps/coast-final.png",
-        drive_tip="海岬路段由组合弯接双回头弯，进窄弯前留出制动距离。",
-        default_event_id="coastal-cup",
-        wrap_max=1855.0,
-    ),
-    UE5MapSpec(
-        id="budget-valley",
-        name="翡翠晨雾幽谷",
-        theme="晨雾清溪",
-        subtitle="1000 m 山谷节奏下坡再爬坡 · 湿苔岩壁与谷底晨雾",
-        ue_level="/Game/Maps/EmeraldValley/EmeraldValley",
-        spline_name="EmeraldValley",
-        track="endless",
-        road_shape="budget-valley",
-        seed=17,
-        distance=1000.0,
-        category="主题赛段",
-        thumb="maps/budget-valley.png",
-        drive_tip="山谷先下坡后爬坡，下坡提前收油，谷底入弯前把车速降稳。",
-        default_event_id="",
-        wrap_max=1055.0,
-    ),
-    UE5MapSpec(
-        id="budget-bend",
-        name="暖阳托斯卡纳花丘",
-        theme="南欧暖阳",
-        subtitle="1800 m 平路连弯极速换向 · 薰衣草花丘与柏树庄园",
-        ue_level="/Game/Maps/TuscanBend/TuscanBend",
-        spline_name="TuscanBend",
-        track="endless",
-        road_shape="budget-bend",
-        seed=17,
-        distance=1800.0,
-        category="主题赛段",
-        thumb="maps/budget-bend.png",
-        drive_tip="花丘平路多连续反向弯，给下一次换向留出车道空间。",
-        default_event_id="",
-        wrap_max=1855.0,
-    ),
-    UE5MapSpec(
-        id="coastal-loop",
-        name="碧海白崖环岛",
-        theme="地中海正午",
-        subtitle="1.35 km 闭合海岛计时环路 · 白崖灯塔与宝石蓝海",
-        ue_level="/Game/Maps/CoastalLoop/CoastalLoop",
-        spline_name="CoastalLoop",
-        track="coastal",
-        road_shape="coastal",
-        seed=0,
-        distance=COASTAL_LOOP_LENGTH,
-        category="环岛计时",
-        thumb="maps/coastal-loop.png",
-        drive_tip="沿海岛环路行驶，弯前减速，出弯车身回正后再加速。",
-        default_event_id="",
-        wrap_max=0.0,
-    ),
-    UE5MapSpec(
-        id="expressway-morning",
-        name="晴晨滨海高速",
-        theme="晴晨海湾",
-        subtitle="三车道滨海直道 · 车流巡航 / 5公里挑战",
-        ue_level="/Game/Maps/ExpresswayMorning/ExpresswayMorning",
-        spline_name="ExpresswayMorning",
-        track="endless",
-        road_shape="straight",
-        seed=0,
-        distance=5000.0,
-        category="无限高速",
-        thumb="maps/expressway-morning.png",
-        drive_tip="晴晨高速为三车道直路，保持跟车距离，变道前留意相邻车道后方来车。",
-        default_event_id="first-drive",
-        wrap_max=0.0,
-        tile_advance_m=1000.0,
-        is_endless=True,
-    ),
-    UE5MapSpec(
-        id="expressway-amber",
-        name="暮金红岩高速",
-        theme="暮金红岩",
-        subtitle="山海起伏弯坡高速 · 暖琥珀晚霞 / 车流巡航 / 5公里挑战",
-        ue_level="/Game/Maps/ExpresswayAmber/ExpresswayAmber",
-        spline_name="ExpresswayAmber",
-        track="endless",
-        road_shape="hills",
-        seed=23,
-        distance=5000.0,
-        category="无限高速",
-        thumb="maps/expressway-amber.png",
-        drive_tip="暮金高速有连续弯坡，进弯前收油，坡顶视线受限时多留跟车距离。",
-        default_event_id="",
-        wrap_max=0.0,
-        tile_advance_m=AMBER_TILE_ADVANCE_M,
-        is_endless=True,
-    ),
-    UE5MapSpec(
-        id="four-seasons",
-        name="四季山海长廊",
-        theme="四季流转 · 风云山海",
-        subtitle="春夏秋冬自然融洽切换 · 樱雨落叶 · 烈日夕阳 · 电闪雷鸣倾盆大雨",
+        id="coastal-corridor",
+        name="海滨山海长廊",
+        theme="山海高速 · 碧海灯塔",
+        subtitle="依山傍海的起伏海崖公路，海风、灯塔与无尽地平线一路延伸。",
         ue_level="/Game/Maps/FourSeasons/FourSeasons",
         spline_name="FourSeasons",
         track="endless",
         road_shape="hills",
         seed=53,
         distance=5000.0,
-        category="无限高速",
-        thumb="maps/four-seasons.png",
-        drive_tip="四季风景与天时随里程自然流转：樱风初晴、烈日夕阳、电闪雷鸣大雨、金秋落叶与冬雪山海。驾驶期按 K 可切换下一天时。",
-        default_event_id="",
+        category="海滨高速",
+        thumb="maps/coastal-corridor.png",
+        drive_tip="视野开阔的三车道海滨弯坡高速，变道前留意后方车流。",
+        default_event_id="coast-first-drive",
         wrap_max=0.0,
         tile_advance_m=AMBER_TILE_ADVANCE_M,
         is_endless=True,
     ),
+    UE5MapSpec(
+        id="mountain-touge",
+        name="云岭盘山绝壁",
+        theme="高山险道 · 云海发卡",
+        subtitle="穿越防落石明洞与五连发卡弯，在云海与峭壁间直面百米落差。",
+        ue_level="/Game/Maps/MountainTouge/MountainTouge",
+        spline_name="MountainTouge",
+        track="coastal",
+        road_shape="mountain-touge",
+        seed=11,
+        distance=MOUNTAIN_TOUGE_LENGTH,
+        category="盘山绝壁",
+        thumb="maps/mountain-touge.png",
+        drive_tip="下坡五连发卡弯提前重刹入弯，雨雪天留足制动距离。",
+        default_event_id="touge-climb",
+        wrap_max=0.0,
+        tile_advance_m=0.0,
+        is_endless=False,
+    ),
+    UE5MapSpec(
+        id="metro-interchange",
+        name="繁华都会立交",
+        theme="都市环线 · 霓虹高架",
+        subtitle="穿梭商业霓虹大道、下穿隧道、双层螺旋立交与港湾跨海大桥。",
+        ue_level="/Game/Maps/MetroInterchange/MetroInterchange",
+        spline_name="MetroInterchange",
+        track="coastal",
+        road_shape="metro-interchange",
+        seed=29,
+        distance=METRO_INTERCHANGE_LENGTH,
+        category="都会立交",
+        thumb="maps/metro-interchange.png",
+        drive_tip="进出隧道与立交留意汇流慢车，提前规划超车。",
+        default_event_id="metro-rush",
+        wrap_max=0.0,
+        tile_advance_m=0.0,
+        is_endless=False,
+    ),
 )
 MAP_BY_ID: dict[str, UE5MapSpec] = {m.id: m for m in UE5_MAPS}
 
-EVENT_MAP_ID: dict[str, str] = {
-    "first-drive": "expressway-morning",
-    "parking": "expressway-morning",
-    "slalom": "expressway-morning",
-    "coast-sprint": "coast-club",
-    "ridge-run": "ridge-club",
-    "coastal-cup": "coast-final",
+# 历史 9 图 ID 无损兼容别名（确保旧存档、幽灵车、命令行脚本与 AI 名册零崩溃）
+LEGACY_MAP_ALIASES: dict[str, str] = {
+    "four-seasons": "coastal-corridor",
+    "expressway-amber": "coastal-corridor",
+    "expressway-morning": "coastal-corridor",
+    "coast-club": "coastal-corridor",
+    "coast-final": "coastal-corridor",
+    "ridge-club": "mountain-touge",
+    "budget-valley": "mountain-touge",
+    "budget-bend": "mountain-touge",
+    "coastal-loop": "metro-interchange",
 }
 
-DEFAULT_MAP_ID = "coast-club"
-DEFAULT_EVENT_ID = "coast-sprint"
+
+def resolve_map_id(map_id: str | None) -> str:
+    if not map_id:
+        return DEFAULT_MAP_ID
+    key = str(map_id).strip()
+    if key in MAP_BY_ID:
+        return key
+    mapped = LEGACY_MAP_ALIASES.get(key)
+    if mapped and mapped in MAP_BY_ID:
+        return mapped
+    return DEFAULT_MAP_ID
+
+
+def resolve_map_spec(map_id: str | None) -> UE5MapSpec:
+    return MAP_BY_ID[resolve_map_id(map_id)]
+
+
+EVENT_MAP_ID: dict[str, str] = {ev.id: ev.map_id for ev in EVENTS}
+
+DEFAULT_MAP_ID = "coastal-corridor"
+DEFAULT_EVENT_ID = "coast-first-drive"
 KEY_BITS = ((1, "w"), (2, "s"), (4, "a"), (8, "d"))
 CONTROL_TIMEOUT_S = 0.25
 
@@ -591,7 +535,7 @@ class UE5GameHost:
         self._last_aighost_t = 0.0
         self._last_xray_t = 0.0
         self._last_xray_steer = 0.0
-        self._trial_scenario_id = "expressway-amber"
+        self._trial_scenario_id = "coastal-corridor"
         self._trial_surface_id = "dry"
         self._trial_driver_id = ""
         self._trial_duration_s = 30.0
@@ -658,12 +602,28 @@ class UE5GameHost:
         self._last_hello_t = 0.0
         self._last_state_t = 0.0
         self._last_snap_t = 0.0
+        self._last_traf_send_t = 0.0
+        self._last_traf_sig: tuple[int, int] = (-1, -1)
+        self._last_weather_send_t = 0.0
+        self._last_weather_chapter = -1
         self._impact_intensity = 0.0
         self._traffic_was_present = False
         self._weather_director = DynamicWeatherDirector(seed=53)
-        self._weather_snapshot: WeatherSnapshot | None = None
+        self._weather_director.set_mode(
+            self.settings_store.weather_mode,
+            self.settings_store.weather_chapter,
+            instant=True,
+        )
+        self._weather_snapshot: WeatherSnapshot | None = self._weather_director.snapshot
         self._weather_was_active = False
+        self._weather_event_override = False
         self._last_weather_mu = 1.0
+        self._weather_accum = 0.0
+        self._weather_dirty = True
+        self._audio_accum = 0.0
+        self._audio_pump_accum = 0.0
+        self._last_audio_phase: Phase | None = None
+        self._last_audio_epoch = -1
         self._last_parent_check_t = time.perf_counter()
         self._state_dirty = True
         self._winmm_period_active = False
@@ -689,20 +649,12 @@ class UE5GameHost:
         if self._demo_recording:
             self._emit_toast("人工示范录制中，请亲自驾驶（按 Esc 暂停或返回工坊）")
             return False
-        # 试跑途中手动救车后再按 T：先保存刚录制的纠错样本，再无缝交还给当前正在试跑的训练 AI
+        # 试跑途中手动接管后再按 T：无缝交还给当前正在试跑的 AI 车手
         if self._training_trial and self._trial_model is not None and policy_name is None:
-            if self._dagger_capturing:
-                added = self._commit_demo_buffer()
-                self._dagger_capturing = False
-                self._dagger_ticks_left = 0
-                if added > 0:
-                    toast = f"已保存 {added} 帧救车样本，并交还给当前训练 AI 驾驶"
-                else:
-                    toast = "已交还给当前训练 AI 驾驶"
-            else:
-                toast = "已交还给当前训练 AI 驾驶"
+            self._dagger_capturing = False
+            self._dagger_ticks_left = 0
             self._install_ai("trained", self._trial_model, emit_toast=False)
-            self._emit_toast(toast)
+            self._emit_toast("已交还给当前 AI 车手驾驶（按 [F] 示范走线，[Space] 当场吸收）")
             return True
         previous = self._ai_policy_name if self._ai_policy_name != "trained" else "rule"
         chosen = previous if policy_name is None else str(policy_name).strip().lower()
@@ -735,15 +687,12 @@ class UE5GameHost:
     def _install_ai(self, chosen: str, policy: RuleBaselinePolicy | MLPPolicyRuntime, *, emit_toast: bool = True) -> None:
         sim = self.session.simulation
         self._ai_policy_name = chosen
-        style_preset = self._trial_style_preset if chosen == "trained" else "balanced"
         self._ai_controller = AIController(
             sim.road,
             policy=policy,
             policy_name=chosen,
             sim=sim,
-            style_preset=style_preset,
             coach_command=self._ai_coach_cmd if chosen == "trained" else 0,
-            enable_style_modulation=(chosen == "trained"),
         )
         self._ai_controller.reset()
         self.session.keyboard.clear()
@@ -772,88 +721,32 @@ class UE5GameHost:
         )
         return config, mode.input_config, self.vehicle.controller_profile
 
-    def _start_ai_training(self, cmd: dict) -> None:
-        if self.session.phase != Phase.MENU:
-            return
-        duration = _command_int(cmd.get("duration", 60))
-        traffic = _command_int(cmd.get("traffic", 6))
-        rate = _command_int(cmd.get("rate", 1))
-        explore = _command_int(cmd.get("explore", 1))
-        hidden_dim = _command_int(cmd.get("hidden_dim", 96))
-        scenario_id = str(cmd.get("scenario_id", "expressway-amber")).strip()
-        surface_id = str(cmd.get("surface_id", "dry")).strip()
-        algo = str(cmd.get("algo", "ppo")).strip().lower()
-        init_mode = str(cmd.get("init_mode", "continue")).strip().lower()
-        reward_preset = str(cmd.get("reward_preset", "balanced")).strip().lower()
-        curriculum = bool(cmd.get("curriculum", False))
-        use_demos = bool(cmd.get("use_demos", False))
-        driver_id = cmd.get("driver_id")
-        driver_name = cmd.get("driver_name")
-        reward_weights = cmd.get("reward_weights")
-        if reward_weights is not None and not isinstance(reward_weights, dict):
-            raise InvalidCommandValue
-        if (
-            duration not in DURATIONS
-            or traffic not in TRAFFIC_OPTIONS
-            or rate not in range(len(LEARNING_RATES))
-            or explore not in range(len(EXPLORE_STDS))
-            or hidden_dim not in HIDDEN_DIMS
-            or scenario_id not in SCENARIO_BY_ID
-            or surface_id not in SURFACE_BY_ID
-            or algo not in ALGORITHMS
-            or init_mode not in INIT_MODES
-        ):
-            raise InvalidCommandValue
-        if reward_preset not in REWARD_PRESETS and reward_preset != "custom":
-            reward_preset = "balanced"
-        if self.ai_training.start(
-            duration,
-            traffic,
-            rate,
-            self._ai_training_context(),
-            scenario_id=scenario_id,
-            surface_id=surface_id,
-            algo=algo,
-            hidden_dim=hidden_dim,
-            init_mode=init_mode,
-            explore_index=explore,
-            curriculum=curriculum,
-            use_demos=use_demos,
-            reward_preset=reward_preset,
-            reward_weights=reward_weights,
-            driver_id=str(driver_id) if driver_id else None,
-            driver_name=str(driver_name) if driver_name else None,
-        ):
-            self._training_trial_result = None
-        elif init_mode != "continue" and not self.ai_training.is_busy():
-            self._training_trial_result = {"notice": "车手名册已满，请继续培养现有车手，或移除一名车手后再新建"}
-        self._state_dirty = True
-
     def _start_training_trial(self, cmd: dict | None = None) -> None:
         if self.session.phase != Phase.MENU:
             return
         spec = self.ai_training.best_trial_spec(self._ai_training_context())
         if spec is None:
-            self._training_trial_result = {"notice": "请先用当前车辆完成至少一次评估"}
+            self._training_trial_result = {"notice": "未找到可用的 AI 车手权重"}
             self._state_dirty = True
             return
         cmd = cmd or {}
         model = spec["model"]
-        sc_id = str(cmd.get("scenario_id") or spec["scenario_id"])
-        if sc_id not in SCENARIO_BY_ID:
-            sc_id = spec["scenario_id"]
-        sf_id = str(cmd.get("surface_id") or spec["surface_id"])
+        ch_id = str(cmd.get("challenge_id") or "").strip()
+        ch = CHALLENGE_BY_ID.get(ch_id) if ch_id else None
+        sc_id = resolve_scenario_id(ch.scenario_id if ch is not None else (cmd.get("scenario_id") or spec["scenario_id"]))
+        sf_id = str(ch.surface_id if ch is not None else (cmd.get("surface_id") or spec["surface_id"])).strip()
         if sf_id not in SURFACE_BY_ID:
-            sf_id = spec["surface_id"]
+            sf_id = "dry"
         sc = SCENARIO_BY_ID[sc_id]
         surf = SURFACE_BY_ID[sf_id]
         requested = cmd.get("traffic")
         if requested is None:
-            requested = self.ai_training.view().get("traffic", spec["traffic"])
+            requested = ch.traffic if ch is not None else spec["traffic"]
         traffic = max(0, min(18, _command_int(requested))) if sc.supports_traffic else 0
+        t_scen = int(ch.traffic_scenario) if ch is not None else int(sc.traffic_scenario)
+        t_int = float(ch.traffic_intensity) if ch is not None else float(sc.traffic_intensity)
         self.ai_training.save_studio_prefs({"scenario_id": sc.id, "surface_id": surf.id})
-        self.active_map = MAP_BY_ID[sc.map_id]
-        self._commit_demo_buffer()
+        self.active_map = resolve_map_spec(sc.map_id)
         self._trial_scenario_id = sc.id
         self._trial_surface_id = surf.id
         self._trial_driver_id = str(spec.get("driver_id", ""))
@@ -873,42 +766,19 @@ class UE5GameHost:
         run_mode = "endless" if self.active_map.is_endless else "free_drive"
         self._active_trial_launch = {
             "mode": run_mode, "training_traffic": traffic, "asphalt_mu": surf.asphalt_mu,
-            "wind": surf.wind, "traffic_scenario": sc.traffic_scenario, "traffic_intensity": sc.traffic_intensity,
+            "wind": surf.wind, "traffic_scenario": t_scen, "traffic_intensity": t_int,
         }
         self._start_run(**self._active_trial_launch)
+        self._sync_ai_surface_weather(surf.id)
         self._trial_model = model
-        # 生成同种子、同 540m 车流范围的对比幽灵车：支持名册对手 PK、规则基线或本轮训练前基线
         ghost_label = "规则基线"
         self._trial_ghost_meta = None
         try:
-            opp_pref = str(cmd.get("ghost_opponent") or spec.get("ghost_opponent") or "auto")
-            opp_model = spec.get("opponent_model")
-            opp_label = str(spec.get("opponent_label") or "")
-            base_model = spec.get("baseline_model")
-            same_as_model = (
-                base_model is not None
-                and base_model.W0.shape == model.W0.shape
-                and np.array_equal(base_model.W2, model.W2)
-                and np.array_equal(base_model.b2, model.b2)
+            ref_policy = RuleBaselinePolicy(
+                vehicle_config=self.session.vehicle_config,
+                input_config=self.session.driving_mode.input_config,
+                allow_lane_changes=bool(traffic > 0),
             )
-            if opp_pref.startswith("driver:") and opp_model is not None:
-                ref_policy = opp_model
-                ghost_label = opp_label or "名册对手"
-            elif opp_pref == "rule":
-                ref_policy = RuleBaselinePolicy(
-                    vehicle_config=self.session.vehicle_config,
-                    input_config=self.session.driving_mode.input_config,
-                    allow_lane_changes=bool(traffic > 0),
-                )
-            elif base_model is not None and not same_as_model:
-                ref_policy = base_model
-                ghost_label = "本轮训练前"
-            else:
-                ref_policy = RuleBaselinePolicy(
-                    vehicle_config=self.session.vehicle_config,
-                    input_config=self.session.driving_mode.input_config,
-                    allow_lane_changes=bool(traffic > 0),
-                )
             ghost_meta: dict = {}
             self._active_ghost = record_reference_ghost_lap(
                 ref_policy,
@@ -919,8 +789,8 @@ class UE5GameHost:
                 traffic_count=traffic,
                 asphalt_mu=surf.asphalt_mu,
                 wind=surf.wind,
-                traffic_scenario=sc.traffic_scenario,
-                traffic_intensity=sc.traffic_intensity,
+                traffic_scenario=t_scen,
+                traffic_intensity=t_int,
                 vehicle_design_id=self.vehicle.design_id,
                 vehicle_config=self.session.vehicle_config,
                 input_config=self.session.driving_mode.input_config,
@@ -937,85 +807,8 @@ class UE5GameHost:
 
         self._install_ai("trained", model, emit_toast=False)
         self._emit_toast(
-            f"{spec['driver_name']} Gen {spec['generation']} 试跑中 · {sc.short_name}/{surf.name}（幽灵：{ghost_label}）· 按 A/D/S 救车，按 T 交还 AI，按 Esc 返回"
+            f"{spec['driver_name']} Gen {spec['generation']} 赛道带教 · {sc.short_name}/{surf.name} · [1~4] 战术 · [G/B] 夸奖/纠错 · [F] 示范画线 · [Space] 当场学会"
         )
-
-    def _start_demo_record(self, cmd: dict) -> None:
-        if self.session.phase != Phase.MENU or self.ai_training.is_busy():
-            return
-        sc_id = str(cmd.get("scenario_id", "expressway-amber")).strip()
-        sf_id = str(cmd.get("surface_id", "dry")).strip()
-        if sc_id not in SCENARIO_BY_ID:
-            sc_id = "expressway-amber"
-        if sf_id not in SURFACE_BY_ID:
-            sf_id = "dry"
-        sc = SCENARIO_BY_ID[sc_id]
-        surf = SURFACE_BY_ID[sf_id]
-        req_traffic = _command_int(cmd.get("traffic", sc.default_traffic))
-        traffic = max(0, min(18, req_traffic)) if sc.supports_traffic else 0
-        self.active_map = MAP_BY_ID[sc.map_id]
-        self._commit_demo_buffer()
-        self._trial_scenario_id = sc.id
-        self._trial_surface_id = surf.id
-        self._trial_driver_id = str(self.ai_training.view().get("driver_id", ""))
-        self._trial_duration_s = 60.0
-        run_mode = "endless" if self.active_map.is_endless else "free_drive"
-        self._active_demo_launch = {
-            "mode": run_mode, "demo_recording": True, "asphalt_mu": surf.asphalt_mu, "wind": surf.wind,
-            "traffic_scenario": sc.traffic_scenario, "traffic_intensity": sc.traffic_intensity, "override_traffic": traffic,
-        }
-        view = self.ai_training.view()
-        self._trial_reward_cfg = RewardConfig.from_mapping(view["reward_weights"], preset=view.get("reward_preset", "balanced"))
-        self._start_run(**self._active_demo_launch)
-        self._emit_toast(f"人工示范录制中 · {sc.short_name}/{surf.name} · 按 Esc 暂停或返回工坊")
-
-    def _commit_demo_buffer(self) -> int:
-        # 先重试此前写盘失败而保留在队列中的完整批次（自带原车手/赛道/路面标签）
-        total_added = 0
-        while self._pending_demo_commits:
-            batch = self._pending_demo_commits[0]
-            try:
-                total_added += self.ai_training.record_demo_samples(
-                    batch[0], batch[1],
-                    is_dagger=batch[2], scenario_id=batch[3], surface_id=batch[4], driver_id=batch[5],
-                )
-            except OSError as exc:
-                print(f"[UE5GameHost] 重试保存待写示教批次失败：{exc}", file=sys.stderr, flush=True)
-                self._emit_toast("示教样本保存失败，已保留待重试队列")
-                if self._demo_obs_buf:
-                    self._pending_demo_commits.append((
-                        list(self._demo_obs_buf), list(self._demo_act_buf),
-                        self._demo_is_dagger, self._trial_scenario_id, self._trial_surface_id,
-                        self._trial_driver_id if self._demo_is_dagger else "",
-                    ))
-                    self._demo_obs_buf.clear()
-                    self._demo_act_buf.clear()
-                return -1
-            self._pending_demo_commits.pop(0)
-        if not self._demo_obs_buf:
-            return total_added
-        obs_batch = list(self._demo_obs_buf)
-        act_batch = list(self._demo_act_buf)
-        is_dag = self._demo_is_dagger
-        sc_id = self._trial_scenario_id
-        sf_id = self._trial_surface_id
-        drv_id = self._trial_driver_id if is_dag else ""
-        try:
-            added = self.ai_training.record_demo_samples(
-                obs_batch, act_batch,
-                is_dagger=is_dag, scenario_id=sc_id, surface_id=sf_id, driver_id=drv_id,
-            )
-        except OSError as exc:
-            # 写盘失败时移入独立待重试队列，避免后续接管清空缓冲造成样本丢失或异常击穿物理主循环
-            self._pending_demo_commits.append((obs_batch, act_batch, is_dag, sc_id, sf_id, drv_id))
-            self._demo_obs_buf.clear()
-            self._demo_act_buf.clear()
-            print(f"[UE5GameHost] 保存示教样本失败，已入待重试队列：{exc}", file=sys.stderr, flush=True)
-            self._emit_toast("示教样本保存失败，已保留待重试队列（下次保存或退出时自动重试）")
-            return -1
-        self._demo_obs_buf.clear()
-        self._demo_act_buf.clear()
-        return total_added + added
 
     def _close_arena_modes(self, *, commit_evo: bool = True) -> None:
         """统一关闭 3D 群车演化、6 车锦标赛与 1v1 宿敌会话并清理 UE5 侧渲染实体。"""
@@ -1076,6 +869,23 @@ class UE5GameHost:
         if self._aicoach_was_visible and self._send_bytes(b"AICOACH 0\n"):
             self._aicoach_was_visible = False
 
+    def _sync_ai_surface_weather(self, surface_id: str) -> None:
+        """同步 AI 学院湿滑/暴雨工况到视觉天时（返回菜单时自动恢复玩家原天时）。"""
+        if surface_id in ("wet", "storm"):
+            self._weather_event_override = True
+            self._weather_snapshot = self._weather_director.set_mode("locked", 3, instant=True)
+            self._weather_dirty = True
+            self._send_weather(force=True)
+        elif self._weather_event_override:
+            self._weather_event_override = False
+            self._weather_snapshot = self._weather_director.set_mode(
+                self.settings_store.weather_mode,
+                self.settings_store.weather_chapter,
+                instant=True,
+            )
+            self._weather_dirty = True
+            self._send_weather(force=True)
+
     def _start_live_evolution(self, cmd: dict) -> None:
         if self.session.phase != Phase.MENU:
             return
@@ -1084,10 +894,8 @@ class UE5GameHost:
         view = self.ai_training.view()
         challenge_id = str(cmd.get("challenge_id") or "").strip()
         ch = CHALLENGE_BY_ID.get(challenge_id) if challenge_id else None
-        sc_id = ch.scenario_id if ch is not None else str(cmd.get("scenario_id") or view.get("scenario_id") or "coast-club")
-        sf_id = ch.surface_id if ch is not None else str(cmd.get("surface_id") or view.get("surface_id") or "dry")
-        if sc_id not in SCENARIO_BY_ID:
-            sc_id = "coast-club"
+        sc_id = resolve_scenario_id(ch.scenario_id if ch is not None else (cmd.get("scenario_id") or view.get("scenario_id")))
+        sf_id = str(ch.surface_id if ch is not None else (cmd.get("surface_id") or view.get("surface_id") or "dry")).strip()
         if sf_id not in SURFACE_BY_ID:
             sf_id = "dry"
         sc = SCENARIO_BY_ID[sc_id]
@@ -1125,9 +933,10 @@ class UE5GameHost:
             input_config=icfg,
             controller_profile=ctrl_prof,
         )
-        self.active_map = MAP_BY_ID[sc.map_id]
+        self.active_map = resolve_map_spec(sc.map_id)
         self.run_mode = "endless" if self.active_map.is_endless else "free_drive"
         self.session.phase = Phase.DRIVING
+        self._sync_ai_surface_weather(sf_id)
         self._training_trial = False
         self._ai_enabled = False
         self._training_trial_result = None
@@ -1144,10 +953,8 @@ class UE5GameHost:
             return
         self.ai_training.stop()
         self._close_arena_modes(commit_evo=False)
-        sc_id = str(cmd.get("scenario_id") or "coastal-loop").strip()
+        sc_id = resolve_scenario_id(cmd.get("scenario_id") or "metro-interchange")
         sf_id = str(cmd.get("surface_id") or "dry").strip()
-        if sc_id not in SCENARIO_BY_ID:
-            sc_id = "coastal-loop"
         if sf_id not in SURFACE_BY_ID:
             sf_id = "dry"
         sc = SCENARIO_BY_ID[sc_id]
@@ -1226,9 +1033,10 @@ class UE5GameHost:
             controller_profile=ctrl_prof,
         )
         self._gp_result_recorded = False
-        self.active_map = MAP_BY_ID[sc.map_id]
+        self.active_map = resolve_map_spec(sc.map_id)
         self.run_mode = "endless" if self.active_map.is_endless else "free_drive"
         self.session.phase = Phase.DRIVING
+        self._sync_ai_surface_weather(sf_id)
         self._training_trial = False
         self._ai_enabled = False
         self._last_tick_t = time.perf_counter()
@@ -1239,28 +1047,26 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _start_ai_rival_1v1(self, cmd: dict) -> None:
-        """1v1 实体宿敌挑战：玩家驾驶主车，选定自训 AI 在同赛道真车竞速。"""
+        """1v1 真·同世界实体宿敌挑战：玩家驾驶主车，自训 AI 直接置入同一权威物理世界竞速。"""
         if self.session.phase != Phase.MENU:
             return
         self.ai_training.stop()
         self._close_arena_modes(commit_evo=False)
         view = self.ai_training.view()
-        sc_id = str(cmd.get("scenario_id") or view.get("scenario_id") or "coastal-loop").strip()
-        sf_id = str(cmd.get("surface_id") or view.get("surface_id") or "dry").strip()
-        if sc_id not in SCENARIO_BY_ID:
-            sc_id = "coastal-loop"
+        sc_id = resolve_scenario_id(cmd.get("scenario_id") or view.get("scenario_id") or "metro-interchange")
+        sf_id = str(cmd.get("surface_id") or "dry").strip()
         if sf_id not in SURFACE_BY_ID:
             sf_id = "dry"
         sc = SCENARIO_BY_ID[sc_id]
         surf = SURFACE_BY_ID[sf_id]
         rec = self.ai_training.roster.active_record()
-        vcfg, icfg, ctrl_prof = self._ai_training_context()
+        vcfg, icfg, _ = self._ai_training_context()
         try:
             pol = self.ai_training.roster.load_policy(rec.driver_id)
         except (OSError, ValueError):
             pol = RuleBaselinePolicy(vehicle_config=vcfg, input_config=icfg, allow_lane_changes=bool(sc.supports_traffic))
         traffic = sc.default_traffic if sc.supports_traffic else 0
-        self.active_map = MAP_BY_ID[sc.map_id]
+        self.active_map = resolve_map_spec(sc.map_id)
         run_mode = "endless" if self.active_map.is_endless else "free_drive"
         self._start_run(
             run_mode,
@@ -1270,20 +1076,16 @@ class UE5GameHost:
             traffic_scenario=sc.traffic_scenario,
             traffic_intensity=sc.traffic_intensity,
         )
+        self._sync_ai_surface_weather(sf_id)
         self._rival_dueller = RivalDueller(
+            sim=self.session.simulation,
             driver_id=rec.driver_id,
             name=rec.name,
             policy=pol,
-            style_preset=rec.reward_preset if rec.reward_preset in REWARD_PRESETS else "balanced",
             scenario_id=sc.id,
             surface_id=sf_id,
-            traffic=traffic,
-            seed=self.active_map.seed,
-            vehicle_config=vcfg,
-            input_config=icfg,
-            controller_profile=ctrl_prof,
         )
-        self._emit_toast(f"1v1 宿敌对决开始！你的对手：{rec.name} (Gen {rec.generation}) · 亲自上阵飙车吧！")
+        self._emit_toast(f"1v1 同世界宿敌对决！对手：{rec.name} (Gen {rec.generation}) · 共享车流、真实碰撞，全油门冲线吧！")
         self._state_dirty = True
 
     def _set_ai_coach_command(self, cmd_code: int) -> None:
@@ -1291,7 +1093,6 @@ class UE5GameHost:
         self._ai_coach_cmd = code
         if self._ai_controller is not None:
             self._ai_controller.coach_command = code
-            self._ai_controller.enable_style_modulation = True
         label, desc = TACTICAL_COMMANDS.get(code, ("自主发挥", ""))
         self._emit_toast(f"赛道指令：{label}（{desc}）")
         self._play_cue("select")
@@ -1377,7 +1178,8 @@ class UE5GameHost:
         elif self._grand_prix is not None:
             fleet_entries = self._grand_prix.fleet_entries()
         elif self._rival_dueller is not None and self.session.phase == Phase.DRIVING:
-            fleet_entries = [self._rival_dueller.fleet_entry()]
+            ent = self._rival_dueller.fleet_entry()
+            fleet_entries = [ent] if ent is not None else []
 
         if fleet_entries:
             rows = []
@@ -1434,10 +1236,15 @@ class UE5GameHost:
             if self._aievo_was_visible and self._send_bytes(b"AIEVO 0\n"):
                 self._aievo_was_visible = False
 
-        # 6 车锦标赛实时榜单 (AIRACE)
+        # 6 车锦标赛与 1v1 宿敌实时榜单 (AIRACE)
         if self._grand_prix is not None:
             gp_json = json.dumps(self._grand_prix.hud_state(), ensure_ascii=False, separators=(",", ":"))
             if self._send_bytes(f"AIRACE {gp_json}\n".encode()):
+                self._airace_was_visible = True
+        elif self._rival_dueller is not None and self.session.phase == Phase.DRIVING:
+            p_kmh = abs(float(self.session.current.player.speed)) * 3.6
+            rv_json = json.dumps(self._rival_dueller.hud_state(p_kmh), ensure_ascii=False, separators=(",", ":"))
+            if self._send_bytes(f"AIRACE {rv_json}\n".encode()):
                 self._airace_was_visible = True
         elif self._airace_was_visible and self._send_bytes(b"AIRACE 0\n"):
             self._airace_was_visible = False
@@ -1474,51 +1281,6 @@ class UE5GameHost:
             if self._adref_was_visible and self._send_bytes(b"ADREF 0|\n"):
                 self._adref_was_visible = False
 
-    def _export_ai_lab_report(self, cmd: dict) -> None:
-        if self.session.phase != Phase.MENU or self.ai_training.is_busy():
-            return
-        view = self.ai_training.view()
-        sc_id = str(cmd.get("scenario_id") or view.get("scenario_id") or "expressway-amber")
-        sf_id = str(cmd.get("surface_id") or view.get("surface_id") or "dry")
-        if sc_id not in SCENARIO_BY_ID:
-            sc_id = "expressway-amber"
-        if sf_id not in SURFACE_BY_ID:
-            sf_id = "dry"
-        sc = SCENARIO_BY_ID[sc_id]
-        traffic = _command_int(cmd.get("traffic", view.get("traffic", sc.default_traffic)))
-        if self.ai_training.start_lab_export(
-            live_telemetry_root(self.data_root), self._ai_training_context(),
-            scenario_id=sc_id, surface_id=sf_id, traffic=traffic, vehicle_design_id=self.vehicle.design_id,
-        ):
-            self._training_trial_result = None
-            self._state_dirty = True
-
-    def _poll_ai_tasks(self) -> None:
-        task = self.ai_training.take_task_notice()
-        if task is not None:
-            self._training_trial_result = {"notice": task["notice"]}
-            self._emit_toast(task["toast"])
-            self._state_dirty = True
-        result = self.ai_training.take_lab_export_result()
-        if result is None:
-            return
-        if "error" in result:
-            notice = f"试验台对比导出失败：{result['error']}"
-            self._training_trial_result = {"notice": notice}
-            self._emit_toast(notice)
-        else:
-            folder = result["folder"]
-            ai_s = result["report"]["ai_driver"]
-            ru_s = result["report"]["rule_baseline"]
-            self._last_telemetry_dir = str(folder)
-            notice = (
-                f"已导出试验台对比报告（AI {ai_s['distance_m']:.0f}m / g-g {ai_s['gg_utilization_pct']:.0f}% "
-                f"vs 规则 {ru_s['distance_m']:.0f}m）：{folder.name}"
-            )
-            self._training_trial_result = {"notice": notice, "report_dir": str(folder)}
-            self._emit_toast("AI vs 规则 120 Hz 试验台对比报告已导出")
-        self._state_dirty = True
-
     def _disable_ai(
         self, *, reason_toast: str = "", restore_analog: bool = False, capture_dagger: bool = True,
     ) -> None:
@@ -1551,11 +1313,11 @@ class UE5GameHost:
         event_id: str | None,
         run_mode: str | None,
     ) -> tuple[UE5MapSpec, object, str]:
-        chosen_event = EVENT_BY_ID.get(event_id) if event_id else None
-        if map_id in MAP_BY_ID:
-            chosen_map = MAP_BY_ID[map_id]
+        chosen_event = EVENT_BY_ID.get(resolve_ue5_event_id(event_id)) if event_id else None
+        if map_id and (map_id in MAP_BY_ID or map_id in LEGACY_MAP_ALIASES):
+            chosen_map = resolve_map_spec(map_id)
         elif chosen_event is not None:
-            chosen_map = MAP_BY_ID[EVENT_MAP_ID[chosen_event.id]]
+            chosen_map = resolve_map_spec(EVENT_MAP_ID[chosen_event.id])
         else:
             if map_id:
                 print(f"[UE5GameHost] unknown map '{map_id}', fallback to '{DEFAULT_MAP_ID}'", file=sys.stderr, flush=True)
@@ -1606,6 +1368,12 @@ class UE5GameHost:
 
     def _menu_spawn_pose(self) -> tuple[float, float, float, float, float]:
         """返回当前地图菜单/车库展台的世界坐标 (wx, wy, wz, heading, pitch)。"""
+        if self.active_map.road_shape in FLAGSHIP_ROAD_BUILDERS:
+            froad = get_flagship_road(self.active_map.road_shape)
+            assert froad is not None
+            # 盘山与都会图均停放在起步平直柏油路面上（s=22 m），确保车库 360° 旋转完全实接地、背靠标志性实景！
+            pt = froad.sample(22.0, 0.0)
+            return float(pt.x), float(pt.y), float(pt.z), float(pt.heading), float(pt.grade)
         if self.active_map.track == "coastal":
             pt = COASTAL_MAP_POINTS[0]
             return float(pt.x), float(pt.y), float(pt.z), float(pt.heading), float(pt.grade)
@@ -1615,8 +1383,13 @@ class UE5GameHost:
             return float(pt.x), float(pt.y), float(pt.z), float(pt.heading), float(pt.grade)
         return 0.0, 8.0, 0.0, 0.0, 0.0
 
-    def _project_progress(self, wx: float, wy: float) -> float:
-        """将世界坐标 (wx, wy) 投影为沿当前道路的里程（米）。"""
+    def _project_progress(self, wx: float, wy: float, wz: float | None = None) -> float:
+        """将世界坐标 (wx, wy[, wz]) 投影为沿当前道路的里程（米）。"""
+        if self.active_map.road_shape in FLAGSHIP_ROAD_BUILDERS:
+            froad = get_flagship_road(self.active_map.road_shape)
+            assert froad is not None
+            pos = (wx, wy, wz) if wz is not None else (wx, wy)
+            return float(froad.project(pos)[0])
         if self.active_map.track == "coastal":
             _, _, dist = coastal_project(wx, wy)
             return float(dist)
@@ -1624,6 +1397,11 @@ class UE5GameHost:
         if curve is not None:
             return float(curve.project((wx, wy))[0])
         return float(wy)
+
+    def _default_event_start_progress(self) -> float:
+        if self.event.shape in FLAGSHIP_ROAD_BUILDERS:
+            return float(getattr(self.event, "start_s", 0.0))
+        return 8.0
 
     def _load_initial_vehicle(self) -> WorkspaceVehicle:
         try:
@@ -1858,6 +1636,13 @@ class UE5GameHost:
             "endless_collisions": int(self.session.current.collisions),
             "tile_advance_m": float(self.active_map.tile_advance_m),
             "tile_seed": int(self.active_map.seed if self.active_map.is_endless else 0),
+            "weather_mode": self._weather_director.mode,
+            "weather_chapter": int(self._weather_director.snapshot.chapter_index),
+            "weather_label": self._weather_director.snapshot.label,
+            "weather_chapters": [
+                {"index": int(c.index), "key": c.key, "label": c.label}
+                for c in WEATHER_CHAPTERS
+            ],
             "maps": self._maps_list(self.active_map.id),
             "event": {
                 "id": self.event.id,
@@ -1874,7 +1659,11 @@ class UE5GameHost:
                 "targets": list(self.event.targets),
                 "gates": [[float(s), float(lat)] for s, lat in self.event.gates],
                 "gate_half_width": float(GATE_HALF_WIDTH),
-                "start_progress": float(hw_snap.career.start_progress) if hw_snap.career is not None else 8.0,
+                "start_progress": (
+                    float(hw_snap.career.start_progress)
+                    if hw_snap.career is not None
+                    else self._default_event_start_progress()
+                ),
                 "best_stars": best_stars,
                 "best_seconds": best_seconds,
             },
@@ -1983,22 +1772,6 @@ class UE5GameHost:
             return ("STATE " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
         raw = encode()
-        if len(raw) > 58000:
-            training = payload["ai_training"]
-            report = training.get("license_report")
-            if isinstance(report, dict):
-                items = report.get("items")
-                training["license_report"] = {**report, "items": items[:2] if isinstance(items, list) else []}
-            curves = ("points", "speed_points", "safety_points", "reward_points", "point_accepted")
-            for key in curves:
-                training[key] = training.get(key, [])[-16:]
-            raw = encode()
-            if len(raw) > 58000:
-                training["license_report"] = None
-                training["pk_report"] = None
-                for key in curves:
-                    training[key] = []
-                raw = encode()
         self._state_dirty = len(raw) > 58000 or not self._send_bytes(raw)
         self._last_state_t = time.perf_counter()
 
@@ -2055,10 +1828,16 @@ class UE5GameHost:
             heading, pitch, roll = float(p.heading), float(p.pitch), float(p.roll)
             speed_kph, gear, rpm = abs(float(p.speed)) * 3.6, int(p.gear), float(p.rpm)
             hw = self.session.highway.snapshot
-            if self.run_mode == "career" and self.active_map.track == "endless" and hw.career is not None:
+            if self._live_evo is not None:
+                progress = max(0.0, float(self._live_evo.leader_slot().distance_m))
+                elapsed = max(0.0, float(self._live_evo._gen_sim_time))
+            elif self._grand_prix is not None:
+                progress = max(0.0, float(self._grand_prix.focused_slot().distance_m))
+                elapsed = max(0.0, float(self._grand_prix.elapsed_s))
+            elif self.run_mode == "career" and hw.career is not None:
                 progress = max(0.0, float(hw.career.position))
                 elapsed = max(0.0, float(hw.career.elapsed))
-            elif self.run_mode in ("endless", "distance_challenge") and self.active_map.track == "endless":
+            elif self.run_mode in ("endless", "distance_challenge") and self.session.simulation.track == "endless":
                 progress = max(0.0, float(hw.distance))
                 elapsed = max(0.0, float(hw.elapsed))
             elif self.active_map.track == "coastal":
@@ -2066,16 +1845,22 @@ class UE5GameHost:
                     progress = max(0.0, float(self.session.race.distance))
                     elapsed = max(0.0, float(self.session.race.snapshot.elapsed))
                 else:
-                    progress = max(0.0, self._project_progress(wx, wy))
+                    raw = getattr(self.session.simulation, "_raw", None)
+                    progress = max(
+                        0.0,
+                        float(raw.road_s)
+                        if raw is not None
+                        else self._project_progress(wx, wy, float(p.position[2])),
+                    )
                     elapsed = max(0.0, float(self._sim_tick_count) * FIXED_DT)
-            elif self._live_evo is not None:
-                progress = max(0.0, float(self._live_evo.leader_slot().distance_m))
-                elapsed = max(0.0, float(self._live_evo._gen_sim_time))
-            elif self._grand_prix is not None:
-                progress = max(0.0, float(self._grand_prix.focused_slot().distance_m))
-                elapsed = max(0.0, float(self._grand_prix.elapsed_s))
             else:
-                progress = max(0.0, self._project_progress(wx, wy))
+                raw = getattr(self.session.simulation, "_raw", None)
+                progress = max(
+                    0.0,
+                    float(raw.road_s)
+                    if raw is not None
+                    else self._project_progress(wx, wy, float(p.position[2])),
+                )
                 elapsed = max(0.0, float(hw.elapsed))
 
         if self._live_evo is not None:
@@ -2132,16 +1917,17 @@ class UE5GameHost:
             self._impact_intensity = max(impact_peak, self._impact_intensity * decay)
         tire_slip = lat_g = long_g = throttle = brake = 0.0
         if phase_code == 2:
-            tire_slip = min(1.0, max(
-                (math.hypot(w.kappa or 0.0, math.sin(w.alpha or 0.0))
-                 for w in p.wheel_dynamics if w.sample_support),
-                default=0.0,
-            ))
-            lat_g = float(p.lateral_acceleration) / 9.80665
-            long_g = float(p.acceleration) / 9.80665
+            max_slip = 0.0
+            for w in p.wheel_dynamics:
+                if w.sample_support:
+                    sl = math.hypot(w.kappa or 0.0, math.sin(w.alpha or 0.0))
+                    max_slip = max(max_slip, sl)
+            tire_slip = min(max_slip, 1.0)
+            lat_g = float(p.lateral_acceleration) * (1.0 / 9.80665)
+            long_g = float(p.acceleration) * (1.0 / 9.80665)
             throttle = max(0.0, min(1.0, float(p.throttle)))
             brake = max(0.0, min(1.0, float(p.brake)))
-        career_start_prog = 8.0
+        career_start_prog = self._default_event_start_progress()
         career_gate_mask = 0
         career_parking_err = -9999.0
         career_stopping_pct = 0.0
@@ -2174,15 +1960,16 @@ class UE5GameHost:
             f"{career_start_prog:.3f} {career_gate_mask} {career_parking_err:.2f} {career_stopping_pct:.3f}\n"
         )
         self._send_bytes(msg.encode("ascii"))
-        self._send_traffic(override_snap=snap)
+        self._send_traffic(override_snap=snap, now=now)
         self._send_ghost()
         self._send_ai_xray(now)
         self._send_ai_arena_packets(now)
-        self._send_weather()
+        self._send_weather(force=False, now=now)
         self._last_snap_t = now
 
     def _is_dynamic_weather_map(self) -> bool:
-        return self.active_map.id == "four-seasons"
+        # 全局动态天时气象已面向全部三大旗舰世界统一开启
+        return True
 
     def _apply_weather_surface_friction(self, mu: float) -> None:
         sim = getattr(self.session, "simulation", None)
@@ -2215,23 +2002,56 @@ class UE5GameHost:
         driving = self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING)
         station_m = 0.0
         if driving:
-            p = self.session.current.player
-            wx = float(p.position[0])
-            wy = float(p.position[1]) + float(self.session.current.origin_y)
-            station_m = self._project_progress(wx, wy)
+            if self._live_evo is not None:
+                station_m = float(self._live_evo.leader_slot().distance_m)
+            elif self._grand_prix is not None:
+                station_m = float(self._grand_prix.focused_slot().distance_m)
+            else:
+                sim = self.session.simulation
+                raw = getattr(sim, "_raw", None)
+                if raw is not None:
+                    station_m = float(raw.road_s)
+                else:
+                    p = self.session.current.player
+                    wx = float(p.position[0])
+                    wy = float(p.position[1]) + float(self.session.current.origin_y)
+                    station_m = self._project_progress(wx, wy, float(p.position[2]))
         snap = self._weather_director.update(dt, station_m=station_m, driving=driving)
         self._weather_snapshot = snap
-        if driving and not self._training_trial:
+        self._weather_dirty = True
+        in_ai_surface_mode = (
+            self._training_trial
+            or self._demo_recording
+            or self._live_evo is not None
+            or self._grand_prix is not None
+            or self._rival_dueller is not None
+        )
+        if driving and not in_ai_surface_mode:
             self._apply_weather_surface_friction(snap.asphalt_mu)
         return snap
 
-    def _send_weather(self) -> None:
+    def _send_weather(self, *, force: bool = True, now: float | None = None) -> None:
         if self._is_dynamic_weather_map() and self._weather_snapshot is not None:
-            self._send_bytes(format_weather_packet(self._weather_snapshot))
+            ws = self._weather_snapshot
+            if not force and self._weather_was_active:
+                t_now = time.perf_counter() if now is None else now
+                urgent = (
+                    ws.chapter_index != self._last_weather_chapter
+                    or ws.lightning_flash > 0.01
+                )
+                if not urgent and (not self._weather_dirty or (t_now - self._last_weather_send_t) < (1.0 / 15.0)):
+                    return
+                self._last_weather_send_t = t_now
+            else:
+                self._last_weather_send_t = time.perf_counter() if now is None else now
+            self._last_weather_chapter = ws.chapter_index
+            self._send_bytes(format_weather_packet(ws))
             self._weather_was_active = True
+            self._weather_dirty = False
         elif self._weather_was_active:
             self._send_bytes(format_weather_packet(None))
             self._weather_was_active = False
+            self._weather_dirty = False
 
     def _emit_toast(self, text: str) -> None:
         self._toast_seq += 1
@@ -2390,17 +2210,17 @@ class UE5GameHost:
                 if self._ai_controller.last_obs is not None:
                     obs = self._ai_controller.last_obs
                 elif hasattr(sim, "_raw"):
-                    obs = extract_observation_from_raw(sim._raw, sim.road)
+                    obs = extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu)
                 else:
-                    obs = extract_observation_from_snapshot(self.session.current, sim.road)
+                    obs = extract_observation_from_snapshot(self.session.current, sim.road, asphalt_mu=mu)
                 action = self._ai_controller.last_action
                 steer_delta = float(self._ai_controller.last_steer_delta)
                 label = self._ai_controller.status_label
             else:
                 if hasattr(sim, "_raw"):
-                    obs = extract_observation_from_raw(sim._raw, sim.road)
+                    obs = extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu)
                 else:
-                    obs = extract_observation_from_snapshot(self.session.current, sim.road)
+                    obs = extract_observation_from_snapshot(self.session.current, sim.road, asphalt_mu=mu)
                 ctrl = self.session.last_control
                 action = [float(ctrl.steering), float(ctrl.throttle) - float(ctrl.brake)]
                 steer_delta = float(action[0]) - self._last_xray_steer
@@ -2432,9 +2252,8 @@ class UE5GameHost:
                     else:
                         s0, d0 = sim.road.project((float(snap.player.position[0]), float(snap.player.position[1])))
                     spd = max(4.0, abs(float(snap.player.speed)))
-                    lane_centers = (-4.5, 0.0, 4.5)
-                    t_lane = self._ai_controller.policy._target_lane
-                    target_d = lane_centers[t_lane] if (t_lane is not None and 0 <= t_lane < len(lane_centers)) else d0
+                    t_lat = self._ai_controller.policy._target_lat
+                    target_d = float(t_lat) if t_lat is not None else d0
                     act_accel = float(action[1]) if len(action) >= 2 else 0.0
                     traj_mode = 2 if act_accel < -0.45 else (1 if abs(target_d - d0) > 1.35 else 0)
                     pts_str: list[str] = []
@@ -2463,12 +2282,20 @@ class UE5GameHost:
         if self._adtraj_was_visible and self._send_bytes(b"ADTRAJ 0 0|\n"):
             self._adtraj_was_visible = False
 
-    def _send_traffic(self, override_snap=None) -> None:
-        """与 SNAP 同频发送交通车位姿、转向灯、双闪与刹车灯状态。"""
+    def _send_traffic(self, override_snap=None, now: float | None = None) -> None:
+        """以 60 Hz 节拍（或数量/代数变化即时）发送交通车位姿、转向灯、双闪与刹车灯状态。"""
         snap = override_snap if override_snap is not None else self.session.current
         traffic = () if self.session.phase == Phase.MENU else snap.traffic
         if not traffic and not self._traffic_was_present:
             return
+        t_now = time.perf_counter() if now is None else now
+        t_len = len(traffic)
+        gen_sum = sum(t.generation for t in traffic) if t_len else 0
+        sig = (t_len, gen_sum)
+        if sig == self._last_traf_sig and self._traffic_was_present and (t_now - self._last_traf_send_t) < (1.0 / 62.0):
+            return
+        self._last_traf_sig = sig
+        self._last_traf_send_t = t_now
         origin_y = float(snap.origin_y)
         wheel_r = float(self.session.vehicle_config.wheel_radius)
         com_h = float(self.session.vehicle_config.center_of_mass_height)
@@ -2476,21 +2303,23 @@ class UE5GameHost:
         for idx, t in enumerate(traffic):
             if not t.active:
                 continue
-            wx = float(t.position[0])
-            wy = float(t.position[1]) + origin_y
+            pos = t.position
+            wx = pos[0]
+            wy = pos[1] + origin_y
             if t.wheels:
-                wz = (sum(float(w.position[2]) for w in t.wheels) / len(t.wheels)) - wheel_r
+                wz = (sum(w.position[2] for w in t.wheels) / len(t.wheels)) - wheel_r
             else:
-                wz = float(t.position[2]) - com_h
-            model_idx = (idx + int(t.generation) * 3) % 6
-            skin_idx = (idx * 2 + int(t.generation) + 1) % 6
+                wz = pos[2] - com_h
+            gen = t.generation
+            model_idx = (idx + gen * 3) % 6
+            skin_idx = (idx * 2 + gen + 1) % 6
             sig_l = 1 if (t.hazards or t.signal < 0) else 0
             sig_r = 1 if (t.hazards or t.signal > 0) else 0
             entries.append(
                 f"{wx:.3f},{wy:.3f},{wz:.3f},"
-                f"{float(t.heading):.2f},{float(t.pitch):.2f},{float(t.roll):.2f},"
-                f"{float(t.speed):.2f},{model_idx},{skin_idx},{sig_l},{sig_r},{int(t.braking)},"
-                f"{int(t.generation) * 32 + idx}"
+                f"{t.heading:.2f},{t.pitch:.2f},{t.roll:.2f},"
+                f"{t.speed:.2f},{model_idx},{skin_idx},{sig_l},{sig_r},{1 if t.braking else 0},"
+                f"{gen * 32 + idx}"
             )
         if not entries:
             if self._traffic_was_present and self._send_bytes(b"TRAF 0|\n"):
@@ -2512,19 +2341,15 @@ class UE5GameHost:
         override_traffic: int | None = None,
         demo_recording: bool = False,
     ) -> None:
-        dagger_commit_failed = False
-        if self._dagger_capturing:
-            dagger_commit_failed = self._commit_demo_buffer() < 0
         self.ai_training.stop()
         self._close_arena_modes(commit_evo=False)
         self._training_trial = training_traffic is not None
         self._demo_recording = demo_recording
         self._dagger_capturing = False
         self._dagger_ticks_left = 0
-        if not dagger_commit_failed:
-            self._demo_is_dagger = False
-            self._demo_obs_buf.clear()
-            self._demo_act_buf.clear()
+        self._demo_is_dagger = False
+        self._demo_obs_buf.clear()
+        self._demo_act_buf.clear()
         if not self._training_trial:
             self._active_trial_launch = None
             self._trial_model = None
@@ -2563,15 +2388,25 @@ class UE5GameHost:
         self._run_traffic_density = self.traffic_density
 
         if self.run_mode == "career":
-            self.active_map = MAP_BY_ID[EVENT_MAP_ID[self.event.id]]
+            self.active_map = resolve_map_spec(EVENT_MAP_ID[self.event.id])
             self.session.road_shape = self.event.shape
+            ev_traffic = int(getattr(self.event, "traffic_count", 0))
+            ev_start_s = float(getattr(self.event, "start_s", 0.0))
             self.session.start(
                 self.event.seed,
                 countdown=True,
                 mode=GameMode.CAREER,
                 track="endless",
                 career_event_id=self.event.id,
+                traffic_count=ev_traffic,
+                start_s=ev_start_s,
             )
+            ev_ch = getattr(self.event, "weather_chapter", None)
+            self._weather_event_override = True
+            if ev_ch is not None:
+                self._weather_director.set_mode("locked", int(ev_ch), instant=True)
+            else:
+                self._weather_director.set_mode("auto", None, instant=False)
         elif self.run_mode == "time_trial":
             self.session.road_shape = self.active_map.road_shape
             self.session.start(
@@ -2580,9 +2415,10 @@ class UE5GameHost:
                 mode=GameMode.TIME_TRIAL,
                 track="coastal",
             )
+            if self._weather_event_override:
+                self._weather_event_override = False
+                self._weather_director.set_mode(self.settings_store.weather_mode, self.settings_store.weather_chapter, instant=True)
         elif self.run_mode == "endless":
-            if not self.active_map.is_endless:
-                self.active_map = MAP_BY_ID["expressway-morning"]
             self.session.road_shape = self.active_map.road_shape
             self.session.start(
                 self.active_map.seed,
@@ -2596,9 +2432,10 @@ class UE5GameHost:
                 traffic_scenario=traffic_scenario,
                 traffic_intensity=traffic_intensity,
             )
+            if self._weather_event_override:
+                self._weather_event_override = False
+                self._weather_director.set_mode(self.settings_store.weather_mode, self.settings_store.weather_chapter, instant=True)
         elif self.run_mode == "distance_challenge":
-            if not self.active_map.is_endless:
-                self.active_map = MAP_BY_ID["expressway-morning"]
             self.session.road_shape = self.active_map.road_shape
             self.session.start(
                 self.active_map.seed,
@@ -2606,20 +2443,32 @@ class UE5GameHost:
                 mode=GameMode.DISTANCE_CHALLENGE,
                 track="endless",
             )
+            if self._weather_event_override:
+                self._weather_event_override = False
+                self._weather_director.set_mode(self.settings_store.weather_mode, self.settings_store.weather_chapter, instant=True)
         else:
             self.session.road_shape = self.active_map.road_shape
+            # 繁华都会立交自由驾驶默认启用符合当前密度的三车道智能社会车流（避免空城），仍支持显式 traffic_count=0 覆盖
+            default_free_traffic = (
+                TRAFFIC_DENSITIES[self.traffic_density].cars
+                if self.active_map.id == "metro-interchange"
+                else 0
+            )
             self.session.start(
                 self.active_map.seed,
                 countdown=False,
                 mode=GameMode.FREE_DRIVE,
                 track=self.active_map.track,
-                traffic_count=0 if eff_override_traffic is None else eff_override_traffic,
+                traffic_count=default_free_traffic if eff_override_traffic is None else eff_override_traffic,
                 traffic_span=eff_traffic_span,
                 asphalt_mu=asphalt_mu,
                 wind=wind,
                 traffic_scenario=traffic_scenario,
                 traffic_intensity=traffic_intensity,
             )
+            if self._weather_event_override:
+                self._weather_event_override = False
+                self._weather_director.set_mode(self.settings_store.weather_mode, self.settings_store.weather_chapter, instant=True)
 
         if self._training_trial:
             self._trial_start_sim_t = float(self.session.current.time)
@@ -2656,7 +2505,7 @@ class UE5GameHost:
         self._last_tick_t = time.perf_counter()
         self.last_ctrl_time = self._last_tick_t
         self._last_xray_steer = 0.0
-        self._last_weather_mu = 1.0
+        self._last_weather_mu = -1.0
         if self._is_dynamic_weather_map():
             self._weather_snapshot = self._weather_director.snapshot
             if not self._training_trial:
@@ -2670,8 +2519,6 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _restart_run(self, *, wrapped: bool = False) -> None:
-        if wrapped and (self._demo_recording or self._dagger_capturing):
-            self._commit_demo_buffer()
         if self._training_trial and self._active_trial_launch is not None and self._trial_model is not None:
             ghost = self._active_ghost
             ghost_meta = self._trial_ghost_meta
@@ -2733,19 +2580,8 @@ class UE5GameHost:
             elif hasattr(self.session.simulation, "_raw"):
                 trial_dist_m = max(0.0, float(self.session.simulation._raw.road_s) - self._trial_start_s)
         trial_cols = int(self.session.current.collisions)
-        if self._demo_recording or self._dagger_capturing:
-            added = self._commit_demo_buffer()
-            if added > 0:
-                kind = "救车纠错" if self._demo_is_dagger else "人工示范"
-                self._training_trial_result = {
-                    "notice": f"已保存 {added} 帧{kind}样本（试跑 {trial_dist_m:.0f} m），点右下「学习示范」即可教给 AI"
-                    if self._training_trial
-                    else f"已保存 {added} 帧{kind}样本，点右下「学习示范」即可教给 AI",
-                }
-            elif self._training_trial and self._training_trial_result is None:
-                self._training_trial_result = {"notice": f"试跑结束 · {trial_dist_m:.0f} m · 碰撞 {trial_cols} 次"}
-        elif self._training_trial and self._training_trial_result is None:
-            self._training_trial_result = {"notice": f"试跑结束 · {trial_dist_m:.0f} m · 碰撞 {trial_cols} 次"}
+        if self._training_trial and self._training_trial_result is None:
+            self._training_trial_result = {"notice": f"带教试跑结束 · {trial_dist_m:.0f} m · 碰撞 {trial_cols} 次"}
         self._training_trial = False
         self._trial_model = None
         self._trial_ghost_meta = None
@@ -2768,6 +2604,18 @@ class UE5GameHost:
         self._ghost_recorder = None
         self._accum = 0.0
         self.session.phase = Phase.MENU
+        self.session.highway = HighwayRun()
+        if self._weather_event_override:
+            self._weather_event_override = False
+            w_snap = self._weather_director.set_mode(
+                self.settings_store.weather_mode,
+                self.settings_store.weather_chapter,
+                instant=True,
+            )
+            self._weather_snapshot = w_snap
+            self._last_weather_mu = -1.0
+            self._apply_weather_surface_friction(1.0)
+            self._send_weather()
         self.music_preview = False
         self.result_summary = None
         self._result_recorded = False
@@ -2776,29 +2624,10 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _record_career_result(self, c) -> dict:
-        """全部 6 场生涯赛事在 UE5 独立版中完赛均真实写入 career.json，不因星级门槛吞掉首胜成绩。"""
+        """全部 9 场生涯赛事在 UE5 独立版中完赛均真实写入 career.json，不因星级门槛吞掉首胜成绩或解锁提示。"""
         if not c.finished or not c.succeeded or not 1 <= c.stars <= 3:
             return {"credits": 0, "unlocked": (), "vehicles": (), "saved": True}
-        if self.career.available(self.event):
-            return self.career.record(c)
-        old = self.career.records.get(self.event.id)
-        delta = max(0, c.stars - (old["stars"] if old is not None else 0))
-        reward = delta * self.event.reward
-        records = dict(self.career.records)
-        current = self.career.course_record(self.event)
-        if current is None or (c.stars, -c.elapsed) > (current["stars"], -current["seconds"]):
-            updated = dict(old) if old is not None else {}
-            if self.event.shape in COURSES:
-                if current is None and old is not None:
-                    updated["previous_course"] = dict(old)
-                updated.update(course=self.event.shape, course_stars=c.stars)
-            updated.update(
-                stars=max(c.stars, old["stars"] if old is not None else 0),
-                seconds=c.elapsed,
-            )
-            records[self.event.id] = updated
-        saved = self.career.save(records, set(self.career.owned), self.career.credits + reward)
-        return {"credits": reward if saved else 0, "unlocked": (), "vehicles": (), "saved": saved}
+        return self.career.record(c)
 
     def _save_ghost_if_valid(self, elapsed: float) -> None:
         if self._ghost_recorder is None:
@@ -2939,9 +2768,9 @@ class UE5GameHost:
         self.status_notice = ""
         try:
             if op == "select_map":
-                target_map_id = str(cmd.get("map_id", ""))
-                if target_map_id in MAP_BY_ID:
-                    target_map = MAP_BY_ID[target_map_id]
+                raw_map_id = str(cmd.get("map_id", ""))
+                if raw_map_id in MAP_BY_ID or raw_map_id in LEGACY_MAP_ALIASES:
+                    target_map = resolve_map_spec(raw_map_id)
                     if target_map.default_event_id:
                         self.event = EVENT_BY_ID[target_map.default_event_id]
                     if target_map.id != self.active_map.id or self.session.phase != Phase.MENU:
@@ -2951,10 +2780,11 @@ class UE5GameHost:
                     self._state_dirty = True
                     self._send_snapshot()
             elif op == "select_event":
-                target_event_id = str(cmd.get("event_id", ""))
-                if target_event_id in EVENT_BY_ID:
-                    self.event = EVENT_BY_ID[target_event_id]
-                    target_map = MAP_BY_ID[EVENT_MAP_ID[target_event_id]]
+                raw_ev_id = str(cmd.get("event_id", ""))
+                resolved_ev_id = resolve_ue5_event_id(raw_ev_id) if raw_ev_id else ""
+                if resolved_ev_id in EVENT_BY_ID:
+                    self.event = EVENT_BY_ID[resolved_ev_id]
+                    target_map = resolve_map_spec(EVENT_MAP_ID[resolved_ev_id])
                     if target_map.id != self.active_map.id or self.session.phase != Phase.MENU:
                         self._switch_menu_world(target_map)
                     self.status_notice = f"已选择赛事：{self.event.name}"
@@ -2962,23 +2792,27 @@ class UE5GameHost:
                     self._state_dirty = True
                     self._send_snapshot()
             elif op == "start_career":
-                req_event_id = str(cmd.get("event_id", ""))
-                if req_event_id in EVENT_BY_ID:
-                    self.event = EVENT_BY_ID[req_event_id]
+                raw_ev_id = str(cmd.get("event_id", ""))
+                if raw_ev_id:
+                    self.event = EVENT_BY_ID[resolve_ue5_event_id(raw_ev_id)]
                 elif self.active_map.default_event_id and EVENT_MAP_ID.get(self.event.id) != self.active_map.id:
                     self.event = EVENT_BY_ID[self.active_map.default_event_id]
                 self._start_run("career")
             elif op == "start_free_drive":
-                req_map_id = str(cmd.get("map_id", ""))
-                if req_map_id in MAP_BY_ID:
-                    self.active_map = MAP_BY_ID[req_map_id]
-                self._start_run("free_drive")
+                raw_map_id = str(cmd.get("map_id", ""))
+                if raw_map_id in MAP_BY_ID or raw_map_id in LEGACY_MAP_ALIASES:
+                    self.active_map = resolve_map_spec(raw_map_id)
+                req_traffic = cmd.get("traffic_count")
+                override_t = max(0, min(18, _command_int(req_traffic))) if req_traffic is not None else None
+                self._start_run("free_drive", override_traffic=override_t)
             elif op == "start_time_trial":
-                req_map_id = str(cmd.get("map_id", ""))
-                if req_map_id in MAP_BY_ID and MAP_BY_ID[req_map_id].track == "coastal":
-                    self.active_map = MAP_BY_ID[req_map_id]
-                elif self.active_map.track != "coastal":
-                    self.active_map = MAP_BY_ID["coastal-loop"]
+                raw_map_id = str(cmd.get("map_id", ""))
+                if raw_map_id in MAP_BY_ID or raw_map_id in LEGACY_MAP_ALIASES:
+                    cand = resolve_map_spec(raw_map_id)
+                    if cand.track == "coastal":
+                        self.active_map = cand
+                if self.active_map.track != "coastal":
+                    self.active_map = MAP_BY_ID["mountain-touge"]
                 self._start_run("time_trial")
             elif op == "set_traffic_density":
                 density = str(cmd.get("density", "normal"))
@@ -2989,11 +2823,9 @@ class UE5GameHost:
                     self._play_cue("select")
                     self._state_dirty = True
             elif op == "start_endless":
-                req_map_id = str(cmd.get("map_id", ""))
-                if req_map_id in MAP_BY_ID and MAP_BY_ID[req_map_id].is_endless:
-                    self.active_map = MAP_BY_ID[req_map_id]
-                elif not self.active_map.is_endless:
-                    self.active_map = MAP_BY_ID["expressway-morning"]
+                raw_map_id = str(cmd.get("map_id", ""))
+                if raw_map_id in MAP_BY_ID or raw_map_id in LEGACY_MAP_ALIASES:
+                    self.active_map = resolve_map_spec(raw_map_id)
                 req_density = str(cmd.get("traffic_density", ""))
                 if req_density in TRAFFIC_DENSITIES:
                     self.traffic_density = req_density
@@ -3010,11 +2842,6 @@ class UE5GameHost:
             elif op == "recover":
                 if self.session.phase == Phase.DRIVING:
                     self._recover()
-            elif op == "start_ai_training":
-                self._start_ai_training(cmd)
-            elif op == "stop_ai_training":
-                self.ai_training.stop()
-                self._state_dirty = True
             elif op == "save_ai_prefs":
                 self.ai_training.save_studio_prefs(cmd)
                 self._state_dirty = True
@@ -3022,93 +2849,29 @@ class UE5GameHost:
                 self._start_training_trial(cmd)
             elif op == "select_ai_driver":
                 did = str(cmd.get("driver_id", "")).strip()
-                rec = self.ai_training.select_driver(did)
-                if rec is not None:
-                    self._training_trial_result = {"notice": f"已切换至车手：{rec['name']} (Gen {rec['generation']})"}
+                if self.ai_training.select_driver(did):
+                    self._training_trial_result = {"notice": self.ai_training.view().get("notice", "")}
                 self._state_dirty = True
             elif op == "clone_ai_driver":
-                did = cmd.get("driver_id")
                 name = cmd.get("name")
-                rec = self.ai_training.clone_driver(str(did) if did else None, str(name) if name else None)
+                rec = self.ai_training.clone_driver(str(name) if name else None)
                 if rec is not None:
-                    self._training_trial_result = {"notice": f"已克隆车手分支：{rec['name']}"}
+                    self._training_trial_result = {"notice": f"已创建车手分支：{rec['name']}"}
                 else:
-                    self._training_trial_result = {"notice": "车手名册已满或训练中，无法克隆"}
+                    self._training_trial_result = {"notice": "车手名册已满（最多 12 位），无法新建分支"}
                 self._state_dirty = True
             elif op == "delete_ai_driver":
                 did = str(cmd.get("driver_id", "")).strip()
                 if self.ai_training.delete_driver(did):
                     self._training_trial_result = {"notice": "已移除指定 AI 车手"}
                 else:
-                    self._training_trial_result = {"notice": "至少需保留 1 名车手且训练中不可删除"}
-                self._state_dirty = True
-            elif op == "export_ai_driver":
-                out_p = self.ai_training.export_active_driver(self.data_root / "ai-training" / "exports")
-                if out_p is not None:
-                    self._training_trial_result = {"notice": f"已导出车手权重：{out_p.name}", "export_path": str(out_p)}
-                self._state_dirty = True
-            elif op == "start_demo_record":
-                self._start_demo_record(cmd)
-            elif op == "stop_demo_record":
-                if self._demo_recording or self._dagger_capturing:
-                    self._return_to_menu()
-            elif op == "absorb_dagger":
-                sc_id = str(cmd.get("scenario_id") or "")
-                sf_id = str(cmd.get("surface_id") or "")
-                if self.ai_training.start_dagger_absorb(
-                    self._ai_training_context(),
-                    scenario_id=sc_id or None,
-                    surface_id=sf_id or None,
-                ):
-                    self._training_trial_result = None
-                else:
-                    self._training_trial_result = {"notice": "样本不足（至少 8 帧），请先录制示范或试跑接管救车"}
-                self._state_dirty = True
-            elif op == "clear_ai_demos":
-                sc_id = str(cmd.get("scenario_id") or "").strip()
-                removed = self.ai_training.clear_demos(scenario_id=sc_id or None)
-                if sc_id:
-                    sc = SCENARIO_BY_ID.get(sc_id)
-                    sc_label = sc.name if sc is not None else sc_id
-                    if removed > 0:
-                        self._training_trial_result = {"notice": f"已清空「{sc_label}」专属样本（移除 {removed} 帧）"}
-                    else:
-                        self._training_trial_result = {"notice": f"「{sc_label}」暂无专属样本（旧版通用样本请用「清空全部」）"}
-                else:
-                    self._training_trial_result = {"notice": f"已清空全部人工示范与纠错样本（共 {removed} 帧）"}
-                self._state_dirty = True
-            elif op == "run_ai_license":
-                did = cmd.get("driver_id")
-                if self.ai_training.start_license_exam(
-                    self._ai_training_context(), driver_id=str(did) if did else None
-                ):
-                    self._training_trial_result = None
-                self._state_dirty = True
-            elif op == "run_ai_pk":
-                opp = str(cmd.get("opponent") or cmd.get("opponent_id") or "rule").strip()
-                sc_id = str(cmd.get("scenario_id") or "").strip() or None
-                sf_id = str(cmd.get("surface_id") or "").strip() or None
-                req_t = cmd.get("traffic")
-                traffic_val = _command_int(req_t) if req_t is not None else None
-                if self.ai_training.start_driver_pk(
-                    self._ai_training_context(), opp, scenario_id=sc_id, surface_id=sf_id, traffic=traffic_val,
-                ):
-                    self._training_trial_result = None
-                else:
-                    self._training_trial_result = {"notice": "无法发起车手对决（训练中或对手无效）"}
-                self._state_dirty = True
-            elif op == "set_ai_ghost_opponent":
-                opp = str(cmd.get("opponent") or "auto").strip()
-                chosen = self.ai_training.set_ghost_opponent(opp)
-                lbl = "自动基线" if chosen == "auto" else ("规则基线" if chosen == "rule" else "名册对手")
-                self._training_trial_result = {"notice": f"试跑对比幽灵已设为：{lbl}"}
+                    self._training_trial_result = {"notice": "至少需保留 1 名车手"}
                 self._state_dirty = True
             elif op == "rename_ai_driver":
                 did = str(cmd.get("driver_id") or "").strip() or None
                 new_name = str(cmd.get("name") or "").strip()
-                rec = self.ai_training.rename_driver(did, new_name) if new_name else None
-                if rec is not None:
-                    self._training_trial_result = {"notice": f"车手已更名为：{rec['name']}"}
+                if new_name and self.ai_training.rename_driver(new_name, did):
+                    self._training_trial_result = {"notice": self.ai_training.view().get("notice", "")}
                 self._state_dirty = True
             elif op == "toggle_ai_xray":
                 self._ai_xray_enabled = not self._ai_xray_enabled
@@ -3168,28 +2931,72 @@ class UE5GameHost:
             elif op == "start_ai_rival_1v1":
                 self._start_ai_rival_1v1(cmd)
             elif op == "cycle_weather":
-                if self._is_dynamic_weather_map():
+                if (
+                    self.run_mode == "career"
+                    and self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED)
+                    and getattr(self.event, "weather_chapter", None) is not None
+                ):
+                    self._emit_toast("本场生涯赛事已锁定专属天时")
+                else:
                     w_snap = self._weather_director.cycle_next_chapter()
                     self._weather_snapshot = w_snap
+                    if not self._weather_event_override:
+                        self.settings_store.weather_chapter = int(w_snap.chapter_index)
+                        self.settings_store.save()
                     self._send_weather()
-                    self._emit_toast(f"天时切换：{w_snap.label}")
-            elif op == "set_weather_chapter":
-                if self._is_dynamic_weather_map():
-                    ch_idx = _command_int(cmd.get("chapter", 0))
-                    instant = bool(cmd.get("instant", True))
-                    w_snap = self._weather_director.set_chapter(ch_idx, instant=instant)
-                    if bool(cmd.get("trigger_lightning", False)):
-                        w_snap = self._weather_director.trigger_lightning_now(
-                            azimuth_deg=float(cmd.get("lightning_azimuth", 4.0))
-                        )
+            elif op == "toggle_weather_lock":
+                if (
+                    self.run_mode == "career"
+                    and self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED)
+                    and getattr(self.event, "weather_chapter", None) is not None
+                ):
+                    self._emit_toast("本场生涯赛事已锁定专属天时")
+                else:
+                    w_snap = self._weather_director.toggle_locked()
                     self._weather_snapshot = w_snap
-                    if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
-                        self._apply_weather_surface_friction(w_snap.asphalt_mu)
+                    if not self._weather_event_override:
+                        self.settings_store.weather_mode = self._weather_director.mode
+                        self.settings_store.weather_chapter = int(w_snap.chapter_index)
+                        self.settings_store.save()
                     self._send_weather()
-                    if bool(cmd.get("toast", False)):
-                        self._emit_toast(f"天时章节：{w_snap.label}")
-            elif op == "export_ai_lab_report":
-                self._export_ai_lab_report(cmd)
+                    mode_lbl = f"已锁定天时：{w_snap.label}" if w_snap.locked else "已恢复自动四季天时流转"
+                    self._emit_toast(mode_lbl)
+            elif op == "set_weather_mode":
+                req_mode = str(cmd.get("mode", "auto")).strip().lower()
+                req_ch = cmd.get("chapter")
+                ch_val = _command_int(req_ch) if req_ch is not None else None
+                instant = bool(cmd.get("instant", True))
+                w_snap = self._weather_director.set_mode(req_mode, ch_val, instant=instant)
+                self._weather_snapshot = w_snap
+                self._weather_event_override = False
+                self.settings_store.weather_mode = self._weather_director.mode
+                self.settings_store.weather_chapter = int(w_snap.chapter_index)
+                self.settings_store.save()
+                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING) and not self._training_trial:
+                    self._apply_weather_surface_friction(w_snap.asphalt_mu)
+                self._send_weather()
+                self._state_dirty = True
+                if bool(cmd.get("toast", True)):
+                    mode_lbl = f"锁定天时 · {w_snap.label}" if w_snap.locked else f"自动四季流转 · {w_snap.label}"
+                    self._emit_toast(mode_lbl)
+            elif op == "set_weather_chapter":
+                ch_idx = _command_int(cmd.get("chapter", 0))
+                instant = bool(cmd.get("instant", True))
+                if "locked" in cmd:
+                    self._weather_director.set_locked(bool(cmd.get("locked")))
+                w_snap = self._weather_director.set_chapter(ch_idx, instant=instant)
+                if bool(cmd.get("trigger_lightning", False)):
+                    w_snap = self._weather_director.trigger_lightning_now(
+                        azimuth_deg=float(cmd.get("lightning_azimuth", 4.0))
+                    )
+                self._weather_snapshot = w_snap
+                self.settings_store.weather_chapter = int(w_snap.chapter_index)
+                self.settings_store.save()
+                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING) and not self._training_trial:
+                    self._apply_weather_surface_friction(w_snap.asphalt_mu)
+                self._send_weather()
+                if bool(cmd.get("toast", False)):
+                    self._emit_toast(f"天时章节：{w_snap.label}")
             elif op == "toggle_ai":
                 if self._ai_enabled:
                     self._disable_ai(reason_toast="已关闭 AI 驾驶，恢复人工控制")
@@ -3804,24 +3611,16 @@ class UE5GameHost:
             if self._dagger_capturing:
                 self._dagger_ticks_left -= 1
                 if self._dagger_ticks_left <= 0:
-                    added = self._commit_demo_buffer()
                     self._dagger_capturing = False
-                    if added > 0:
-                        self._emit_toast(
-                            f"已自动录下 {added} 帧救车纠错！按 T 交还 AI 继续观察，或继续手开，按 Esc 暂停或返回工坊"
-                        )
-                    elif added == 0:
-                        self._emit_toast(
-                            "未检测到持续转向/油门输入，未新增纠错帧 · 按 T 交还 AI 或继续手开，按 Esc 返回"
-                        )
                     self._state_dirty = True
             # 20 Hz 采集实时赞/踩环形缓冲与零切图原地示范走线
             if self._training_trial and self.session.phase == Phase.DRIVING and (self._sim_tick_count % 6 == 0):
                 sim = self.session.simulation
+                mu_live = float(getattr(sim, "asphalt_mu", 1.0)) if hasattr(sim, "_raw") else 1.0
                 live_obs = (
-                    extract_observation_from_raw(sim._raw, sim.road)
+                    extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu_live)
                     if hasattr(sim, "_raw")
-                    else extract_observation_from_snapshot(snap, sim.road)
+                    else extract_observation_from_snapshot(snap, sim.road, asphalt_mu=mu_live)
                 )
                 if self._ai_enabled and self._ai_controller is not None:
                     self._ai_live_ring.append((live_obs.copy(), [float(self._ai_controller.last_action[0]), float(self._ai_controller.last_action[1])]))
@@ -3839,16 +3638,7 @@ class UE5GameHost:
                         if len(self._inplace_ref_pts) > 240:
                             self._inplace_ref_pts = self._inplace_ref_pts[-240:]
             if self._rival_dueller is not None and self.session.phase == Phase.DRIVING:
-                sim = self.session.simulation
-                p_s = float(sim._raw.road_s) if hasattr(sim, "_raw") else self._trial_progress_m
-                p_lat = float(sim._raw.road_lateral) if hasattr(sim, "_raw") else 0.0
-                self._rival_dueller.step(
-                    FIXED_DT,
-                    player_s=p_s,
-                    player_lat=p_lat,
-                    player_speed=float(snap.player.speed),
-                    player_braking=float(snap.player.brake) > 0.15,
-                )
+                self._rival_dueller.step_with_player(FIXED_DT)
             if self.session.phase == Phase.RESULTS:
                 self._handle_run_finished()
                 break
@@ -3889,7 +3679,7 @@ class UE5GameHost:
             p = self.session.current.player
             wx = float(p.position[0])
             wy = float(p.position[1]) + float(self.session.current.origin_y)
-            s_now = self._project_progress(wx, wy)
+            s_now = self._project_progress(wx, wy, float(p.position[2]))
             if s_now >= self.active_map.wrap_max or s_now <= self.active_map.wrap_min:
                 self._restart_run(wrapped=True)
                 self.status_notice = f"已驶完{self.active_map.name}全段，已回到起点继续巡游"
@@ -3913,28 +3703,10 @@ class UE5GameHost:
                 now = time.perf_counter()
                 if now - self._last_training_check >= 0.25:
                     self._last_training_check = now
-                    self._poll_ai_tasks()
                     training_view = self.ai_training.view()
                     if training_view != self._training_view:
-                        major_key = (
-                            training_view.get("status"),
-                            training_view.get("phase_label"),
-                            training_view.get("updates"),
-                            training_view.get("best_m"),
-                            training_view.get("driver_id"),
-                            training_view.get("curriculum_stage"),
-                            len(training_view.get("points") or ()),
-                        )
-                        is_running = training_view.get("status") in ("running", "stopping")
-                        if (
-                            major_key != self._last_training_major_key
-                            or not is_running
-                            or (now - self._last_training_elapsed_push_t) >= 0.55
-                        ):
-                            self._training_view = training_view
-                            self._last_training_major_key = major_key
-                            self._last_training_elapsed_push_t = now
-                            self._state_dirty = True
+                        self._training_view = training_view
+                        self._state_dirty = True
 
                 if now - self._last_parent_check_t >= 1.0:
                     self._last_parent_check_t = now
@@ -3963,26 +3735,55 @@ class UE5GameHost:
                         self._state_dirty = True
                 elif in_active_drive:
                     stepped, impact_peak, impacts = self._step_driving_ticks(dt)
-                weather_snap = self._update_dynamic_weather(dt)
+                self._weather_accum += dt
+                weather_period = (1.0 / 30.0) if in_active_drive else 0.08
+                if self._weather_accum >= weather_period or self._weather_snapshot is None:
+                    weather_snap = self._update_dynamic_weather(self._weather_accum)
+                    self._weather_accum = 0.0
+                else:
+                    weather_snap = self._weather_snapshot
 
+                self._audio_accum += dt
+                self._audio_pump_accum += dt
                 if self.soundscape is not None and self.audio_base is not None:
-                    self.soundscape.update(
-                        replace(self.session.current, impacts=impacts),
-                        self.session.phase,
-                        self.session.last_control,
-                        audio_dt=dt,
-                        countdown_ticks=self.session.countdown_ticks,
-                        music_preview=self.music_preview,
-                        weather=weather_snap,
-                        scene_context=self.music_context,
-                        map_id=self.active_map.id,
+                    cur_phase = self.session.phase
+                    cur_epoch = int(self.session.current.contact_epoch)
+                    audio_period = (1.0 / 30.0) if in_active_drive else (1.0 / 15.0)
+                    need_audio = (
+                        bool(impacts)
+                        or cur_phase != self._last_audio_phase
+                        or cur_epoch != self._last_audio_epoch
+                        or self._audio_accum >= audio_period
                     )
-                    self.audio_base.update()
-                    if isinstance(self.soundscape, Soundscape):
-                        rev = self.soundscape.music.track_change_revision
-                        if rev != self._last_music_rev:
-                            self._last_music_rev = rev
-                            self._state_dirty = True
+                    if need_audio:
+                        audio_dt = self._audio_accum
+                        self._audio_accum = 0.0
+                        self._last_audio_phase = cur_phase
+                        self._last_audio_epoch = cur_epoch
+                        snap_for_audio = (
+                            replace(self.session.current, impacts=impacts)
+                            if impacts
+                            else self.session.current
+                        )
+                        self.soundscape.update(
+                            snap_for_audio,
+                            cur_phase,
+                            self.session.last_control,
+                            audio_dt=audio_dt,
+                            countdown_ticks=self.session.countdown_ticks,
+                            music_preview=self.music_preview,
+                            weather=weather_snap,
+                            scene_context=self.music_context,
+                            map_id=self.active_map.id,
+                        )
+                        if bool(impacts) or self._audio_pump_accum >= 0.05:
+                            self._audio_pump_accum = 0.0
+                            self.audio_base.update()
+                        if isinstance(self.soundscape, Soundscape):
+                            rev = self.soundscape.music.track_change_revision
+                            if rev != self._last_music_rev:
+                                self._last_music_rev = rev
+                                self._state_dirty = True
 
                 if stepped or (now - self._last_snap_t >= 0.05):
                     self._send_snapshot(impact_peak)
@@ -3992,14 +3793,18 @@ class UE5GameHost:
 
                 if not stepped:
                     if self._live_evo is not None and self.session.phase == Phase.DRIVING:
-                        time.sleep(self._live_evo.next_step_sleep_s())
+                        sleep_s = self._live_evo.next_step_sleep_s()
                     elif self._grand_prix is not None and self.session.phase == Phase.DRIVING:
-                        time.sleep(self._grand_prix.next_step_sleep_s())
+                        sleep_s = self._grand_prix.next_step_sleep_s()
                     elif in_active_drive:
                         rem = FIXED_DT - self._accum
-                        time.sleep(0.001 if rem > 0.0014 else 0.0005)
+                        sleep_s = max(0.0005, min(0.007, rem - 0.0004)) if rem > 0.0008 else 0.0002
                     else:
-                        time.sleep(0.008)
+                        sleep_s = 0.010
+                    try:
+                        select.select([self.sock], [], [], sleep_s)
+                    except (OSError, ValueError):
+                        time.sleep(sleep_s)
         except KeyboardInterrupt:
             pass
         except Exception:  # noqa: BLE001
@@ -4011,7 +3816,6 @@ class UE5GameHost:
         try:
             try:
                 self._close_arena_modes(commit_evo=True)
-                self._commit_demo_buffer()
             finally:
                 self.ai_training.close()
             if self._telemetry_recorder is not None:

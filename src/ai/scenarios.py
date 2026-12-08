@@ -1,4 +1,4 @@
-"""AI 训练工坊的场景目录、路面物理条件、奖励塑形预设与执照盲测套件。"""
+"""AI 车手学院的三大旗舰世界目录、6 关闯关课题、路面工况与风格奖励预设。"""
 
 from __future__ import annotations
 
@@ -15,13 +15,12 @@ class TrainingScenarioSpec:
     track: str
     road_shape: str
     supports_traffic: bool = True
-    default_traffic: int = 6
+    default_traffic: int = 8
     traffic_scenario: int = 0
     traffic_intensity: float = 0.0
-    target_distance_m: float = 2000.0
-    validation_steps: int = 600
-    trial_seconds: int = 30
-    validation_seeds: tuple[int, ...] = (101, 107)
+    target_distance_m: float = 1200.0
+    trial_seconds: int = 35
+    road_seed: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,112 +67,79 @@ class RewardConfig:
 
 TRAINING_SCENARIOS: tuple[TrainingScenarioSpec, ...] = (
     TrainingScenarioSpec(
-        id="expressway-amber",
-        name="暮金红岩弯坡高速",
-        short_name="暮金高速",
-        description="三车道弯坡高速，综合考验高速巡航、弯道控速与变道超车。",
-        map_id="expressway-amber",
+        id="coastal-corridor",
+        name="海滨山海长廊",
+        short_name="海滨长廊",
+        description="三车道海崖弯坡高速，综合考验高速巡航、弯道控速与车流超车。",
+        map_id="coastal-corridor",
         track="endless",
         road_shape="hills",
         supports_traffic=True,
-        default_traffic=6,
-        target_distance_m=2000.0,
-        validation_steps=600,
-        trial_seconds=30,
-        validation_seeds=(101, 107),
-    ),
-    TrainingScenarioSpec(
-        id="expressway-morning",
-        name="晴晨滨海极速高速",
-        short_name="晴晨高速",
-        description="三车道大直道高速，适合演练高密度车流穿插与高速跟驰。",
-        map_id="expressway-morning",
-        track="endless",
-        road_shape="straight",
-        supports_traffic=True,
-        default_traffic=12,
-        target_distance_m=2200.0,
-        validation_steps=600,
-        trial_seconds=30,
-        validation_seeds=(101, 107),
-    ),
-    TrainingScenarioSpec(
-        id="coast-club",
-        name="沿海连续 S 弯赛段",
-        short_name="沿海 S 弯",
-        description="900 米滨海悬崖连续组合弯，重点训练弯前制动与重心转移。",
-        map_id="coast-club",
-        track="endless",
-        road_shape="coast-club",
-        supports_traffic=False,
-        default_traffic=0,
-        target_distance_m=880.0,
-        validation_steps=700,
+        default_traffic=8,
+        target_distance_m=1200.0,
         trial_seconds=35,
-        validation_seeds=(117, 123),
+        road_seed=53,
     ),
     TrainingScenarioSpec(
-        id="ridge-club",
-        name="金秋山脊双回头弯",
-        short_name="山脊急弯",
-        description="1000 米盘山起伏与双回头弯，考验下坡重刹与大曲率控车。",
-        map_id="ridge-club",
-        track="endless",
-        road_shape="ridge-club",
-        supports_traffic=False,
-        default_traffic=0,
-        target_distance_m=960.0,
-        validation_steps=800,
-        trial_seconds=40,
-        validation_seeds=(111, 119),
-    ),
-    TrainingScenarioSpec(
-        id="coastal-loop",
-        name="碧海白崖环岛赛道",
-        short_name="环岛赛道",
-        description="1.35 公里闭合海岛赛道，检验整圈节奏、走线与连续稳定控制。",
-        map_id="coastal-loop",
+        id="mountain-touge",
+        name="云岭盘山绝壁",
+        short_name="云岭盘山",
+        description="双车道盘山陡坡起伏与连续急弯，考验精准循迹与大曲率控速。",
+        map_id="mountain-touge",
         track="coastal",
-        road_shape="coastal",
-        supports_traffic=False,
-        default_traffic=0,
-        target_distance_m=1320.0,
-        validation_steps=900,
+        road_shape="mountain-touge",
+        supports_traffic=True,
+        default_traffic=4,
+        target_distance_m=950.0,
         trial_seconds=45,
-        validation_seeds=(103, 109),
+        road_seed=11,
     ),
     TrainingScenarioSpec(
-        id="adversarial-amber",
-        name="突发险情对抗高速",
-        short_name="突发险情",
-        description="暮金高速注入前车急刹、临道加塞与双闪故障车，模拟自动驾驶高危场景。",
-        map_id="expressway-amber",
-        track="endless",
-        road_shape="hills",
+        id="metro-interchange",
+        name="繁华都会立交",
+        short_name="繁华都会",
+        description="三车道立体高架、隧道与跨海大桥大环线，考验高速节奏与都市车流博弈。",
+        map_id="metro-interchange",
+        track="coastal",
+        road_shape="metro-interchange",
         supports_traffic=True,
-        default_traffic=12,
-        traffic_scenario=1,
-        traffic_intensity=0.85,
-        target_distance_m=2000.0,
-        validation_steps=600,
-        trial_seconds=30,
-        validation_seeds=(101, 107),
+        default_traffic=10,
+        target_distance_m=1320.0,
+        trial_seconds=45,
+        road_seed=29,
     ),
 )
 SCENARIO_BY_ID: dict[str, TrainingScenarioSpec] = {item.id: item for item in TRAINING_SCENARIOS}
 
+_LEGACY_SCENARIO_MAP: dict[str, str] = {
+    "expressway-amber": "coastal-corridor",
+    "expressway-morning": "coastal-corridor",
+    "coast-club": "coastal-corridor",
+    "ridge-club": "mountain-touge",
+    "coastal-loop": "metro-interchange",
+    "adversarial-amber": "metro-interchange",
+}
+
+
+def resolve_scenario_id(scenario_id: str | None) -> str:
+    """将旧存档或外部传入的场景 ID 统一映射到三大旗舰世界 ID。"""
+    key = str(scenario_id or "").strip()
+    if key in SCENARIO_BY_ID:
+        return key
+    return _LEGACY_SCENARIO_MAP.get(key, "coastal-corridor")
+
+
 SURFACE_CONDITIONS: tuple[SurfaceCondition, ...] = (
-    SurfaceCondition("dry", "干爽沥青", 1.00, (0.0, 0.0, 0.0)),
-    SurfaceCondition("wet", "雨后湿滑", 0.68, (4.5, 0.0, 0.0)),
-    SurfaceCondition("storm", "暴雨横风", 0.45, (10.0, 0.0, 0.0)),
+    SurfaceCondition("dry", "干爽晴朗", 1.00, (0.0, 0.0, 0.0)),
+    SurfaceCondition("wet", "雨夜湿滑", 0.68, (4.5, 0.0, 0.0)),
 )
 SURFACE_BY_ID: dict[str, SurfaceCondition] = {item.id: item for item in SURFACE_CONDITIONS}
 
 REWARD_PRESETS: dict[str, RewardConfig] = {
     "balanced": RewardConfig(1.0, 1.0, 1.0, 1.0, 1.0),
     "cautious": RewardConfig(0.65, 2.0, 1.5, 1.6, 0.3),
-    "racer": RewardConfig(1.8, 0.8, 0.15, 0.4, 1.2),
-    "weaver": RewardConfig(1.5, 1.2, 0.4, 0.6, 2.0),
+    "racer": RewardConfig(1.8, 0.85, 0.25, 0.45, 1.2),
+    "weaver": RewardConfig(1.45, 1.15, 0.4, 0.6, 2.0),
 }
 REWARD_PRESET_LABELS: dict[str, str] = {
     "balanced": "均衡巡航",
@@ -182,47 +148,25 @@ REWARD_PRESET_LABELS: dict[str, str] = {
     "weaver": "高速穿插",
 }
 REWARD_PRESET_DESCS: dict[str, str] = {
-    "balanced": "兼顾速度与安全，适合日常综合练车",
-    "cautious": "提早弯前减速、拉大跟车距、严守车道中心",
-    "racer": "高目标巡航与强势出弯油门，主打极限速度",
-    "weaver": "遇慢车主动寻缝变道抽头，主打高频超车",
+    "balanced": "兼顾速度与安全，适合综合养成",
+    "cautious": "提前收油、大安全距、零碰撞优先",
+    "racer": "激进出弯油门与高巡航节奏，主打极限速度",
+    "weaver": "侧重车流穿插与高频净超车",
 }
 
-
-@dataclass(frozen=True)
-class StyleBehaviorSpec:
-    """将驾驶风格显式映射为可感知的高层驾驶意图偏置，避免短训时风格差异肉眼难辨。"""
-
-    id: str
-    label: str
-    target_speed_kmh: float
-    curve_caution: float
-    lane_pull: float
-    overtake_gap_m: float
-    overtake_bias: float
-    throttle_bias: float
-
-
-STYLE_BEHAVIORS: dict[str, StyleBehaviorSpec] = {
-    "balanced": StyleBehaviorSpec("balanced", "均衡巡航", 112.0, 1.00, 0.08, 28.0, 0.12, 0.00),
-    "cautious": StyleBehaviorSpec("cautious", "稳健守法", 90.0, 1.48, 0.22, 16.0, 0.00, -0.14),
-    "racer": StyleBehaviorSpec("racer", "赛道刷圈", 142.0, 0.72, 0.02, 34.0, 0.22, 0.20),
-    "weaver": StyleBehaviorSpec("weaver", "高速穿插", 128.0, 0.88, 0.03, 52.0, 0.42, 0.12),
-}
-
-# 赛道内 B-Spec 实时教练指令（0=跟随车手风格，1~4=现场强制覆盖战术意图）
+# 赛道内 B-Spec 实时教练指令（0=完全自主发挥，1~4=现场下达战术偏置）
 TACTICAL_COMMANDS: dict[int, tuple[str, str]] = {
-    0: ("自主发挥", "按当前车手性格自由驾驶"),
-    1: ("稳健保胎", "压低车速、提前收油、严守车道零冒险"),
-    2: ("正常节奏", "按标准高速节奏均衡推进"),
-    3: ("全力提速", "拉高目标速度、全力出弯冲刺"),
-    4: ("伺机超车", "主动寻缝变道抽头，果断超越前车"),
+    0: ("自主发挥", "完全由神经网络自主控制"),
+    1: ("稳健保胎", "压低巡航上限，提前收油"),
+    2: ("正常节奏", "按标准节奏均衡推进"),
+    3: ("全力提速", "直道与缓弯加推油门冲刺"),
+    4: ("伺机超车", "遇慢车且侧方净空时果断抽头"),
 }
 
 
 @dataclass(frozen=True)
 class ChallengeSpec:
-    """面向玩家的短平快 AI 闯关课题（10~25 秒红/绿明确裁决）。"""
+    """三大旗舰世界 6 关 AI 闯关课题（明确里程、限时、速度/超车/对抗裁决）。"""
 
     id: str
     order: int
@@ -237,6 +181,8 @@ class ChallengeSpec:
     min_speed_kmh: float = 0.0
     min_overtakes: int = 0
     max_collisions: int = 0
+    traffic_scenario: int = 0
+    traffic_intensity: float = 0.0
     default_init_mode: str = "continue"
     recommended_style: str = "balanced"
     beat_rule: bool = False
@@ -249,8 +195,8 @@ AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
         order=1,
         title="初出茅庐 · 弯道生存",
         short_title="1. 弯道生存",
-        subtitle="零基础白板起步，34 秒内零碰冲过 400m 连续弯光门",
-        scenario_id="coast-club",
+        subtitle="海滨长廊白板起步，34 秒内零碰冲过 400m 光门",
+        scenario_id="coastal-corridor",
         surface_id="dry",
         traffic=0,
         target_distance_m=400.0,
@@ -264,9 +210,9 @@ AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
         id="ch_coast_apex",
         order=2,
         title="海风 S 弯 · 贴线疾驰",
-        short_title="2. 贴线 S 弯",
-        subtitle="均速 48+ km/h 零碰撞通过 600m 沿海组合弯",
-        scenario_id="coast-club",
+        short_title="2. 贴线疾驰",
+        subtitle="海滨长廊均速 48+ km/h 零碰撞通过 600m 连续弯",
+        scenario_id="coastal-corridor",
         surface_id="dry",
         traffic=0,
         target_distance_m=600.0,
@@ -281,13 +227,13 @@ AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
         order=3,
         title="车流缝隙 · 连续超车",
         short_title="3. 车流连超",
-        subtitle="12 车车流中 26 秒零碰推进 520m 并连超 3 辆慢车",
-        scenario_id="expressway-morning",
+        subtitle="海滨长廊 12 车车流中 28 秒零碰推进 520m 并连超 3 辆车",
+        scenario_id="coastal-corridor",
         surface_id="dry",
         traffic=12,
         target_distance_m=520.0,
-        max_seconds=26.0,
-        min_speed_kmh=72.0,
+        max_seconds=28.0,
+        min_speed_kmh=68.0,
         min_overtakes=3,
         default_init_mode="continue",
         recommended_style="weaver",
@@ -297,14 +243,16 @@ AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
         id="ch_rain_hazard",
         order=4,
         title="雨夜惊魂 · 急刹避险",
-        short_title="4. 雨战避险",
-        subtitle="湿地 μ0.68 下躲过前车急刹与加塞，零碰推进 520m",
-        scenario_id="adversarial-amber",
+        short_title="4. 雨夜避险",
+        subtitle="繁华都会雨夜湿地躲过前车急刹与加塞，零碰推进 520m",
+        scenario_id="metro-interchange",
         surface_id="wet",
         traffic=12,
         target_distance_m=520.0,
-        max_seconds=26.0,
-        min_speed_kmh=68.0,
+        max_seconds=30.0,
+        min_speed_kmh=60.0,
+        traffic_scenario=1,
+        traffic_intensity=0.85,
         default_init_mode="continue",
         recommended_style="cautious",
         seed=101,
@@ -312,10 +260,10 @@ AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
     ChallengeSpec(
         id="ch_ridge_hairpin",
         order=5,
-        title="山脊发卡 · 极限重刹",
-        short_title="5. 山脊发卡",
-        subtitle="驯服下坡双回头弯，56 秒内零碰撞冲过 750m 终点门",
-        scenario_id="ridge-club",
+        title="云岭盘山 · 绝壁弯道",
+        short_title="5. 云岭盘山",
+        subtitle="双车道绝壁陡坡连续急弯，56 秒内零碰冲过 750m 终点门",
+        scenario_id="mountain-touge",
         surface_id="dry",
         traffic=0,
         target_distance_m=750.0,
@@ -328,10 +276,10 @@ AI_CHALLENGES: tuple[ChallengeSpec, ...] = (
     ChallengeSpec(
         id="ch_loop_duel",
         order=6,
-        title="环岛决战 · 击败规则大师",
-        short_title="6. 环岛决战",
-        subtitle="碧海环岛 1.32 km 零碰完赛，冲线速度击败规则车手",
-        scenario_id="coastal-loop",
+        title="都会决战 · 击败规则大师",
+        short_title="6. 都会决战",
+        subtitle="繁华都会立交 1.32 km 零碰完赛，冲线速度击败规则车手",
+        scenario_id="metro-interchange",
         surface_id="dry",
         traffic=0,
         target_distance_m=1320.0,
@@ -413,56 +361,6 @@ def challenge_catalog_payload(cleared_ids: set[str] | list[str] | tuple[str, ...
         }
         for c in AI_CHALLENGES
     ]
-
-
-@dataclass(frozen=True)
-class CurriculumStage:
-    index: int
-    label: str
-    scenario_id: str
-    surface_id: str
-    traffic: int
-    promote_distance_m: float
-    promote_max_collisions: int = 0
-
-
-CURRICULUM_STAGES: tuple[CurriculumStage, ...] = (
-    CurriculumStage(0, "科目一 · 干地无车循迹", "expressway-amber", "dry", 0, 620.0, 0),
-    CurriculumStage(1, "科目二 · 轻流跟驰超车", "expressway-amber", "dry", 6, 600.0, 0),
-    CurriculumStage(2, "科目三 · 沿海连续 S 弯", "coast-club", "dry", 0, 520.0, 0),
-    CurriculumStage(3, "科目四 · 湿滑密流博弈", "expressway-amber", "wet", 12, 540.0, 0),
-    CurriculumStage(4, "科目五 · 突发险情避让", "adversarial-amber", "wet", 12, 540.0, 0),
-)
-
-
-@dataclass(frozen=True)
-class LicenseExamItem:
-    id: str
-    label: str
-    scenario_id: str
-    surface_id: str
-    traffic: int
-    seeds: tuple[int, ...]
-    steps: int
-    target_distance_m: float
-    asphalt_mu_override: float | None = None
-    wind_override: tuple[float, float, float] | None = None
-
-
-LICENSE_EXAM_SUITE: tuple[LicenseExamItem, ...] = (
-    LicenseExamItem("highway_dry", "干地高速 12 车", "expressway-amber", "dry", 12, (210, 211), 600, 720.0),
-    LicenseExamItem("highway_wet", "湿滑高速 6 车", "expressway-amber", "wet", 6, (212, 213), 600, 650.0),
-    # 固定赛段考场注入独立的湿滑附着与侧风组合，确保盲测与常规训练工况物理有差异
-    LicenseExamItem(
-        "coast_s", "湿滑侧风沿海 S 弯", "coast-club", "wet", 0, (217,), 700, 680.0,
-        asphalt_mu_override=0.62, wind_override=(6.5, 0.0, 0.0),
-    ),
-    LicenseExamItem(
-        "ridge_hairpin", "湿滑逆风山脊双回头弯", "ridge-club", "wet", 0, (219,), 800, 650.0,
-        asphalt_mu_override=0.64, wind_override=(-5.5, 0.0, 0.0),
-    ),
-    LicenseExamItem("adversarial", "突发急刹与加塞", "adversarial-amber", "dry", 12, (214, 215), 600, 640.0),
-)
 
 
 def scenario_catalog_payload() -> list[dict]:

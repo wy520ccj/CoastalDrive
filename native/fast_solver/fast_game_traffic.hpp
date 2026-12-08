@@ -309,9 +309,16 @@ struct NpcAgent {
     double steer_vel = 0.0;    // deg/s (临界阻尼二阶齿条速度)
     double speed = 0.0;        // 沿车头有符号速度 (m/s)
     double accel = 0.0;        // 沿车头纵向加速度 (m/s^2)
+    double last_ay = 0.0;      // 沿车右横向加速度 (m/s^2)
+    double last_sideslip = 0.0;// 车体质心侧偏角 (rad)
+    bool on_asphalt = true;
     double road_s = 0.0;
     double road_lat = 0.0;
     double road_heading = 0.0; // 缓存当前所在路面切向航向，避免 sense_npc 重复 project()
+    double road_grade = 0.0;   // 当前路面坡度 (deg)
+    bool is_racer = false;     // true=外部 AI 策略控制的同世界参赛车（不走 HighwayDriver 且不回收）
+    int collisions = 0;        // 累计真实刚体碰撞次数（含护栏/玩家/宿敌/车流）
+    int last_collision_tick = -120;
     double hazard_timer = 0.0; // 被撞后的短暂双闪计时
     double adv_brake_timer = 0.0; // 对抗场景突发急刹计时
     double adv_stall_timer = 0.0; // 对抗场景故障占道计时
@@ -446,12 +453,16 @@ struct NpcAgent {
         vy = std::cos(hr) * init_speed;
         speed = init_speed;
         accel = 0.0;
+        last_ay = 0.0;
+        last_sideslip = 0.0;
+        on_asphalt = sample.on_asphalt;
         yaw_rate = 0.0;
         steer_angle = 0.0;
         steer_vel = 0.0;
         road_s = s;
         road_lat = lat;
         road_heading = sample.heading;
+        road_grade = sample.grade;
         cached_curve_limit = cruise;
         hazard_timer = 0.0;
         pedal = std::clamp(init_speed / 55.0, 0.05, 0.55);
@@ -459,7 +470,8 @@ struct NpcAgent {
 
     // 120 Hz 真实 NPC 车辆动力学单步积分（仅接受 Control，不再轨道硬改位置）
     void step_physics(const GameRoad& road, const NpcControl& ctrl, const NpcVehicleSpec& spec,
-                      double asphalt_mu, double grass_mu, double dt) {
+                      double asphalt_mu, double grass_mu, double dt, int cur_tick = 0,
+                      double lat_accel_limit = 7.5) {
         const double hr = heading * kDegToRad;
         const double fx = -std::sin(hr), fy = std::cos(hr);
         const double rx = std::cos(hr), ry = std::sin(hr);
@@ -469,7 +481,7 @@ struct NpcAgent {
         const double v_lat = vx * rx + vy * ry;
 
         // 1) 临界阻尼二阶转向齿条（与原 Driver 2/ω 迟滞模型一致！）
-        const double slim = steering_limit_deg(std::fabs(v_long), spec.wheelbase, spec.max_steer_deg);
+        const double slim = steering_limit_deg(std::fabs(v_long), spec.wheelbase, spec.max_steer_deg, lat_accel_limit);
         const double target_steer = std::clamp(ctrl.steering, -1.0, 1.0) * slim;
         const double wn = spec.steering_response;
         const double steer_acc = wn * wn * (target_steer - steer_angle) - 2.0 * wn * steer_vel;
@@ -477,9 +489,9 @@ struct NpcAgent {
         steer_angle = std::clamp(steer_angle + steer_vel * dt, -spec.max_steer_deg, spec.max_steer_deg);
 
         // 复用品上一拍路面投影结果判断路面附着与坡度（减少重复投影开销，积分后统一做一次精确投影）
-        const bool on_asphalt = std::fabs(road_lat) <= road.asphalt_half_width();
-        const double mu = on_asphalt ? (asphalt_mu > 0.0 ? asphalt_mu : 1.0)
-                                     : (grass_mu > 0.0 ? grass_mu : 0.65);
+        const bool cur_on_asphalt = on_asphalt;
+        const double mu = cur_on_asphalt ? (asphalt_mu > 0.0 ? asphalt_mu : 1.0)
+                                         : (grass_mu > 0.0 ? grass_mu : 0.65);
 
         // 2) 前后轴垂向载荷
         const double grade_rad = pitch * kDegToRad;
@@ -503,7 +515,7 @@ struct NpcAgent {
             }
         }
         const double f_roll = std::fabs(v_long) > 0.08
-            ? -std::copysign(spec.rolling_coeff * (on_asphalt ? 1.0 : 2.8) * fz_total, v_long)
+            ? -std::copysign(spec.rolling_coeff * (cur_on_asphalt ? 1.0 : 2.8) * fz_total, v_long)
             : 0.0;
         const double f_aero = -spec.aero_factor * v_long * std::fabs(v_long);
         const double f_grade = -spec.mass * kGravity * std::sin(grade_rad);
@@ -580,23 +592,28 @@ struct NpcAgent {
         x += vx * dt;
         y += vy * dt;
 
-        // 贴合 3D 路面高程、坡度与自然侧倾角（使用上拍 road_s 热启动 O(1) 投影）
-        const auto post = road.project_near(x, y, road_s + std::max(0.0, new_v_long) * dt);
+        // 贴合 3D 路面高程、坡度与自然侧倾角（使用上拍 road_s 与 z 热启动 3D 投影，立体立交零串层）
+        const auto post = road.project_near(x, y, road_s + std::max(0.0, new_v_long) * dt, z, true);
         z = post.z;
-        pitch = post.grade * std::cos(wrap_angle_deg(heading - post.heading) * kDegToRad);
-        const double target_roll = std::clamp(-ay_body * 0.55, -14.0, 14.0);
+        const double rel_rad = wrap_angle_deg(heading - post.heading) * kDegToRad;
+        pitch = post.grade * std::cos(rel_rad);
+        const double target_roll = std::clamp(-post.bank_deg * std::cos(rel_rad) - ay_body * 0.55, -18.0, 18.0);
         roll += (target_roll - roll) * std::min(1.0, 10.0 * dt);
         speed = new_v_long;
         accel = ax_body;
+        last_ay = ay_body;
+        last_sideslip = std::atan2(new_v_lat, std::max(std::fabs(new_v_long), 2.0));
+        on_asphalt = post.on_asphalt;
         road_s = post.s;
         road_lat = post.lateral;
         road_heading = post.heading;
+        road_grade = post.grade;
 
         // 6) NPC 与左右护栏的真实 4 角点刚体碰撞与反弹（撞偏的 NPC 不会穿出护栏！）
-        resolve_npc_guardrails(road, spec, post);
+        resolve_npc_guardrails(road, spec, post, cur_tick);
     }
 
-    void resolve_npc_guardrails(const GameRoad& road, const NpcVehicleSpec& spec, const GameRoadSample& cs) {
+    void resolve_npc_guardrails(const GameRoad& road, const NpcVehicleSpec& spec, const GameRoadSample& cs, int cur_tick = 0) {
         const double rail_limit = road.rail_half_width();
         const double hr = heading * kDegToRad;
         const double fx = -std::sin(hr), fy = std::cos(hr);
@@ -640,11 +657,17 @@ struct NpcAgent {
                 vx *= 0.94;
                 vy *= 0.94;
                 if (-vn > 1.5) hazard_timer = std::max(hazard_timer, 3.0);
+                if (is_racer && -vn >= 1.0 && (cur_tick - last_collision_tick) >= 30) {
+                    ++collisions;
+                    last_collision_tick = cur_tick;
+                }
             }
-            const auto updated = road.project_near(x, y, cs.s);
+            const auto updated = road.project_near(x, y, cs.s, z, true);
+            on_asphalt = updated.on_asphalt;
             road_s = updated.s;
             road_lat = updated.lateral;
             road_heading = updated.heading;
+            road_grade = updated.grade;
             z = updated.z;
         }
     }
@@ -702,12 +725,13 @@ public:
     void reset(const GameRoad& road, int count, int seed, double span_in, double player_s) {
         setup_lanes(road);
         agents_.clear();
+        racers_.clear();
         decision_tick_ = 0;
         const int n = std::clamp(count, 0, kMaxGameTraffic);
         if (n <= 0) return;
 
         const bool is_closed = road.kind() == GameRoadKind::PolylineClosed;
-        const bool highway_mode = !is_closed && lanes_.size() >= 3;
+        const bool highway_mode = lanes_.size() >= 3;
         const double span = span_in > 60.0 ? span_in : 540.0;
         const int n_lanes = static_cast<int>(lanes_.size());
         std::uint64_t spawn_rng = static_cast<std::uint64_t>(seed) * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -724,8 +748,14 @@ public:
 
             double s_init = 0.0;
             if (is_closed && road.total_length() > 100.0) {
-                const double step_s = road.total_length() / static_cast<double>(n + 1);
-                s_init = std::fmod(player_s + 45.0 + i * step_s, road.total_length());
+                if (highway_mode && road.total_length() > 1800.0) {
+                    // 大型三车道都会闭合环线（如 5.9 km 繁华都会立交）：将车流集中排布在玩家前方视野窗内，避免每半公里才见一辆车
+                    const double metro_span = std::min(road.total_length() * 0.45, std::max(span, 620.0));
+                    s_init = std::fmod(player_s + 55.0 + static_cast<double>(i) * metro_span / static_cast<double>(n), road.total_length());
+                } else {
+                    const double step_s = road.total_length() / static_cast<double>(n + 1);
+                    s_init = std::fmod(player_s + 45.0 + i * step_s, road.total_length());
+                }
             } else {
                 // 对齐原版 simulation.py：高速开局所有 NPC 严格分布在玩家前方（起点 +90 m 起），避免刷在玩家后方追尾静止发车的玩家
                 s_init = player_s + 90.0 + static_cast<double>(i) * span / static_cast<double>(n);
@@ -1285,15 +1315,170 @@ public:
                     last_car_collision_tick = cur_tick;
                 }
             }
-            const auto proj = road.project_near(a.x, a.y, a.road_s);
+            const auto proj = road.project_near(a.x, a.y, a.road_s, a.z, true);
             a.road_s = proj.s;
             a.road_lat = proj.lateral;
             a.road_heading = proj.heading;
             a.z = proj.z;
         }
 
-        // 2) NPC vs NPC 相互刚体碰撞（防止 AI 之间重叠穿模，支持真实连环反应）
+        // 2) 玩家 vs 同世界 AI 参赛车真实刚体碰撞
+        for (std::size_t idx = 0; idx < racers_.size(); ++idx) {
+            auto& r = racers_[idx];
+            if (!r.active) continue;
+            const double dx = player_ref[0] - r.x;
+            const double dy = player_ref[1] - r.y;
+            if (dx * dx + dy * dy > 49.0) continue;
+
+            const double h = r.heading * kDegToRad;
+            const double ch = std::cos(h), sh = std::sin(h);
+            Obb2D r_obb{r.x, r.y, {ch, sh}, {-sh, ch}, racer_spec_.half_width, racer_spec_.half_length};
+            double nx = 0.0, ny = 0.0, depth = 0.0;
+            if (!obb_overlap_2d(player_obb, r_obb, nx, ny, depth)) continue;
+
+            const double push_p[3] = {nx * depth * 0.5, ny * depth * 0.5, 0.0};
+            translate_player(push_p);
+            r.x -= nx * depth * 0.5;
+            r.y -= ny * depth * 0.5;
+
+            const double pt_x = 0.5 * (player_ref[0] + r.x);
+            const double pt_y = 0.5 * (player_ref[1] + r.y);
+            const double pt3[3] = {pt_x, pt_y, player_ref[2]};
+            const double n3[3] = {nx, ny, 0.0};
+
+            const double r_vpx = r.vx - r.yaw_rate * (pt_y - r.y);
+            const double r_vpy = r.vy + r.yaw_rate * (pt_x - r.x);
+            const double rel_vx = player_vel[0] - r_vpx;
+            const double rel_vy = player_vel[1] - r_vpy;
+            const double vn = rel_vx * nx + rel_vy * ny;
+            if (vn < 0.0) {
+                constexpr double e = 0.30;
+                constexpr double mu_car = 0.22;
+                const double k_p = player_eff_inv_mass(pt3, n3);
+                const double k_r = r.effective_inv_mass_2d(pt_x, pt_y, nx, ny, racer_spec_);
+                const double j_n = -(1.0 + e) * vn / std::max(1e-9, k_p + k_r);
+
+                double vt_x = rel_vx - vn * nx;
+                double vt_y = rel_vy - vn * ny;
+                const double vt_mag = std::hypot(vt_x, vt_y);
+                double jx = j_n * nx;
+                double jy = j_n * ny;
+                if (vt_mag > 1e-4) {
+                    const double tx = vt_x / vt_mag, ty = vt_y / vt_mag;
+                    const double t3[3] = {tx, ty, 0.0};
+                    const double kt = player_eff_inv_mass(pt3, t3) + r.effective_inv_mass_2d(pt_x, pt_y, tx, ty, racer_spec_);
+                    const double j_t = std::min(mu_car * j_n, vt_mag / std::max(1e-9, kt));
+                    jx -= j_t * tx;
+                    jy -= j_t * ty;
+                }
+
+                const double imp_p[3] = {jx, jy, 0.0};
+                apply_player_impulse(pt3, imp_p);
+                r.apply_impulse_2d(pt_x, pt_y, -jx, -jy, racer_spec_);
+
+                const double impact_speed = -vn;
+                push_impact(2, 0, 200 + static_cast<int>(idx), impact_speed, j_n, vt_mag);
+                if (impact_speed >= 0.8 && (cur_tick - last_car_collision_tick) >= 30) {
+                    ++collisions;
+                    last_car_collision_tick = cur_tick;
+                }
+                if (impact_speed >= 0.8 && (cur_tick - r.last_collision_tick) >= 30) {
+                    ++r.collisions;
+                    r.last_collision_tick = cur_tick;
+                }
+            }
+            const auto proj = road.project_near(r.x, r.y, r.road_s, r.z, true);
+            r.on_asphalt = proj.on_asphalt;
+            r.road_s = proj.s;
+            r.road_lat = proj.lateral;
+            r.road_heading = proj.heading;
+            r.road_grade = proj.grade;
+            r.z = proj.z;
+        }
+
+        // 3) AI 参赛车 vs AI 参赛车真实刚体碰撞
+        const std::size_t rn = racers_.size();
+        for (std::size_t i = 0; i < rn; ++i) {
+            auto& a = racers_[i];
+            if (!a.active) continue;
+            const double ha = a.heading * kDegToRad;
+            const double cha = std::cos(ha), sha = std::sin(ha);
+            Obb2D obb_a{a.x, a.y, {cha, sha}, {-sha, cha}, racer_spec_.half_width, racer_spec_.half_length};
+            for (std::size_t j = i + 1; j < rn; ++j) {
+                auto& b = racers_[j];
+                if (!b.active) continue;
+                const double dx = a.x - b.x, dy = a.y - b.y;
+                if (dx * dx + dy * dy > 36.0) continue;
+                const double hb = b.heading * kDegToRad;
+                const double chb = std::cos(hb), shb = std::sin(hb);
+                Obb2D obb_b{b.x, b.y, {chb, shb}, {-shb, chb}, racer_spec_.half_width, racer_spec_.half_length};
+                double nx = 0.0, ny = 0.0, depth = 0.0;
+                if (!obb_overlap_2d(obb_a, obb_b, nx, ny, depth)) continue;
+
+                a.x += nx * depth * 0.5; a.y += ny * depth * 0.5;
+                b.x -= nx * depth * 0.5; b.y -= ny * depth * 0.5;
+                const double px = 0.5 * (a.x + b.x), py = 0.5 * (a.y + b.y);
+                const double vax = a.vx - a.yaw_rate * (py - a.y);
+                const double vay = a.vy + a.yaw_rate * (px - a.x);
+                const double vbx = b.vx - b.yaw_rate * (py - b.y);
+                const double vby = b.vy + b.yaw_rate * (px - b.x);
+                const double vn = (vax - vbx) * nx + (vay - vby) * ny;
+                if (vn < 0.0) {
+                    const double inv_eff = a.effective_inv_mass_2d(px, py, nx, ny, racer_spec_) +
+                                           b.effective_inv_mass_2d(px, py, nx, ny, racer_spec_);
+                    const double jn = -(1.0 + 0.28) * vn / std::max(1e-9, inv_eff);
+                    a.apply_impulse_2d(px, py, jn * nx, jn * ny, racer_spec_);
+                    b.apply_impulse_2d(px, py, -jn * nx, -jn * ny, racer_spec_);
+                    if (-vn >= 0.8) {
+                        if ((cur_tick - a.last_collision_tick) >= 30) { ++a.collisions; a.last_collision_tick = cur_tick; }
+                        if ((cur_tick - b.last_collision_tick) >= 30) { ++b.collisions; b.last_collision_tick = cur_tick; }
+                    }
+                }
+            }
+        }
+
+        // 4) AI 参赛车 vs 社会车流真实刚体碰撞
         const std::size_t n = agents_.size();
+        for (std::size_t i = 0; i < rn; ++i) {
+            auto& r = racers_[i];
+            if (!r.active) continue;
+            const double hr = r.heading * kDegToRad;
+            const double chr = std::cos(hr), shr = std::sin(hr);
+            Obb2D obb_r{r.x, r.y, {chr, shr}, {-shr, chr}, racer_spec_.half_width, racer_spec_.half_length};
+            for (std::size_t j = 0; j < n; ++j) {
+                auto& b = agents_[j];
+                if (!b.active) continue;
+                const double dx = r.x - b.x, dy = r.y - b.y;
+                if (dx * dx + dy * dy > 36.0) continue;
+                const double hb = b.heading * kDegToRad;
+                const double chb = std::cos(hb), shb = std::sin(hb);
+                Obb2D obb_b{b.x, b.y, {chb, shb}, {-shb, chb}, spec_.half_width, spec_.half_length};
+                double nx = 0.0, ny = 0.0, depth = 0.0;
+                if (!obb_overlap_2d(obb_r, obb_b, nx, ny, depth)) continue;
+
+                r.x += nx * depth * 0.5; r.y += ny * depth * 0.5;
+                b.x -= nx * depth * 0.5; b.y -= ny * depth * 0.5;
+                const double px = 0.5 * (r.x + b.x), py = 0.5 * (r.y + b.y);
+                const double vax = r.vx - r.yaw_rate * (py - r.y);
+                const double vay = r.vy + r.yaw_rate * (px - r.x);
+                const double vbx = b.vx - b.yaw_rate * (py - b.y);
+                const double vby = b.vy + b.yaw_rate * (px - b.x);
+                const double vn = (vax - vbx) * nx + (vay - vby) * ny;
+                if (vn < 0.0) {
+                    const double inv_eff = r.effective_inv_mass_2d(px, py, nx, ny, racer_spec_) +
+                                           b.effective_inv_mass_2d(px, py, nx, ny, spec_);
+                    const double jn = -(1.0 + 0.25) * vn / std::max(1e-9, inv_eff);
+                    r.apply_impulse_2d(px, py, jn * nx, jn * ny, racer_spec_);
+                    b.apply_impulse_2d(px, py, -jn * nx, -jn * ny, spec_);
+                    if (-vn >= 0.8) {
+                        if ((cur_tick - r.last_collision_tick) >= 30) { ++r.collisions; r.last_collision_tick = cur_tick; }
+                        b.hazard_timer = std::max(b.hazard_timer, 2.5);
+                    }
+                }
+            }
+        }
+
+        // 5) NPC vs NPC 相互刚体碰撞（防止社会车之间重叠穿模，支持真实连环反应）
         for (std::size_t i = 0; i < n; ++i) {
             auto& a = agents_[i];
             if (!a.active) continue;
@@ -1345,21 +1530,24 @@ public:
               PlayerTranslateFn&& translate_player,
               PlayerEffInvMassFn&& player_eff_inv_mass,
               PushImpactFn&& push_impact) {
-        if (agents_.empty()) return;
+        if (agents_.empty() && racers_.empty()) return;
 
         const bool is_closed = road.kind() == GameRoadKind::PolylineClosed;
         const double span = span_in > 60.0 ? span_in : 540.0;
         const bool run_plan = (decision_tick_ % 6) == 0; // 对齐原版 Simulation：20 Hz 完整感知+决策+控制，120 Hz 连续真实车辆动力学积分
         ++decision_tick_;
 
-        if (run_plan) {
-            // 1) 构建本 20 Hz 决策拍全部车辆道路局部感知快照（索引 0=玩家，1..N=NPC）
+        if (run_plan && !agents_.empty()) {
+            // 1) 构建本 20 Hz 决策拍全部车辆道路局部感知快照（索引 0=玩家，1..N=社会车，N+1..=同世界 AI 参赛车）
             all_sensed_buf_.clear();
             all_sensed_buf_.push_back(sense_player(
                 road, player_road, player_ref, player_vel, p_heading, p_pitch, p_roll,
                 p_speed, p_accel, p_yaw_rate, p_steer, p_hw, p_hl));
             for (const auto& a : agents_) {
                 all_sensed_buf_.push_back(sense_npc(a));
+            }
+            for (const auto& r : racers_) {
+                all_sensed_buf_.push_back(sense_npc(r));
             }
 
             // 2) 维护跨车变道预留列表（防止两车同时抢同一车道空当）
@@ -1418,18 +1606,25 @@ public:
             auto& a = agents_[i];
             if (!a.active) continue;
             if (a.hazard_timer > 0.0) a.hazard_timer = std::max(0.0, a.hazard_timer - dt);
-            a.step_physics(road, a.last_control, spec_, asphalt_mu, grass_mu, dt);
+            a.step_physics(road, a.last_control, spec_, asphalt_mu, grass_mu, dt, cur_tick, 7.5);
 
-            if (!is_closed) {
-                const double rel_s = a.road_s - player_road.s;
-                if (rel_s < -180.0 || rel_s > span + 100.0) {
+            const bool recycle_window = (!is_closed) || (lanes_.size() >= 3 && road.total_length() > 1800.0);
+            if (recycle_window) {
+                const double eff_span = (is_closed && road.total_length() > 1800.0) ? std::max(span, 620.0) : span;
+                const double rel_s = is_closed ? forward_delta(road, a.road_s, player_road.s) : (a.road_s - player_road.s);
+                const double far_margin = is_closed ? 120.0 : 100.0;
+                if (rel_s < -180.0 || rel_s > eff_span + far_margin) {
                     const int n_lanes = static_cast<int>(lanes_.size());
                     const int cand_lane = static_cast<int>(next_rng(a.rng) % static_cast<std::uint64_t>(n_lanes));
                     const double cand_lat = lanes_[cand_lane];
                     const double cand_spd = std::clamp(a.preferred_speed, 18.0, 32.0);
-                    double base_s = player_road.s + rng_uniform(a.rng, span * 0.48, span * 0.86);
+                    double base_s = player_road.s + rng_uniform(a.rng, eff_span * 0.48, eff_span * 0.86);
                     for (int tries = 0; tries < 6; ++tries) {
-                        const double try_s = base_s + tries * 32.0;
+                        double try_s = base_s + tries * 32.0;
+                        if (is_closed && road.total_length() > 1.0) {
+                            try_s = std::fmod(try_s, road.total_length());
+                            if (try_s < 0.0) try_s += road.total_length();
+                        }
                         if (position_clear(road, try_s, cand_lat, cand_spd, i,
                                            player_road.s, player_road.lateral, p_speed)) {
                             a.lane = a.target_lane = cand_lane;
@@ -1451,7 +1646,14 @@ public:
             }
         }
 
-        // 5) 玩家 vs NPC 与 NPC vs NPC 真实 2D OBB 刚体碰撞求解
+        // 4b) 120 Hz 同世界 AI 参赛车真实动力学积分（直接执行外部 AI 策略控制，不回收）
+        for (auto& r : racers_) {
+            if (!r.active) continue;
+            if (r.hazard_timer > 0.0) r.hazard_timer = std::max(0.0, r.hazard_timer - dt);
+            r.step_physics(road, r.last_control, racer_spec_, asphalt_mu, grass_mu, dt, cur_tick, 5.5);
+        }
+
+        // 5) 玩家 vs NPC、玩家 vs AI 参赛车、AI 参赛车互相与车流、NPC vs NPC 真实 2D OBB 刚体碰撞求解
         resolve_collisions(
             road, player_ref, player_vel, pk, p_hw, p_hl, cur_tick,
             collisions, last_car_collision_tick,
@@ -1511,6 +1713,74 @@ public:
     }
 
     const std::vector<NpcAgent>& agents() const { return agents_; }
+    const std::vector<NpcAgent>& racers() const { return racers_; }
+
+    void clear_racers() { racers_.clear(); }
+
+    void set_racers(const GameRoad& road, const GameAiRacerSpawn* spawns, int count) {
+        racers_.clear();
+        racer_spec_ = spec_;
+        racer_spec_.max_drive_force = 7800.0;
+        racer_spec_.max_brake_force = 14800.0;
+        racer_spec_.aero_factor = 0.30;
+        if (!spawns || count <= 0) return;
+        const int n = std::min(count, kMaxAiRacers);
+        racers_.resize(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            auto& r = racers_[static_cast<std::size_t>(i)];
+            r = NpcAgent{};
+            r.is_racer = true;
+            r.active = spawns[i].active != 0;
+            r.collisions = 0;
+            r.last_collision_tick = -120;
+            r.last_control = {};
+            if (r.active) {
+                r.place_on_road(road, spawns[i].s, spawns[i].lateral, spawns[i].speed);
+            }
+        }
+    }
+
+    void set_racer_controls(const GameAiRacerControl* controls, int count) {
+        if (!controls || count <= 0) return;
+        const int n = std::min(count, static_cast<int>(racers_.size()));
+        for (int i = 0; i < n; ++i) {
+            auto& c = racers_[static_cast<std::size_t>(i)].last_control;
+            c.steering = std::clamp(controls[i].steering, -1.0, 1.0);
+            c.throttle = std::clamp(controls[i].throttle, 0.0, 1.0);
+            c.brake = std::clamp(controls[i].brake, 0.0, 1.0);
+        }
+    }
+
+    int get_racer_states(GameAiRacerState* out_states, int max_count) const {
+        if (!out_states || max_count <= 0) return 0;
+        const int n = std::min(max_count, static_cast<int>(racers_.size()));
+        for (int i = 0; i < n; ++i) {
+            const auto& r = racers_[static_cast<std::size_t>(i)];
+            auto& dst = out_states[i];
+            dst.active = r.active ? 1 : 0;
+            dst.braking = r.last_control.brake > 0.12 ? 1 : 0;
+            dst.on_asphalt = r.on_asphalt ? 1 : 0;
+            dst.collisions = r.collisions;
+            dst.x = r.x;
+            dst.y = r.y;
+            dst.z = r.z;
+            dst.heading = r.heading;
+            dst.pitch = r.pitch;
+            dst.roll = r.roll;
+            dst.speed = r.speed;
+            dst.accel = r.accel;
+            dst.lateral_accel = r.last_ay;
+            dst.yaw_rate = r.yaw_rate;
+            dst.sideslip = r.last_sideslip;
+            dst.steering = r.last_control.steering;
+            dst.throttle = r.last_control.throttle;
+            dst.brake = r.last_control.brake;
+            dst.s = r.road_s;
+            dst.lateral = r.road_lat;
+            dst.grade = r.road_grade;
+        }
+        return n;
+    }
 
 private:
     void avoid_closed_zones(const GameRoad&) {
@@ -1716,8 +1986,10 @@ private:
     }
 
     NpcVehicleSpec spec_{};
+    NpcVehicleSpec racer_spec_{};
     std::vector<double> lanes_;
     std::vector<NpcAgent> agents_;
+    std::vector<NpcAgent> racers_;
     std::vector<SensedCar> all_sensed_buf_;
     std::vector<SensedCar> others_buf_;
     std::vector<LaneReservation> reservations_buf_;

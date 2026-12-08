@@ -34,6 +34,7 @@ from simulation import FIXED_DT, Control, Simulation, interpolate
 from slalom_lesson import SLALOM_MODES, SlalomScores
 from sprint_routes import SPRINT_ROUTES
 from tracks import get_track
+from ue5_career import UE5_EVENT_BY_ID
 
 
 class Phase(Enum):
@@ -108,6 +109,8 @@ class Session:
         self.sector_chase, self.practice_sector = False, None
         self._challenge_original = None
         self._pending_score_stores = []
+        self._closed_last_s: float | None = None
+        self._closed_unwrapped_s: float = 0.0
         self.notice = ""
         self.race = RaceTracker(self.mode, scores=scores)
         self.reference_ghost = None
@@ -221,7 +224,8 @@ class Session:
 
     def start(self, seed=None, *, countdown=True, mode=None, track=None, settle_initial=False, career_event_id=None,
               challenge_spec=None, build=None, sector_chase=False, practice_sector=None, traffic_count=None,
-              traffic_span=None, asphalt_mu=1.0, wind=(0.0, 0.0, 0.0), traffic_scenario=0, traffic_intensity=0.0):
+              traffic_span=None, asphalt_mu=1.0, wind=(0.0, 0.0, 0.0), traffic_scenario=0, traffic_intensity=0.0,
+              start_s: float = 0.0):
         self.stop_clock()
         chosen_track = get_track(track) if track is not None else self.track
         chosen_mode = self.mode if mode is None else mode
@@ -272,10 +276,14 @@ class Session:
         self.career_event_id = (career_event_id if career_event_id is not None else self.career_event_id
                                 if chosen_mode == GameMode.CAREER else None)
         if chosen_mode == GameMode.CAREER:
-            if self.career_event_id not in EVENT_BY_ID:
+            event = UE5_EVENT_BY_ID.get(self.career_event_id) or EVENT_BY_ID.get(self.career_event_id)
+            if event is None:
                 raise ValueError('生涯赛事未指定')
-            event = EVENT_BY_ID[self.career_event_id]
             self.road_shape, seed = event.shape, event.seed
+            if start_s == 0.0 and hasattr(event, 'start_s'):
+                start_s = float(event.start_s)
+            if traffic_count is None and hasattr(event, 'traffic_count'):
+                traffic_count = int(event.traffic_count)
         if chosen_mode == GameMode.TIME_TRIAL and chosen_track.circuit is None:
             raise ValueError("Time trial requires a circuit")
         if (chosen_mode in (GameMode.CAREER, GameMode.DISTANCE_CHALLENGE, *BRAKING_MODES, *SLALOM_MODES, *OVERTAKE_ROUTES)
@@ -314,9 +322,14 @@ class Session:
                 asphalt_mu=asphalt_mu, wind=wind,
                 traffic_scenario=traffic_scenario, traffic_intensity=traffic_intensity,
             )
+            if hasattr(self.simulation, "start_s") and float(start_s) != 0.0:
+                self.simulation.start_s = float(start_s)
+                self.simulation.reset(self.seed)
             self.track = get_track(track)
         else:
             self.simulation.road_shape = self.road_shape
+            if hasattr(self.simulation, "start_s"):
+                self.simulation.start_s = float(start_s)
             self.simulation.traffic_count = traffic_count
             self.simulation.traffic_span = eff_traffic_span
             if self.physics_backend == "fast_cpp":
@@ -325,6 +338,8 @@ class Session:
                 self.simulation.traffic_scenario = int(traffic_scenario)
                 self.simulation.traffic_intensity = max(0.0, min(1.0, float(traffic_intensity)))
             self.simulation.reset(self.seed)
+        self._closed_last_s = None
+        self._closed_unwrapped_s = 0.0
         if settle_initial:
             settled = self.simulation.settle_initial(loading_ticks=60 if countdown else None)
             self._settling_initial = settled is None
@@ -346,8 +361,9 @@ class Session:
             self.prepare_coastal_ghost()
         self.highway = HighwayRun(challenge=self.mode == GameMode.DISTANCE_CHALLENGE)
         if self.mode == GameMode.CAREER:
+            ev = UE5_EVENT_BY_ID.get(self.career_event_id) or EVENT_BY_ID[self.career_event_id]
             self.highway.snapshot = replace(self.highway.snapshot, challenge=True,
-                target=EVENT_BY_ID[self.career_event_id].distance,
+                target=ev.distance,
                 career=CareerResult(self.career_event_id, self.highway_progress()))
         self.keyboard.direction = 1
         self.keyboard.input_config = self.driving_mode.input_config
@@ -416,10 +432,26 @@ class Session:
             if self.engineering.trace is not None:
                 self.engineering.trace.controller = type(controller).__module__+'.'+type(controller).__name__
 
-    def highway_progress(self, state=None):
+    def highway_progress(self, state=None, *, location=None):
         if state is None:
             state = self.simulation.snapshot()
-        distance, _ = self.simulation.road.locate(state.player)
+        distance, _ = self.simulation.road.locate(state.player) if location is None else location
+        if self.simulation.road.closed and self.simulation.road.curve is not None:
+            raw_s = float(distance)
+            road_len = float(self.simulation.road.length)
+            if self._closed_last_s is None:
+                self._closed_last_s = raw_s
+                self._closed_unwrapped_s = raw_s
+            else:
+                ds = raw_s - self._closed_last_s
+                if road_len > 1.0:
+                    if ds < -0.5 * road_len:
+                        ds += road_len
+                    elif ds > 0.5 * road_len:
+                        ds -= road_len
+                self._closed_unwrapped_s += ds
+                self._closed_last_s = raw_s
+            return self._closed_unwrapped_s
         return distance if self.simulation.road.curve else distance + state.origin_y
 
     def begin_driving(self):
@@ -498,10 +530,15 @@ class Session:
                 self.race.update(self.current, FIXED_DT)
             finish_context = None
             if self.simulation.track == "endless":
-                # 弯道门和五公里车道边界都按权威道路的局部标架判定。
+                # 弯道门和五公里车道边界都按权威道路的局部标架判定；闭合旗舰图须连续解卷避免跨零点误判。
                 road, player = self.simulation.road, self.current.player
-                location = road.locate(player)
-                progress = location[0] if road.curve else location[0]+self.current.origin_y
+                raw_sim = getattr(self.simulation, "_raw", None)
+                location = (
+                    (float(raw_sim.road_s), float(raw_sim.road_lateral))
+                    if raw_sim is not None
+                    else road.locate(player)
+                )
+                progress = self.highway_progress(self.current, location=location)
                 car = (road.lane_frame(player, location) if self.mode in SPRINT_ROUTES
                        or self.mode in (GameMode.CAREER, GameMode.DISTANCE_CHALLENGE) else player)
                 self.highway.update(

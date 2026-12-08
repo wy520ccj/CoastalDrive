@@ -11,6 +11,8 @@ class DrivingAudio:
         self.sounds = {name: base.loader.loadSfx(Filename.fromOsSpecific(
             str(directory / "driving" / f"{name}.wav"))) for name in self.names}
         self.levels = dict.fromkeys(self.names, 0.0)
+        self._last_vol = dict.fromkeys(self.names, -1.0)
+        self._last_rate = dict.fromkeys(self.names, -1.0)
         self.playing = False
         for sound in self.sounds.values():
             sound.setLoop(True)
@@ -38,16 +40,25 @@ class DrivingAudio:
             "tire": 0.17 * min(1, max(0, slip)) * min(1, max(0, (speed - 5) / 12))
                     if not offroad else 0,
         }
+        alpha = 1.0 - math.exp(-dt / 0.10)
+        roll_rate = 0.83 + 0.30 * roll
         for name, sound in self.sounds.items():
-            self.levels[name] += (targets[name] - self.levels[name]) * (
-                1 - math.exp(-dt / 0.10))
-            sound.setVolume(self.levels[name] * scale)
-            sound.setPlayRate(0.83 + 0.30 * roll if name != "wind" else 1.0)
+            self.levels[name] += (targets[name] - self.levels[name]) * alpha
+            vol = self.levels[name] * scale
+            if abs(vol - self._last_vol[name]) > 5e-4 or (vol == 0.0 and self._last_vol[name] != 0.0):
+                sound.setVolume(vol)
+                self._last_vol[name] = vol
+            rate = roll_rate if name != "wind" else 1.0
+            if abs(rate - self._last_rate[name]) > 1e-3:
+                sound.setPlayRate(rate)
+                self._last_rate[name] = rate
 
     def stop(self):
         for name, sound in self.sounds.items():
             if self.playing:
                 sound.stop()
-            sound.setVolume(0)
+            if self._last_vol[name] != 0.0:
+                sound.setVolume(0)
+                self._last_vol[name] = 0.0
             self.levels[name] = 0.0
         self.playing = False

@@ -7,6 +7,7 @@ from functools import lru_cache
 from career_courses import COURSES, CareerCourse
 from coastal_map import MapPoint, map_length, offset_point, point_at, project
 from driver_assist import GAME_INPUT, InputConfig, steering_limit
+from flagship_roads import FLAGSHIP_ROAD_BUILDERS, get_flagship_road
 from highway_curve import HighwayCurve
 from highway_map import HIGHWAY_LENGTH, lane_x
 from vehicle_config import CAR, VehicleConfig
@@ -20,12 +21,20 @@ HALF_LENGTH = 2.15
 class Road:
     def __init__(self, track, *, seed=0, shape="straight"):
         self.track = track
-        self.closed = track == "coastal"
-        self.endless = track == "endless"
-        self.length = map_length() if self.closed else HIGHWAY_LENGTH
-        self.lanes = (-2.15, 2.15) if self.closed else tuple(lane_x(i) for i in range(3))
-        self.curve = (CareerCourse(shape, seed) if shape in COURSES else
-                      HighwayCurve(seed, hills=shape == "hills")) if self.endless and shape != "straight" else None
+        flagship = get_flagship_road(shape) if shape in FLAGSHIP_ROAD_BUILDERS else None
+        if flagship is not None:
+            self.closed = True
+            self.endless = False
+            self.length = flagship.total_length
+            self.lanes = tuple(lane_x(i) for i in range(3)) if flagship.asphalt_half_width >= 5.5 else (-2.15, 2.15)
+            self.curve = flagship
+        else:
+            self.closed = track == "coastal"
+            self.endless = track == "endless"
+            self.length = map_length() if self.closed else HIGHWAY_LENGTH
+            self.lanes = (-2.15, 2.15) if self.closed else tuple(lane_x(i) for i in range(3))
+            self.curve = (CareerCourse(shape, seed) if shape in COURSES else
+                          HighwayCurve(seed, hills=shape == "hills")) if self.endless and shape != "straight" else None
         self.origin_y = 0.0
 
     def sample(self, distance, lane):
@@ -43,6 +52,8 @@ class Road:
     def locate(self, car):
         x, y = car.position[:2]
         if self.curve:
+            if len(car.position) >= 3 and self.closed:
+                return self.curve.project((x, y + self.origin_y, car.position[2]))
             return self.curve.project((x, y + self.origin_y))
         if not self.closed:
             return y, x

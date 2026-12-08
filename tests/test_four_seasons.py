@@ -20,8 +20,12 @@ from session import Session
 
 
 def test_four_seasons_registered_in_ue5_maps() -> None:
-    assert "four-seasons" in ue5_game_host.MAP_BY_ID
-    spec = ue5_game_host.MAP_BY_ID["four-seasons"]
+    assert "coastal-corridor" in ue5_game_host.MAP_BY_ID
+    assert "mountain-touge" in ue5_game_host.MAP_BY_ID
+    assert "metro-interchange" in ue5_game_host.MAP_BY_ID
+    assert len(ue5_game_host.UE5_MAPS) == 3
+    spec = ue5_game_host.resolve_map_spec("four-seasons")
+    assert spec.id == "coastal-corridor"
     assert spec.is_endless is True
     assert spec.road_shape == "hills"
     assert spec.seed == 53
@@ -97,7 +101,7 @@ def test_weather_packet_roundtrip_format() -> None:
 
 
 def test_four_seasons_fast_cpp_physics_and_dynamic_mu_zero_emergencies() -> None:
-    spec = ue5_game_host.MAP_BY_ID["four-seasons"]
+    spec = ue5_game_host.resolve_map_spec("four-seasons")
     session = Session(
         spec.seed,
         track=spec.track,
@@ -130,9 +134,62 @@ def test_four_seasons_fast_cpp_physics_and_dynamic_mu_zero_emergencies() -> None
         session.close()
 
 
+def test_thunder_distance_speed_of_sound_delay_and_near_far_variation() -> None:
+    """验证闪电物理距离与 343 m/s 声速延迟、近/中/远三档响度及并发队列（远雷不被近闪覆盖）。"""
+    director = DynamicWeatherDirector(seed=53)
+    director.set_chapter(3, instant=True)
+
+    # 1) 显式近距劈雷（120 m -> 约 0.35 s 延迟，高响度 tier=0）vs 远山闷雷（1400 m -> 约 4.08 s 延迟，低响度 tier=2）
+    director.trigger_lightning_now(azimuth_deg=-18.0, distance_m=1400.0)
+    # 0.5 秒后在远雷仍在传播途中追加一道近距劈雷，两道雷声都应依次触发不互相覆盖
+    for _ in range(10):
+        director.update(0.05, station_m=0.0, driving=True)
+    director.trigger_lightning_now(azimuth_deg=15.0, distance_m=120.0)
+
+    triggers: list[tuple[float, int, float, float]] = []
+    t = 0.0
+    for _ in range(120):
+        t += 0.05
+        snap = director.update(0.05, station_m=0.0, driving=True)
+        if snap.thunder_trigger:
+            triggers.append((t, snap.thunder_tier, snap.thunder_strength, snap.thunder_distance_m))
+
+    near_hits = [tr for tr in triggers if tr[1] == 0]
+    far_hits = [tr for tr in triggers if tr[1] == 2]
+    assert near_hits, f"expected near thunderclap trigger, got {triggers}"
+    assert far_hits, f"expected distant thunder trigger preserved in queue, got {triggers}"
+    assert near_hits[0][0] < 0.65, f"near thunder delay too long: {near_hits[0]}"
+    assert far_hits[0][0] > 3.0, f"far thunder delay too short: {far_hits[0]}"
+    assert near_hits[0][2] > far_hits[0][2] + 0.30, "near thunder must be significantly louder than far thunder"
+
+    # 2) 自动雷暴演进应自然出现忽近忽远的多档雷声，不会停留在单一距离
+    seen_tiers: set[int] = set()
+    for _ in range(600):
+        snap = director.update(0.1, station_m=0.0, driving=True)
+        if snap.thunder_trigger:
+            seen_tiers.add(snap.thunder_tier)
+    assert seen_tiers == {0, 1, 2}, f"expected near/mid/far thunder tiers, got {seen_tiers}"
+
+
 def test_weather_audio_assets_exist_and_non_empty() -> None:
     audio_dir = ROOT / "assets" / "game" / "audio" / "weather"
-    for fname in ("rain_loop.wav", "wind_loop.wav", "thunder_01.wav", "thunder_02.wav", "thunder_03.wav"):
+    expected = (
+        "rain_loop.wav",
+        "wind_loop.wav",
+        "thunder_01.wav",
+        "thunder_02.wav",
+        "thunder_03.wav",
+        "thunder_near_01.wav",
+        "thunder_near_02.wav",
+        "thunder_near_03.wav",
+        "thunder_mid_01.wav",
+        "thunder_mid_02.wav",
+        "thunder_mid_03.wav",
+        "thunder_far_01.wav",
+        "thunder_far_02.wav",
+        "thunder_far_03.wav",
+    )
+    for fname in expected:
         p = audio_dir / fname
         assert p.is_file(), f"missing weather wav: {p}"
         assert p.stat().st_size > 100_000
@@ -143,13 +200,13 @@ def test_ue5_game_host_four_seasons_commands(tmp_path: Path, monkeypatch) -> Non
     host = ue5_game_host.UE5GameHost(
         ue_port=0,
         sim_port=0,
-        map_id="four-seasons",
-        run_mode="endless",
+        map_id="mountain-touge",
+        run_mode="free_drive",
         disable_audio=True,
         physics_backend="fast_cpp",
     )
     try:
-        assert host.active_map.id == "four-seasons"
+        assert host.active_map.id == "mountain-touge"
         w0 = host._update_dynamic_weather(0.05)
         assert w0 is not None and w0.active is True
 
@@ -159,7 +216,17 @@ def test_ue5_game_host_four_seasons_commands(tmp_path: Path, monkeypatch) -> Non
         assert host._weather_snapshot.rain_intensity > 0.95
         assert host._weather_snapshot.lightning_seq >= 1
 
+        host._toast_text = ""
         host._apply_command(2, {"op": "cycle_weather"})
-        assert "天时切换" in host._toast_text
+        assert host._toast_text == ""
+        assert host._weather_director._target_phase == 4.0
+
+        host._apply_command(3, {"op": "set_weather_mode", "mode": "locked", "chapter": 6, "instant": True})
+        assert host._weather_snapshot.chapter_index == 6
+        assert host._weather_snapshot.night_factor > 0.95
+        assert host._weather_snapshot.locked is True
+
+        host._apply_command(4, {"op": "toggle_weather_lock"})
+        assert host._weather_snapshot.locked is False
     finally:
         host.close()

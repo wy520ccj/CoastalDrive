@@ -99,7 +99,9 @@ def test_music_format_headroom_and_distinct_licensed_sources():
     assert set(credits["scene_playlists"]) >= {"home", "garage", "ai_training", "briefing"}
     for tids in credits["scene_playlists"].values():
         assert len(tids) >= 3 and all(tid in track_ids for tid in tids)
-    assert len(credits["map_playlists"]) == 9
+    assert len(credits["map_playlists"]) >= 3
+    for flag_id in ("coastal-corridor", "mountain-touge", "metro-interchange"):
+        assert flag_id in credits["map_playlists"]
     for tids in credits["map_playlists"].values():
         assert len(tids) >= 3 and all(tid in track_ids for tid in tids)
 
@@ -125,7 +127,10 @@ def test_radio_switch_pause_resume_and_independent_volume():
     sound, _ = make_soundscape()
     for _ in range(12):
         sound.update(frame(0), phase("driving"), None, .1)
-    track = sound.music.tracks[0]
+    first_id = sound.music.radio_info()["track_id"]
+    first_idx = sound.music.track_index_by_id[first_id]
+    assert first_id in sound.music.station_defs[1]["tracks"]
+    track = sound.music.tracks[first_idx]
     track.time = 17.5
     sound.update(frame(0), phase("paused"), None, .1)
     assert not any(sound.music.playing)
@@ -135,13 +140,16 @@ def test_radio_switch_pause_resume_and_independent_volume():
         sound.update(frame(0), phase("driving"), None, .1)
     sound.music.select(2)
     sound.update(frame(0), phase("driving"), None, .1)
-    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
+    second_id = sound.music.radio_info()["track_id"]
+    second_idx = sound.music.track_index_by_id[second_id]
+    assert second_id in sound.music.station_defs[2]["tracks"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[second_idx]
     for _ in range(10):
         sound.update(frame(0), phase("driving"), None, .1)
-    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[second_idx]
     sound.set_volumes(100, 0, 60)
     sound.update(frame(0), phase("driving"), None, .1)
-    assert not sound.loops_playing and sound.music.playing[1]
+    assert not sound.loops_playing and sound.music.playing[second_idx]
     sound.music.select(0)
     for _ in range(10):
         sound.update(frame(0), phase("driving"), None, .1)
@@ -155,14 +163,19 @@ def test_home_bgm_radio_preview_pause_and_driving_use_separate_tracks():
     sound.music.select(2)
     for _ in range(10):
         sound.update(frame(0), phase("menu"), None, .1)
-    assert sum(sound.music.playing) == 1 and sound.music.playing[2]
-    assert sound.music.tracks[2].path.endswith("home-coast.wav")
+    home_id = sound.music.scene_info()["track_id"]
+    home_idx = sound.music.track_index_by_id[home_id]
+    assert home_id in sound.music.scene_playlists["home"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[home_idx]
     sound.update(frame(0), phase("paused"), None, .1)
     assert not any(sound.music.playing)
     sound.music.select(1)
     for _ in range(10):
         sound.update(frame(0), phase("paused"), None, .1, music_preview=True)
-    assert sum(sound.music.playing) == 1 and sound.music.playing[0]
+    preview_id = sound.music.radio_info()["track_id"]
+    preview_idx = sound.music.track_index_by_id[preview_id]
+    assert preview_id in sound.music.station_defs[1]["tracks"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[preview_idx]
     assert not sound.loops_playing
     sound.music.select(0)
     for _ in range(10):
@@ -170,12 +183,15 @@ def test_home_bgm_radio_preview_pause_and_driving_use_separate_tracks():
     assert not any(sound.music.playing)
     for _ in range(10):
         sound.update(frame(0), phase("menu"), None, .1)
-    assert sum(sound.music.playing) == 1 and sound.music.playing[2]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[home_idx]
     sound.music.select(2)
     for _ in range(10):
         sound.update(frame(0), phase("driving"), None, .1)
         assert sum(sound.music.playing) <= 1
-    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
+    drive_id = sound.music.radio_info()["track_id"]
+    drive_idx = sound.music.track_index_by_id[drive_id]
+    assert drive_id in sound.music.station_defs[2]["tracks"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[drive_idx]
     sound.close()
 
 
@@ -183,40 +199,45 @@ def test_scene_contexts_next_track_and_auto_scene_radio():
     from panda3d.core import AudioSound
 
     sound, _ = make_soundscape()
-    # 切换到车库场景应播放车库专属歌单首曲（Backbay Lounge）
+    # 切换到车库场景应播放车库专属歌单内曲目
     for _ in range(10):
         sound.update(frame(0), phase("menu"), None, .1, scene_context="garage")
     garage_info = sound.music.scene_info()
     assert garage_info["station_name"] == "海岸车库"
-    assert garage_info["track_id"] == "backbay-lounge"
-    garage_idx = sound.music.track_index_by_id["backbay-lounge"]
+    assert garage_info["track_id"] in sound.music.scene_playlists["garage"]
+    garage_idx = sound.music.track_index_by_id[garage_info["track_id"]]
     assert sum(sound.music.playing) == 1 and sound.music.playing[garage_idx]
 
-    # 切换到 AI 训练工坊应播放科技专注歌单首曲（Chill Wave）
+    # 切换到 AI 训练工坊应播放科技专注歌单内曲目
     for _ in range(12):
         sound.update(frame(0), phase("menu"), None, .1, scene_context="ai_training")
-    ai_idx = sound.music.track_index_by_id["chill-wave"]
+    ai_info = sound.music.scene_info()
+    assert ai_info["track_id"] in sound.music.scene_playlists["ai_training"]
+    ai_idx = sound.music.track_index_by_id[ai_info["track_id"]]
     assert sum(sound.music.playing) == 1 and sound.music.playing[ai_idx]
 
-    # 切到 疾速 FM（station 3）并按 B 切歌
+    # 切到 疾速 FM（station 3）并按 B 切歌：绝不立刻重复且自然播完无缝推进
     sound.music.select(3)
     for _ in range(12):
         sound.update(frame(0), phase("driving"), None, .1)
     first = sound.music.radio_info()
-    assert first["station_name"] == "疾速 FM" and first["track_id"] == "nonstop"
+    assert first["station_name"] == "疾速 FM"
+    assert first["track_id"] in sound.music.station_defs[3]["tracks"]
     nxt = sound.music.next_track(1, phase="driving")
-    assert nxt["track_id"] == "cool-rock" and nxt["track_index"] == 2
+    assert nxt["track_id"] != first["track_id"] and nxt["track_index"] == 2
+    assert nxt["track_id"] in sound.music.station_defs[3]["tracks"]
     for _ in range(12):
         sound.update(frame(0), phase("driving"), None, .1)
         assert sum(sound.music.playing) <= 1
-    cool_idx = sound.music.track_index_by_id["cool-rock"]
-    assert sound.music.playing[cool_idx]
+    nxt_idx = sound.music.track_index_by_id[nxt["track_id"]]
+    assert sound.music.playing[nxt_idx]
 
-    # 模拟自然播完自动连播下一首（Awake!）
-    sound.music.tracks[cool_idx].status = lambda: AudioSound.READY
+    # 模拟自然播完自动连播下一首（且不与前两首重复）
+    sound.music.tracks[nxt_idx].status = lambda: AudioSound.READY
     sound.update(frame(0), phase("driving"), None, .1)
     after_end = sound.music.radio_info()
-    assert after_end["track_id"] == "awake-megawall"
+    assert after_end["track_id"] in sound.music.station_defs[3]["tracks"]
+    assert after_end["track_id"] not in {first["track_id"], nxt["track_id"]}
 
     # 场景随行 FM（station 6）按赛道地图匹配歌单
     sound.music.select(6)
@@ -224,12 +245,36 @@ def test_scene_contexts_next_track_and_auto_scene_radio():
         sound.update(frame(0), phase("driving"), None, .1, map_id="expressway-amber")
     amber_info = sound.music.radio_info()
     assert amber_info["station_name"] == "场景随行 FM"
-    assert amber_info["track_id"] == "miami-nights"
+    assert amber_info["track_id"] in sound.music.map_playlists["expressway-amber"]
     for _ in range(12):
         sound.update(frame(0), phase("driving"), None, .1, map_id="ridge-club")
     ridge_info = sound.music.radio_info()
-    assert ridge_info["track_id"] == "porch-swing-days"
+    assert ridge_info["track_id"] in sound.music.map_playlists["ridge-club"]
     sound.close()
+
+
+def test_music_shuffle_bag_randomness_and_anti_repeat():
+    # 1) 多次独立实例起播同一电台应出现多首不同首曲（彻底告别每次总从第 1 首起播）
+    first_picks = set()
+    for _ in range(18):
+        s, _ = make_soundscape()
+        s.music.select(2)
+        first_picks.add(s.music.radio_info()["track_id"])
+        s.close()
+    assert len(first_picks) >= 4
+
+    # 2) 单轮洗牌袋不重复遍历全部曲目，跨轮重洗时首曲不与上一轮末曲重复
+    s, _ = make_soundscape()
+    s.music.select(2)
+    station_tracks = s.music.station_defs[2]["tracks"]
+    seen_round1 = [s.music.radio_info()["track_id"]]
+    for _ in range(len(station_tracks) - 1):
+        seen_round1.append(s.music.next_track(1, phase="driving")["track_id"])
+    assert set(seen_round1) == set(station_tracks)
+    assert len(seen_round1) == len(station_tracks)
+    first_round2 = s.music.next_track(1, phase="driving")["track_id"]
+    assert first_round2 != seen_round1[-1]
+    s.close()
 
 
 def test_collision_materials_choose_different_weight_and_attack_layers():
@@ -295,7 +340,10 @@ def test_radio_preloads_samples_and_never_overlaps_during_rapid_switches():
     sound.music.select(2)
     for _ in range(24):
         sound.update(frame(0), phase("driving"), None, 1/120)
-    assert sum(sound.music.playing) == 1 and sound.music.playing[1]
+    active_id = sound.music.radio_info()["track_id"]
+    active_idx = sound.music.track_index_by_id[active_id]
+    assert active_id in sound.music.station_defs[2]["tracks"]
+    assert sum(sound.music.playing) == 1 and sound.music.playing[active_idx]
     sound.close()
 
 

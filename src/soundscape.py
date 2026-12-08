@@ -89,7 +89,7 @@ class Soundscape:
         self.engine_audio.update(state.player, throttle, dt, engine_scale * duck, driving)
         self.driving_audio.update(state.player, dt, engine_scale * duck, driving)
         self.vehicle_fx.update(state, throttle, control, dt, engine_scale * duck, value == "driving")
-        self.weather_audio.update(weather, dt, scale, driving or value == "menu")
+        thunder_duck = self.weather_audio.update(weather, dt, scale, driving or value == "menu")
         self.ambient_audio.update(
             phase_value=value,
             speed=state.player.speed,
@@ -98,13 +98,14 @@ class Soundscape:
             scene_context=scene_context,
             map_id=map_id,
             dt=dt,
-            scale=scale * duck,
+            scale=scale * duck * thunder_duck,
         )
+        music_duck = (0.55 if duck < 0.96 else 1.0) * thunder_duck
         self.music.update(
             value,
             dt,
             master * self.music_volume,
-            0.55 if duck < 0.96 else 1.0,
+            music_duck,
             preview=music_preview,
             scene_context=scene_context,
             map_id=map_id,

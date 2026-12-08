@@ -42,8 +42,10 @@ def test_rule_takeover_holds_current_lane_when_road_is_clear():
     try:
         obs, _ = env.reset(seed=100)
         obs[0] = 0.5
-        obs[12] = 4.2 / 6.75
-        obs[15:23] = 0.0
+        obs[12] = 4.5 / 6.75
+        obs[15] = 6.75 / 7.0
+        obs[16:26] = 0.0
+        obs[27] = 1.0
         rule = RuleBaselinePolicy()
         for _ in range(20):
             action, _ = rule.predict(obs)

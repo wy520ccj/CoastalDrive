@@ -11,6 +11,33 @@ static constexpr int kMaxStaticObstacles = 64;
 static constexpr int kMaxSurfaceZones = 16;
 static constexpr int kMaxActorTriggers = 16;
 static constexpr int kMaxCrossingActors = 8;
+static constexpr int kMaxAiRacers = 6;
+static constexpr int kRlObsDim = 44;
+
+struct GameAiRacerSpawn {
+    double s;
+    double lateral;
+    double speed;
+    int active;
+};
+
+struct GameAiRacerControl {
+    double steering; // -1..+1 (向右为正)
+    double throttle; // 0..1
+    double brake;    // 0..1
+};
+
+struct GameAiRacerState {
+    int active;
+    int braking;
+    int on_asphalt;
+    int collisions;
+    double x, y, z;
+    double heading, pitch, roll;
+    double speed, accel, lateral_accel, yaw_rate, sideslip;
+    double steering, throttle, brake;
+    double s, lateral, grade;
+};
 
 struct GameStaticObstacle {
     double x, y;
@@ -229,24 +256,52 @@ FAST_GAME_API int fast_game_get_crossing_actors(
     fast_solver::GameCrossingState* out_states,
     int max_count);
 
-// 高性能批量步进与原生 48 维 RL 观测扩展（零既有 ABI 破坏）
+// 高性能批量步进与原生 44 维自适应路宽 RL 观测扩展（零既有 ABI 破坏）
 FAST_GAME_API int fast_game_step_batch(
     void* handle,
     const fast_solver::Command* commands,
     int count,
     fast_solver::GameSnapshot* out_snapshot,
-    float* out_obs48);
+    float* out_obs);
 
 FAST_GAME_API int fast_game_extract_obs(
     void* handle,
     const fast_solver::GameSnapshot* snapshot_or_null,
-    float* out_obs48);
+    float* out_obs);
 
 FAST_GAME_API int fast_game_reset_seed(
     void* handle,
     int road_seed,
     const fast_solver::GameWorldConfig* world_cfg,
     fast_solver::GameSnapshot* out_snapshot,
-    float* out_obs48);
+    float* out_obs);
+
+// 零 ABI 破坏扩展：逐点设置弯道超高（bank_deg）与局部沥青半宽（asphalt_half_widths）
+FAST_GAME_API int fast_game_set_road_profile(
+    void* handle,
+    const double* bank_deg,
+    const double* asphalt_half_widths,
+    int count);
+
+// 零 ABI 破坏扩展：同物理世界 AI 参赛车（1v1 宿敌 / 6 车锦标赛共享车流与真实车对车刚体碰撞）
+FAST_GAME_API int fast_game_set_ai_racers(
+    void* handle,
+    const fast_solver::GameAiRacerSpawn* spawns,
+    int count);
+
+FAST_GAME_API int fast_game_set_ai_racer_controls(
+    void* handle,
+    const fast_solver::GameAiRacerControl* controls,
+    int count);
+
+FAST_GAME_API int fast_game_get_ai_racers(
+    void* handle,
+    fast_solver::GameAiRacerState* out_states,
+    int max_count);
+
+FAST_GAME_API int fast_game_extract_racer_obs(
+    void* handle,
+    int racer_index,
+    float* out_obs);
 
 FAST_GAME_API void fast_game_destroy(void* handle);

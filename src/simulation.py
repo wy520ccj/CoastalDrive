@@ -89,7 +89,7 @@ class Snapshot:
     contact_epoch: int = field(default=0, compare=False)
     impacts: tuple = ()
     contacts: tuple = ()
-    solver_diagnostics: SolverDiagnostics = field(default_factory=SolverDiagnostics)
+    solver_diagnostics: SolverDiagnostics = SolverDiagnostics()
 
 
 class Simulation:

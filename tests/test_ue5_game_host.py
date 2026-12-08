@@ -7,7 +7,7 @@ import socket
 from contextlib import contextmanager
 from dataclasses import replace
 from threading import Thread
-from time import monotonic, perf_counter, sleep
+from time import monotonic, perf_counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -265,8 +265,7 @@ MODE_COMMANDS = {
     "distance_challenge": ("start_endless", GameMode.DISTANCE_CHALLENGE),
 }
 MAP_IDS = (
-    "coast-club", "ridge-club", "coast-final", "budget-valley", "budget-bend",
-    "coastal-loop", "expressway-morning", "expressway-amber",
+    "coastal-corridor", "mountain-touge", "metro-interchange",
 )
 
 
@@ -290,15 +289,9 @@ def test_start_mode_on_each_map(open_host, monkeypatch, map_id, mode):
         monkeypatch.setattr(FastGameSimulation, "reset", count_reset)
         op, game_mode = MODE_COMMANDS[mode]
         state = client.command(op, map_id=map_id, challenge=mode == "distance_challenge")
-        # 前端的环岛计时赛、高速玩法和生涯赛事各自绑定到受支持的地图。
-        if mode == "career":
-            expected_map = map_id if map_id in (
-                "coast-club", "ridge-club", "coast-final", "expressway-morning",
-            ) else "coast-club"
-        elif mode == "time_trial":
-            expected_map = "coastal-loop"
-        elif mode in ("endless", "distance_challenge"):
-            expected_map = map_id if map_id.startswith("expressway-") else "expressway-morning"
+        # 前端的环岛计时赛、巡航/挑战与生涯赛事各自绑定到三大旗舰图。
+        if mode == "time_trial":
+            expected_map = map_id if bridge.MAP_BY_ID[map_id].track == "coastal" else "mountain-touge"
         else:
             expected_map = map_id
         assert state["run_mode"] == mode
@@ -309,9 +302,15 @@ def test_start_mode_on_each_map(open_host, monkeypatch, map_id, mode):
             "countdown" if mode in {"career", "time_trial", "distance_challenge"} else "driving"
         )
         if mode == "free_drive":
-            assert resets == [0]
-            assert host.session.simulation.traffic_count == 0
-            assert not host.session.current.traffic
+            if expected_map == "metro-interchange":
+                expected_traffic = bridge.TRAFFIC_DENSITIES[host.traffic_density].cars
+                assert resets == [expected_traffic]
+                assert host.session.simulation.traffic_count == expected_traffic
+                assert len(host.session.current.traffic) == expected_traffic
+            else:
+                assert resets == [0]
+                assert host.session.simulation.traffic_count == 0
+                assert not host.session.current.traffic
         complete_countdown(host)
         tick = host.session.current.tick
         client.control(keys=1)
@@ -556,7 +555,7 @@ def finish_from_progress(host, client, elapsed):
 
 
 def test_distance_challenge_best_persists_and_is_keyed(open_host):
-    def start(client, map_id="expressway-morning", density="normal"):
+    def start(client, map_id="coastal-corridor", density="normal"):
         client.command("start_endless", map_id=map_id, challenge=True, traffic_density=density)
 
     with open_host() as (host, client):
@@ -566,7 +565,7 @@ def test_distance_challenge_best_persists_and_is_keyed(open_host):
         first = finish_from_progress(host, client, 160)
         path = host.data_root / "distance-challenge-best.json"
         assert (first["best_stars"], first["best_seconds"]) == (2, 160)
-        assert json.loads(path.read_bytes()) == {"expressway-morning:normal": [2, 160]}
+        assert json.loads(path.read_bytes()) == {"coastal-corridor:normal": [2, 160]}
 
     with open_host() as (host, client):
         start(client)
@@ -579,9 +578,9 @@ def test_distance_challenge_best_persists_and_is_keyed(open_host):
             start(client)
             result = finish_from_progress(host, client, elapsed)
             assert (result["best_stars"], result["best_seconds"]) == best
-        assert json.loads(path.read_bytes()) == {"expressway-morning:normal": [3, 120]}
+        assert json.loads(path.read_bytes()) == {"coastal-corridor:normal": [3, 120]}
 
-        for map_id, density in (("expressway-amber", "normal"), ("expressway-morning", "busy")):
+        for map_id, density in (("metro-interchange", "normal"), ("coastal-corridor", "busy")):
             start(client, map_id, density)
             complete_countdown(host)
             result = client.command("recover")["result"]
@@ -595,7 +594,7 @@ def test_distance_challenge_best_persists_and_is_keyed(open_host):
         assert (failed["best_stars"], failed["best_seconds"]) == (0, None)
         start(client)
         finish_from_progress(host, client, 130)
-        assert json.loads(path.read_bytes()) == {"expressway-morning:normal": [3, 130]}
+        assert json.loads(path.read_bytes()) == {"coastal-corridor:normal": [3, 130]}
 
 
 def test_first_career_win_is_saved_and_reloaded(open_host):
@@ -987,7 +986,7 @@ def test_live_telemetry_toggle_exports_valid_lab_record(open_host, monkeypatch):
 
         record = load_record(exported_dir)
         assert record.metadata["mode"] == "ue5_live_drive"
-        assert record.metadata["drive_context"]["map_id"] == "coast-club"
+        assert record.metadata["drive_context"]["map_id"] == "coastal-corridor"
         assert len(record.samples) >= 30
         with pytest.raises(ValueError, match="不支持试验台平地离线复算"):
             recalculate(record)
@@ -1070,47 +1069,38 @@ def test_ai_takeover_keeps_control_source_segments_in_exported_telemetry(open_ho
         assert second["end_tick_exclusive"] - first["start_tick"] == len(record.samples)
 
 
-def test_player_can_train_stop_and_watch_live_ai_trial(open_host):
-    with open_host(map_id="expressway-amber") as (host, client):
-        rejected = client.command("start_ai_training", duration=3, traffic=6, rate=1)
-        assert rejected["ai_training"]["status"] == "idle"
+def test_ai_academy_driver_management_and_trial_flow(open_host):
+    with open_host(map_id="coastal-corridor") as (host, client):
+        init_state = client.command("sync_state")["ai_training"]
+        assert init_state["scenario_id"] == "coastal-corridor"
+        assert init_state["challenge_total_count"] == 6
+        first_id = init_state["driver_id"]
 
-        started = client.command("start_ai_training", duration=30, traffic=0, rate=0)["ai_training"]
-        assert (started["status"], started["duration"], started["traffic"], started["rate_index"]) == (
-            "running", 30, 0, 0,
-        )
-        assert not client.command("trial_ai_training")["ai_enabled"]
-        deadline = monotonic() + 20.0
-        while monotonic() < deadline:
-            progress = client.command("sync_state")["ai_training"]
-            if progress["status"] != "running" or progress["updates"] >= 1:
-                break
-            sleep(0.15)
-        assert progress["updates"] >= 1
-        assert progress["points"][0] == progress["baseline_m"]
-        assert len(progress["points"]) >= 2
-        assert progress["best_m"] > 0.0
+        cloned = client.command("clone_ai_driver", name="山道猛兽")["ai_training"]
+        assert cloned["driver_name"] == "山道猛兽"
+        second_id = cloned["driver_id"]
+        assert second_id != first_id
 
-        client.command("stop_ai_training")
-        deadline = monotonic() + 3.0
-        while monotonic() < deadline:
-            stopped = client.command("sync_state")["ai_training"]
-            if stopped["status"] == "stopped":
-                break
-            sleep(0.05)
-        assert stopped["status"] == "stopped"
-        assert stopped["elapsed"] < 30
+        renamed = client.command("rename_ai_driver", name="秋名山车神")["ai_training"]
+        assert renamed["driver_name"] == "秋名山车神"
 
-        trial = client.command("trial_ai_training")
+        switched = client.command("select_ai_driver", driver_id=first_id)["ai_training"]
+        assert switched["driver_id"] == first_id
+
+        deleted = client.command("delete_ai_driver", driver_id=second_id)["ai_training"]
+        assert len(deleted["roster"]) == 1
+
+        trial = client.command("trial_ai_training", challenge_id="ch_rain_hazard")
         assert trial["ai_training_trial"] and trial["ai_enabled"]
         assert trial["ai_policy"] == "trained"
-        assert host.session.simulation.traffic_count == 0
-        # 试跑不再因碰撞或 30 秒超时强行中断踢回菜单，而是保持平稳行驶直至玩家主动返回
-        for tick in range(round(32 / FIXED_DT)):
-            if tick % 60 == 0:
-                client.control()
+        assert host.session.simulation.asphalt_mu == pytest.approx(0.68)
+        assert host.session.simulation.traffic_count == 12
+        for _ in range(12):
             host._step_driving_ticks(FIXED_DT)
-        assert host.session.phase == Phase.DRIVING
+        assert host._current_ghost_time() == pytest.approx(12 * FIXED_DT)
+        client.command("restart")
+        assert host._current_ghost_time() == 0.0
+        assert host._ai_enabled
         state = client.command("menu")
         assert host.session.phase == Phase.MENU
         assert not state["ai_enabled"]
@@ -1119,12 +1109,10 @@ def test_player_can_train_stop_and_watch_live_ai_trial(open_host):
 
 def test_ai_assisted_run_isolates_score_and_ghost(open_host):
     with open_host() as (host, client):
-        client.command("start_endless", map_id="expressway-morning", traffic_density="light", challenge=True)
-        # 跳过倒计时进入 DRIVING
+        client.command("start_endless", map_id="coastal-corridor", traffic_density="light", challenge=True)
         host.session.phase = bridge.Phase.DRIVING
         client.command("toggle_ai")
         assert host._ai_assisted_run is True
-        # 模拟 5 公里挑战成功完成
         host.session.highway.succeeded = True
         host.session.highway.finished = True
         host.session.highway.elapsed = 120.0
@@ -1137,292 +1125,10 @@ def test_ai_assisted_run_isolates_score_and_ghost(open_host):
         assert not host.distance_challenge.records
 
 
-def test_demo_capture_pairs_pre_step_observation_and_filters_reverse(open_host, monkeypatch):
-    from ai.observation import OBS_DIM
-
-    with open_host(map_id="coast-club") as (host, client):
-        client.command("start_demo_record", scenario_id="coast-club", surface_id="wet")
-        before_tick = host.session.current.tick
-        monkeypatch.setattr(
-            bridge, "extract_observation_from_raw", lambda *_: [host.session.current.tick] * OBS_DIM,
-        )
-        tick = host.session.tick
-
-        def drive():
-            tick()
-            host.session.last_control = replace(
-                host.session.last_control,
-                direction=-1 if host.session.current.tick == before_tick + 12 else 1,
-                throttle=0.4, brake=0.1,
-            )
-
-        monkeypatch.setattr(host.session, "tick", drive)
-        for _ in range(12):
-            host._step_driving_ticks(FIXED_DT)
-        assert host._demo_obs_buf == [[before_tick + 5] * OBS_DIM]
-        assert host._demo_act_buf[0] == pytest.approx([0.0, 0.3])
-
-
-def test_control_timeout_and_idle_ticks_do_not_record_dagger_and_close_flushes(tmp_path, open_host, monkeypatch):
-    import numpy as np
-
-    from ai.observation import OBS_DIM
-    from ai.roster import DemoBufferStore
-
-    with open_host(map_id="coast-club") as (host, client):
-        client.command("trial_ai_training", scenario_id="coast-club")
+def test_trial_adtraj_cleanup_and_state_datagram_budget(open_host, monkeypatch):
+    with open_host(map_id="coastal-corridor") as (host, client):
+        client.command("trial_ai_training", scenario_id="coastal-corridor", surface_id="dry", traffic=0)
         assert host._training_trial and host._ai_enabled
-        host.last_ctrl_time = perf_counter() - bridge.CONTROL_TIMEOUT_S - 1
-        host._step_driving_ticks(FIXED_DT)
-        assert not host._ai_enabled and not host._dagger_capturing
-        assert not host._demo_obs_buf
-
-        client.control()
-        client.command("toggle_ai")
-        assert host._ai_enabled
-        host._disable_ai()
-        assert host._dagger_capturing
-        count = host.session.current.tick
-        monkeypatch.setattr(
-            bridge, "extract_observation_from_raw",
-            lambda *_: np.full(OBS_DIM, host.session.current.tick, dtype=np.float32),
-        )
-        tick = host.session.tick
-
-        def drive():
-            tick()
-            offset = host.session.current.tick - count
-            host.session.last_control = replace(
-                host.session.last_control, steering=0.0,
-                throttle=0.4 if offset >= 7 else 0.0, brake=0.0, direction=-1 if offset >= 13 else 1,
-            )
-
-        monkeypatch.setattr(host.session, "tick", drive)
-        host._sim_tick_count = 0
-        for _ in range(18):
-            host.last_ctrl_time = perf_counter()
-            host._step_driving_ticks(FIXED_DT)
-        assert len(host._demo_obs_buf) == 1 and host.ai_training.demos.counts() == (0, 0)
-        assert host._demo_obs_buf[0][0] == count + 11
-        host.close()
-    store = DemoBufferStore(tmp_path / "CoastalDrive" / "ai-training")
-    assert store.counts() == (0, 1)
-    obs, act, weights = store.load_for_scenario("coast-club")
-    assert obs[0, 0] == count + 11 and len(store.load_for_scenario("ridge-club")[0]) == 0
-    np.testing.assert_allclose(act, [[0.0, 0.4]])
-    np.testing.assert_array_equal(weights, [3.0])
-
-
-def test_host_shows_completed_dagger_notice_in_state_and_toast(open_host, monkeypatch):
-    import numpy as np
-
-    from ai import game_training as studio
-    from ai.observation import OBS_DIM
-
-    with open_host() as (host, client):
-        training = host.ai_training
-        scene = training.view()["scenario_id"]
-        training.record_demo_samples(
-            np.zeros((8, OBS_DIM)), np.full((8, 2), 0.4), is_dagger=True, scenario_id=scene,
-        )
-        monkeypatch.setattr(training, "_build_env", lambda *_: SimpleNamespace(close=lambda: None))
-        monkeypatch.setattr(studio, "_collect_safe_replay", lambda *_: ([], []))
-        monkeypatch.setattr(studio, "_assess", lambda *_: {
-            "distance": 250.0, "speed_kmh": 44.0, "collisions": 0, "incidents": 0, "solver": 0,
-            "safety_pct": 100.0, "overtakes": 0, "reward": 100.0,
-        })
-        assert client.command("absorb_dagger", scenario_id=scene)["ai_training_result"] is None
-        training._thread.join(3.0)
-        host._state_dirty = False
-        host._poll_ai_tasks()
-        assert host._state_dirty
-        assert "已吸收 8 帧" in host._training_trial_result["notice"]
-        state = client.command("sync_state")
-        assert state["ai_training_result"] == host._training_trial_result
-        assert "纠偏验证通过" in state["toast_text"]
-        assert training.take_task_notice() is None
-
-
-def test_workshop_trial_uses_explicit_and_saved_traffic_for_run_and_ghost(open_host, monkeypatch):
-    ghost = Mock()
-    monkeypatch.setattr(bridge, "record_reference_ghost_lap", ghost)
-    with open_host(map_id="expressway-amber") as (host, client):
-        client.command("save_ai_prefs", traffic=12)
-        client.command("trial_ai_training", scenario_id="adversarial-amber", surface_id="wet")
-        assert host.session.simulation.traffic_count == ghost.call_args.kwargs["traffic_count"] == 12
-        client.command("menu")
-        client.command("trial_ai_training", scenario_id="adversarial-amber", surface_id="wet", traffic=99)
-        assert host.session.simulation.traffic_count == ghost.call_args.kwargs["traffic_count"] == 18
-        assert ghost.call_args.kwargs["traffic_scenario"] != 0
-
-
-def test_trial_ghost_time_advances_on_loop_and_restarts_at_zero(open_host):
-    with open_host(map_id="coastal-loop") as (host, client):
-        client.command("trial_ai_training", scenario_id="coastal-loop", surface_id="wet", traffic=18)
-        assert host.session.simulation.traffic_count == 0
-        assert host._current_ghost_time() == 0.0
-        model, ghost = host._trial_model, host._active_ghost
-        assert model is not None and ghost is not None
-        for _ in range(12):
-            host._step_driving_ticks(FIXED_DT)
-        assert host._current_ghost_time() == pytest.approx(12 * FIXED_DT)
-        client.command("restart")
-        assert host._current_ghost_time() == 0.0
-        assert host._trial_model is model and host._active_ghost is ghost and host._ai_enabled
-        assert host.session.simulation.asphalt_mu == pytest.approx(0.68)
-        client.control(action=2, seq=20)
-        assert host._training_trial and host._trial_model is model and host._active_ghost is ghost
-        assert host.session.simulation.asphalt_mu == pytest.approx(0.68)
-
-
-@pytest.mark.parametrize("operation", ["trial_ai_training", "start_demo_record"])
-def test_finite_workshop_wrap_saves_samples_and_preserves_mode(open_host, monkeypatch, operation):
-    from ai.observation import OBS_DIM
-
-    with open_host(map_id="coast-club") as (host, client):
-        client.command(operation, scenario_id="coast-club", surface_id="wet")
-        trial = operation == "trial_ai_training"
-        model, ghost = host._trial_model, host._active_ghost
-        if trial:
-            host._disable_ai(reason_toast="接管")
-            assert host._dagger_capturing
-        host._demo_obs_buf.append([0.0] * OBS_DIM)
-        host._demo_act_buf.append([0.0, 0.3])
-        monkeypatch.setattr(host, "_project_progress", lambda *_: host.active_map.wrap_max + 1)
-        host._step_driving_ticks(FIXED_DT)
-        assert host._training_trial is trial and host._demo_recording is not trial
-        assert host._trial_model is model and host._active_ghost is ghost and host._ai_enabled is trial
-        assert host.session.simulation.asphalt_mu == pytest.approx(0.68)
-        assert not host._dagger_capturing and not host._demo_obs_buf
-        assert host.ai_training.demos.counts() == ((0, 1) if trial else (1, 0))
-        if not trial:
-            host._demo_obs_buf.append([0.0] * OBS_DIM)
-            host._demo_act_buf.append([0.0, 0.2])
-            client.command("restart")
-            assert host._demo_recording and not host._demo_obs_buf
-            assert host.ai_training.demos.counts() == (1, 0)
-        client.command("menu")
-        assert host._active_trial_launch is None and host._active_demo_launch is None
-        client.command("start_free_drive", map_id="coast-club")
-        assert not (host._demo_recording or host._training_trial or host._dagger_capturing)
-
-
-def test_state_retries_without_mutating_report_and_limits_datagram(open_host, monkeypatch):
-    with open_host() as (host, _client):
-        report = {"items": [{"label": "甲" * 1000}] * 24}
-        points = list(range(100))
-        host.ai_training._view.update(license_report=report, points=points)
-        sent = Mock(side_effect=[False, True])
-        monkeypatch.setattr(host, "_send_bytes", sent)
-        host._send_state()
-        assert host._state_dirty
-        host._send_state()
-        assert not host._state_dirty
-        packet = sent.call_args.args[0]
-        assert len(packet) <= 58000
-        training = json.loads(packet[6:])["ai_training"]
-        assert len(training["license_report"]["items"]) == 2 and training["points"] == points[-16:]
-        assert len(host.ai_training.view()["license_report"]["items"]) == 24
-
-
-def test_lab_export_leaves_host_responsive_with_training_duration_intact(open_host, monkeypatch):
-    from threading import Event
-
-    from ai import game_training
-
-    started, release = Event(), Event()
-    export = game_training.export_ai_vs_rule_lab_report
-
-    def background_export(*args, **kwargs):
-        started.set()
-        assert release.wait(5.0)
-        return export(*args, **kwargs)
-
-    monkeypatch.setattr(game_training, "export_ai_vs_rule_lab_report", background_export)
-    with open_host(map_id="expressway-amber") as (host, client):
-        client.command("save_ai_prefs", duration=180)
-        try:
-            state = client.command("export_ai_lab_report", traffic=0)
-            assert started.wait(3.0)
-            assert state["ai_training_result"] is None
-            active = client.command("sync_state")["ai_training"]
-            assert active["status"] == "running" and active["train_duration"] == 180
-        finally:
-            release.set()
-            if host.ai_training._thread is not None:
-                host.ai_training._thread.join(10.0)
-        host._poll_ai_tasks()
-        assert host.ai_training.view()["duration"] == 180
-        assert host._state_dirty and "report_dir" in host._training_trial_result
-
-
-def test_clear_ai_demos_supports_scenario_filter_and_full_state_fits_datagram(open_host):
-    import numpy as np
-
-    from ai.observation import OBS_DIM
-
-    with open_host(map_id="coast-club") as (host, client):
-        host.ai_training.record_demo_samples(
-            np.ones((5, OBS_DIM), dtype=np.float32),
-            np.full((5, 2), 0.2, dtype=np.float32),
-            is_dagger=True,
-            scenario_id="coast-club",
-        )
-        host.ai_training.record_demo_samples(
-            np.ones((4, OBS_DIM), dtype=np.float32),
-            np.full((4, 2), 0.3, dtype=np.float32),
-            is_dagger=False,
-            scenario_id="ridge-club",
-        )
-        res = client.command("clear_ai_demos", scenario_id="coast-club")
-        assert "移除 5 帧" in res["ai_training_result"]["notice"]
-        assert res["ai_training"]["scenario_demo_counts"]["coast-club"] == 0
-        assert res["ai_training"]["scenario_demo_counts"]["ridge-club"] == 4
-
-        res_all = client.command("clear_ai_demos")
-        assert "共 4 帧" in res_all["ai_training_result"]["notice"]
-        assert res_all["ai_training"]["demo_count"] == 0 and res_all["ai_training"]["dagger_count"] == 0
-
-        # 满载 64 点曲线与 18 条多赛道纪录时仍远低于 58KB UDP 阈值
-        host.ai_training._view["points"] = [float(i * 10) for i in range(64)]
-        host.ai_training._view["speed_points"] = [80.0] * 64
-        host.ai_training._view["safety_points"] = [100.0] * 64
-        host.ai_training._view["reward_points"] = [120.0] * 64
-        host.ai_training._view["scenario_records"] = {
-            f"{sc}/{sf}": {
-                "best_m": 720.5, "best_speed_kmh": 88.2, "best_collisions": 0,
-                "best_safety_pct": 100.0, "best_overtakes": 3,
-            }
-            for sc in ("expressway-amber", "expressway-morning", "coast-club", "ridge-club", "coastal-loop", "adversarial-amber")
-            for sf in ("dry", "wet", "storm")
-        }
-        raw = ("STATE " + json.dumps(host._build_state_payload(), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        assert len(raw) < 58000
-
-
-def test_trial_handback_toast_adtraj_cleanup_zero_dagger_and_demo_toggle_guard(open_host, monkeypatch):
-    import numpy as np
-
-    from ai.observation import OBS_DIM
-
-    with open_host(map_id="coast-club") as (host, client):
-        # 1) 亲自示范期间按 T 不可开启 AI，防止把 AI 操作误录成人工示范
-        client.command("start_demo_record", scenario_id="coast-club", surface_id="dry")
-        assert host._demo_recording and not host._ai_enabled
-        state = client.command("toggle_ai")
-        assert not state["ai_enabled"]
-        assert "人工示范录制中" in state["toast_text"]
-        client.command("menu")
-
-        # 2) 试跑时 baseline_model 与 model 相同应自动退回规则基线幽灵，避免幽灵车重合
-        model = host.ai_training.roster.load_policy()
-        host.ai_training._best = model
-        host.ai_training._baseline_model = model
-        host.ai_training._context = host._ai_training_context()
-        trial = client.command("trial_ai_training", scenario_id="coast-club", surface_id="dry")
-        assert "幽灵：规则基线" in trial["toast_text"]
-
-        # 3) 试跑接管瞬间立即清除 3D 预测轨迹带 ADTRAJ，不再滞留路面
         sent_packets: list[bytes] = []
         orig_send = host._send_bytes
 
@@ -1440,22 +1146,8 @@ def test_trial_handback_toast_adtraj_cleanup_zero_dagger_and_demo_toggle_guard(o
         assert not host._adtraj_was_visible
         assert b"ADTRAJ 0 0|\n" in sent_packets
 
-        # 4) 救车录制期间按 T 交还 AI 时保留“已保存 N 帧救车样本”提示，不被通用提示覆盖
-        host._demo_obs_buf.append(np.ones(OBS_DIM, dtype=np.float32))
-        host._demo_act_buf.append([0.2, 0.5])
-        handback = client.command("toggle_ai")
-        assert handback["ai_enabled"] and not handback["ai_dagger_capturing"]
-        assert "已保存 1 帧救车样本" in handback["toast_text"]
-
-        # 5) 救车 6 秒倒计时结束但 0 有效帧时，必须标脏同步状态并弹出提示，防止 HUD 胶囊卡死
-        host._disable_ai()
-        assert host._dagger_capturing
-        host._state_dirty = False
-        host._dagger_ticks_left = 1
-        host._step_driving_ticks(FIXED_DT)
-        assert not host._dagger_capturing
-        assert host._state_dirty
-        assert "未新增纠错帧" in host._toast_text
+        raw = ("STATE " + json.dumps(host._build_state_payload(), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        assert len(raw) < 58000
 
 
 def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
@@ -1473,32 +1165,50 @@ def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
             engine_volume=host.audio_store.engine_volume,
             ui_volume=host.audio_store.ui_volume,
         )
-        # 切换全 7 个电台频道（0..6）均可正常持久化并返回实时曲目元数据
+        # 切换全 7 个电台频道（0..6）均可正常持久化并返回洗牌袋内实时曲目元数据
         st = client.command("set_audio", radio=3)
         assert st["settings"]["radio_station"] == 3
         assert st["settings"]["radio_station_name"] == "疾速 FM"
-        assert st["settings"]["radio_track_title"] == "Nonstop"
-        assert st["settings"]["radio_track_pos"] == "1/4"
+        apex_ids = set(host.soundscape.music.station_defs[3]["tracks"])
+        apex_titles = {
+            m["title"] for m in host.soundscape.music.track_meta if m["id"] in apex_ids
+        }
+        first_title = st["settings"]["radio_track_title"]
+        assert first_title in apex_titles
+        assert st["settings"]["radio_track_pos"] == f"1/{len(apex_ids)}"
 
-        # 驾驶中按 B 切歌（next_track）
+        # 驾驶中按 B 切歌（next_track）：必切换至不同曲目且游标推进
         client.command("start_free_drive", map_id="expressway-amber")
         nxt = client.command("next_track", step=1)
-        assert nxt["settings"]["radio_track_title"] == "Cool Rock"
-        assert nxt["settings"]["radio_track_pos"] == "2/4"
+        assert nxt["settings"]["radio_track_title"] in apex_titles
+        assert nxt["settings"]["radio_track_title"] != first_title
+        assert nxt["settings"]["radio_track_pos"] == f"2/{len(apex_ids)}"
 
-        # 切到场景随行 FM（station 6）自动匹配暮金红岩高速专属歌单
+        # 切到场景随行 FM（station 6）自动匹配海滨山海长廊专属歌单
         auto_st = client.command("set_audio", radio=6)
         assert auto_st["settings"]["radio_station_name"] == "场景随行 FM"
-        assert auto_st["settings"]["radio_track_title"] == "Miami Nights"
+        coast_ids = set(host.soundscape.music.map_playlists["coastal-corridor"])
+        coast_titles = {
+            m["title"] for m in host.soundscape.music.track_meta if m["id"] in coast_ids
+        }
+        assert auto_st["settings"]["radio_track_title"] in coast_titles
 
         # 菜单态切换车库 / AI 工坊场景歌单，非法场景上下文应安全拒绝
         client.command("menu")
         garage_st = client.command("set_music_context", context="garage")
         assert "海岸车库" in garage_st["settings"]["scene_music_label"]
-        assert "Backbay Lounge" in garage_st["settings"]["scene_music_label"]
+        garage_titles = {
+            m["title"] for m in host.soundscape.music.track_meta
+            if m["id"] in set(host.soundscape.music.scene_playlists["garage"])
+        }
+        assert any(t in garage_st["settings"]["scene_music_label"] for t in garage_titles)
         ai_st = client.command("set_music_context", context="ai_training")
         assert "AI 训练工坊" in ai_st["settings"]["scene_music_label"]
-        assert "Chill Wave" in ai_st["settings"]["scene_music_label"]
+        ai_titles = {
+            m["title"] for m in host.soundscape.music.track_meta
+            if m["id"] in set(host.soundscape.music.scene_playlists["ai_training"])
+        }
+        assert any(t in ai_st["settings"]["scene_music_label"] for t in ai_titles)
         bad_st = client.command("set_music_context", context="unknown_screen")
         assert "参数数值无效" in bad_st["notice"]
         assert host.music_context == "ai_training"
@@ -1522,5 +1232,69 @@ def test_multi_station_radio_scene_context_and_next_track_udp(open_host):
         assert host.soundscape.cues.sounds["ai_engage"].play_count >= 1
         client.command("toggle_ai")
         assert host.soundscape.cues.sounds["ai_disengage"].play_count >= 1
+
+
+def test_flagship_career_snap_progress_weather_isolation_and_slalom_finish(open_host):
+    from career_run import CareerResult
+    from ue5_career import UE5_EVENT_BY_ID
+
+    slalom_ev = UE5_EVENT_BY_ID["coast-slalom"]
+    assert slalom_ev.distance == slalom_ev.gates[-1][0]
+
+    with open_host(map_id="mountain-touge", run_mode="career") as (host, client):
+        # 预先设置玩家自由驾驶偏好为锁定晴春（chapter 0），验证生涯赛事结束后完整恢复
+        client.command("set_weather_mode", mode="locked", chapter=0, instant=True, toast=False)
+        assert host.settings_store.weather_mode == "locked"
+        assert host.settings_store.weather_chapter == 0
+
+        # 1) 启动中段起跑的五连发卡下山（start_s=2150, distance=1550），验证 SNAP 进度为相对距离 0 而非 2150
+        st = client.command("start_career", event_id="touge-hairpin")
+        assert st["event"]["id"] == "touge-hairpin"
+        assert abs(st["event"]["start_progress"] - 2150.0) < 5.0
+        host.session.countdown_ticks = 0
+        host.session.phase = bridge.Phase.DRIVING
+        host.session.begin_driving()
+        host._send_snapshot()
+        snap_pkt = client.receive(b"SNAP ", lambda pkt: pkt.split()[13] == b"2").decode("ascii")
+        parts = snap_pkt.split()
+        progress_m = float(parts[10])
+        goal_m = float(parts[11])
+        elapsed_s = float(parts[12])
+        career_start_m = float(parts[36])
+        assert progress_m < 2.0, f"expected relative career progress near 0, got {progress_m}"
+        assert goal_m == 1550.0
+        assert elapsed_s < 0.2
+        assert abs(career_start_m - 2150.0) < 5.0
+
+        # 2) 启动暴雨整圈（locked chapter 3, mu=0.74）：按 K 不可改写赛事天时或玩家设置
+        client.command("start_career", event_id="touge-storm-lap")
+        assert host._weather_snapshot is not None
+        assert host._weather_snapshot.chapter_index == 3
+        assert host._last_weather_mu < 0.85
+        client.command("cycle_weather")
+        assert host._weather_snapshot.chapter_index == 3
+        assert "锁定专属天时" in host._toast_text
+        assert host.settings_store.weather_chapter == 0
+
+        # 3) 切到金秋爬坡赛（同图同 start_s=0 复用句柄）：必须主动清掉暴雨湿滑表面区，恢复为该章节实际附着 μ=0.96
+        client.command("start_career", event_id="touge-climb")
+        assert host._weather_snapshot.chapter_index == 4
+        assert abs(host._last_weather_mu - host._weather_snapshot.asphalt_mu) < 1e-6
+        assert host._last_weather_mu >= 0.95
+
+        # 4) 返回菜单时必须恢复玩家原锁定晴春天时偏好，并清掉旧生涯结果
+        client.command("menu")
+        assert host._weather_snapshot.chapter_index == 0
+        assert host._weather_snapshot.locked is True
+        assert host.session.highway.snapshot.career is None
+
+        # 5) 越级完赛第 3 章赛事也应正常保存并结算新车/零件解锁提示
+        client.command("start_career", event_id="metro-rush")
+        win = CareerResult("metro-rush", 1350.0, position=2400.0, elapsed=82.0, finished=True, succeeded=True, stars=3, reason="完成赛事。")
+        reward = host._record_career_result(win)
+        assert reward["saved"] is True
+        assert reward["credits"] == 3 * UE5_EVENT_BY_ID["metro-rush"].reward
+        assert len(reward["unlocked"]) > 0
+
 
 

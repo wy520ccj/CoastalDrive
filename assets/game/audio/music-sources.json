@@ -42,7 +42,11 @@
         "sunset-run",
         "samba-isobel",
         "bossa-bossa",
-        "beachfront-celebration"
+        "beachfront-celebration",
+        "montauk-point",
+        "summer-day",
+        "inspired",
+        "backbay-lounge"
       ]
     },
     {
@@ -53,7 +57,11 @@
         "midnight-circuit",
         "newer-wave",
         "miami-nights",
-        "night-prowler"
+        "night-prowler",
+        "neon-runner",
+        "chill-wave",
+        "late-night-radio",
+        "floating-cities"
       ]
     },
     {
@@ -64,7 +72,11 @@
         "nonstop",
         "cool-rock",
         "awake-megawall",
-        "neon-runner"
+        "neon-runner",
+        "midnight-circuit",
+        "miami-nights",
+        "night-prowler",
+        "newer-wave"
       ]
     },
     {
@@ -75,7 +87,11 @@
         "porch-swing-days",
         "montauk-point",
         "summer-day",
-        "clear-air"
+        "clear-air",
+        "inspired",
+        "home-coast",
+        "bossa-bossa",
+        "study-and-relax"
       ]
     },
     {
@@ -87,7 +103,10 @@
         "night-in-venice",
         "chill-lofi",
         "study-and-relax",
-        "late-night-radio"
+        "late-night-radio",
+        "chill-wave",
+        "clear-air",
+        "summer-day"
       ]
     },
     {
@@ -98,7 +117,15 @@
         "sunset-run",
         "miami-nights",
         "porch-swing-days",
-        "nonstop"
+        "nonstop",
+        "newer-wave",
+        "inspired",
+        "samba-isobel",
+        "cool-rock",
+        "chill-wave",
+        "montauk-point",
+        "neon-runner",
+        "night-in-venice"
       ],
       "auto_scene": true
     }
@@ -108,28 +135,75 @@
       "home-coast",
       "summer-day",
       "bossa-bossa",
-      "montauk-point"
+      "montauk-point",
+      "inspired",
+      "clear-air",
+      "porch-swing-days"
     ],
     "garage": [
       "backbay-lounge",
       "night-in-venice",
       "chill-lofi",
-      "late-night-radio"
+      "late-night-radio",
+      "study-and-relax",
+      "chill-wave",
+      "bossa-bossa"
     ],
     "ai_training": [
       "chill-wave",
       "floating-cities",
       "inspired",
-      "chill-lofi"
+      "chill-lofi",
+      "newer-wave",
+      "late-night-radio",
+      "study-and-relax"
     ],
     "briefing": [
       "inspired",
       "montauk-point",
       "home-coast",
-      "backbay-lounge"
+      "backbay-lounge",
+      "clear-air",
+      "floating-cities"
     ]
   },
   "map_playlists": {
+    "coastal-corridor": [
+      "sunset-run",
+      "beachfront-celebration",
+      "bossa-bossa",
+      "montauk-point",
+      "samba-isobel",
+      "summer-day",
+      "inspired",
+      "porch-swing-days",
+      "backbay-lounge",
+      "home-coast"
+    ],
+    "mountain-touge": [
+      "cool-rock",
+      "awake-megawall",
+      "nonstop",
+      "clear-air",
+      "porch-swing-days",
+      "neon-runner",
+      "newer-wave",
+      "inspired",
+      "montauk-point",
+      "chill-wave"
+    ],
+    "metro-interchange": [
+      "neon-runner",
+      "miami-nights",
+      "night-prowler",
+      "midnight-circuit",
+      "newer-wave",
+      "nonstop",
+      "chill-wave",
+      "floating-cities",
+      "night-in-venice",
+      "late-night-radio"
+    ],
     "expressway-morning": [
       "beachfront-celebration",
       "montauk-point",

@@ -62,9 +62,9 @@ def init_scratch_policy(hidden_dim: int, rng: np.random.Generator) -> tuple[dict
     params["b2"][0] = 0.0
     params["b2"][1] = 0.35
     obs_mean = np.zeros(OBS_DIM, dtype=np.float32)
-    # 车辆运动学与道路几何特征 [0..23] 放大 2 倍灵敏度，邻车槽位 [24..47] 保持 1.0
+    # 车辆运动学、路宽几何与附着特征 [0..27] 放大 2 倍灵敏度，4 方位邻车雷达 [28..43] 保持 1.0
     obs_std = np.ones(OBS_DIM, dtype=np.float32)
-    obs_std[:24] = 0.5
+    obs_std[:28] = 0.5
     return params, obs_mean, obs_std
 
 

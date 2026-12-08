@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import json
-import math
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -154,6 +153,11 @@ def extend_mpc():
         ("WindStrength", 0.15),
         ("LightningFlash", 0.0),
         ("StormIntensity", 0.0),
+        ("WindPhase", 0.0),
+        ("WorldOriginShiftM", 0.0),
+        ("WorldSkyTheme", 0.0),
+        ("CloudCoverage", 0.36),
+        ("SunsetFactor", 0.0),
     )
     existing_s = list(mpc.get_editor_property("scalar_parameters"))
     have_s = {str(p.get_editor_property("parameter_name")) for p in existing_s}
@@ -588,8 +592,8 @@ def _update_custom_code_inplace(mat, path: str, expected_desc: str, code: str) -
                     ASSETS.save_asset(path, only_if_is_dirty=False)
                     ue.log(f"[FourSeasons] In-place updated HLSL ({expected_desc}) in {path}")
                     return True
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                continue
     return False
 
 
@@ -770,8 +774,9 @@ def build_fx_assets(mpc) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 SEASON_FOLIAGE_HLSL = r"""
-// 四季自然融洽流转树冠着色器（空间前向渐变 + 个体错峰变色 + 覆雪 + 雨湿 + 柔和风摆）
-float3 wpM = WorldPosCm * 0.01;
+// 四季自然融洽流转树冠着色器（稳定无抖动积分风相位 + 空间前向渐变 + 个体错峰变色 + 覆雪 + 雨湿）
+float3 wpM = WorldPosCm * 0.01 + float3(WorldOriginShiftM, 0.0, 0.0);
+float camDistM = length(WorldPosCm - CamPosCm) * 0.01;
 float3 cellA = floor(wpM * 0.075);
 float3 cellB = floor(wpM * 0.24);
 float hA = frac(sin(dot(cellA, float3(12.9898, 78.233, 37.719))) * 43758.5453);
@@ -818,19 +823,24 @@ OutSSS = canopyCol * lerp(0.48, 0.86, tLit * 0.68 + tMid * 0.32) * lerp(1.0, 0.3
 OutRoughness = lerp(lerp(0.58, 0.45, tLit), 0.26, rainWet * 0.72);
 OutRoughness = lerp(OutRoughness, 0.74, snowMask);
 
-// 动态风摆位移（轻风柔和摇曳、暴雨大风剧烈起伏）
-float windAmp = (2.8 + 13.5 * saturate(WindStrength)) * saturate(hemiUp * 0.85);
-float phase = TimeSec * (1.55 + 2.4 * saturate(WindStrength)) + wpM.x * 0.38 + wpM.y * 0.31 + hA * 6.283;
-float swayX = sin(phase) * windAmp * 0.65;
-float swayY = cos(phase * 0.83 + 1.1) * windAmp;
-OutWPO = float3(swayX, swayY, sin(phase * 1.35) * windAmp * 0.22);
+// 平滑单调积分风相位 + 连续长波阵风（杜绝 Time*WindStrength 相位爆炸与跨网格撕裂，并在 110 m 停用前渐隐至 0）
+float wpoFade = 1.0 - smoothstep(68.0, 102.0, camDistM);
+float crownWeight = smoothstep(-0.15, 0.85, VertexNormalWS.z);
+float windAmp = (1.6 + 6.2 * saturate(WindStrength)) * crownWeight * wpoFade;
+float waveA = WindPhase + wpM.x * 0.075 + wpM.y * 0.055;
+float waveB = WindPhase * 1.63 + wpM.x * 0.16 - wpM.y * 0.12;
+float swayX = (sin(waveA) * 0.78 + sin(waveB) * 0.22) * windAmp * 0.65;
+float swayY = (cos(waveA * 0.85 + 0.9) * 0.78 + cos(waveB * 0.92) * 0.22) * windAmp;
+float swayZ = sin(waveA * 1.15) * windAmp * 0.14;
+OutWPO = float3(swayX, swayY, swayZ);
 
 return canopyCol;
 """.strip()
 
 
 SEASON_GRASS_HLSL = r"""
-float3 wpM = WorldPosCm * 0.01;
+float3 wpM = WorldPosCm * 0.01 + float3(WorldOriginShiftM, 0.0, 0.0);
+float camDistM = length(WorldPosCm - CamPosCm) * 0.01;
 float hCell = frac(sin(dot(floor(wpM * 0.8), float2(127.1, 311.7))) * 43758.5453);
 float patch = sin(wpM.x * 0.14 + wpM.y * 0.11) * 0.5 + 0.5;
 float aheadShift = clamp((WorldPosCm.x - PlayerPos.x) * 0.000010, -0.10, 0.14);
@@ -854,15 +864,18 @@ col *= lerp(1.0, 0.72, saturate(RainIntensity * 0.85));
 OutSSS = col * lerp(0.58, 0.96, up) * lerp(1.0, 0.35, snowMask);
 OutRoughness = lerp(lerp(0.62, 0.48, up), 0.32, saturate(RainIntensity * 0.7));
 
-float windAmp = (1.6 + 8.5 * saturate(WindStrength)) * up;
-float ph = TimeSec * (2.2 + 2.8 * saturate(WindStrength)) + wpM.x * 0.7 + wpM.y * 0.5;
-OutWPO = float3(sin(ph) * windAmp * 0.6, cos(ph * 0.9) * windAmp, 0.0);
+float wpoFade = 1.0 - smoothstep(38.0, 58.0, camDistM);
+float windAmp = (1.2 + 4.8 * saturate(WindStrength)) * smoothstep(0.15, 0.90, up) * wpoFade;
+float ph = WindPhase * 1.35 + wpM.x * 0.32 + wpM.y * 0.24;
+OutWPO = float3(sin(ph) * windAmp * 0.6, cos(ph * 0.88) * windAmp, 0.0);
 return col;
 """.strip()
 
 
 SEASON_WILDFLOWER_HLSL = r"""
-float2 cell = floor(WorldPosCm.xy * 0.008);
+float3 wpM = WorldPosCm * 0.01 + float3(WorldOriginShiftM, 0.0, 0.0);
+float camDistM = length(WorldPosCm - CamPosCm) * 0.01;
+float2 cell = floor(wpM.xy * 0.8);
 float h1 = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
 float h2 = frac(sin(dot(cell + 17.3, float2(269.5, 183.3))) * 43758.5453);
 float aheadShift = clamp((WorldPosCm.x - PlayerPos.x) * 0.000010, -0.10, 0.14);
@@ -887,20 +900,26 @@ blossom *= lerp(1.0, 0.74, saturate(RainIntensity * 0.8));
 
 OutSSS = blossom * lerp(0.46, 0.82, up);
 OutRoughness = lerp(0.46, 0.28, saturate(RainIntensity * 0.7));
-float windAmp = (1.8 + 9.0 * saturate(WindStrength)) * up;
-float ph = TimeSec * (2.4 + 2.8 * saturate(WindStrength)) + WorldPosCm.x * 0.008 + WorldPosCm.y * 0.006;
+float wpoFade = 1.0 - smoothstep(38.0, 58.0, camDistM);
+float windAmp = (1.3 + 5.2 * saturate(WindStrength)) * smoothstep(0.15, 0.90, up) * wpoFade;
+float ph = WindPhase * 1.42 + wpM.x * 0.36 + wpM.y * 0.28;
 OutWPO = float3(sin(ph) * windAmp * 0.65, cos(ph * 0.85) * windAmp, 0.0);
 return blossom * lerp(0.76, 1.16, up);
 """.strip()
 
 
 SEASON_TERRAIN_HLSL = r"""
-// 四季动态三向地形/崖壁/远山着色器：春夏翠绿 -> 金秋暖赭 -> 凛冬雪山覆雪 + 暴雨湿岩反光
-float3 wpM = WorldPosCm * 0.01;
+// 四季动态三向地形/崖壁/远山着色器：春夏翠绿 -> 金秋暖赭 -> 凛冬雪山覆雪 + 暴雨湿岩反光（显式导数 + [branch] 硬件真剪枝，画质零损失）
+float3 wpM = WorldPosCm * 0.01 + float3(WorldOriginShiftM, 0.0, 0.0);
 float3 wn = normalize(VertexNormalWS);
 float3 an = abs(wn);
-float3 w = pow(an + 1e-4, 4.0);
+float3 an2 = an * an;
+float3 w = an2 * an2;
 w /= max(w.x + w.y + w.z, 1e-4);
+
+float2 ddxXY = ddx(wpM.xy); float2 ddyXY = ddy(wpM.xy);
+float2 ddxXZ = ddx(wpM.xz); float2 ddyXZ = ddy(wpM.xz);
+float2 ddxYZ = ddx(wpM.yz); float2 ddyYZ = ddy(wpM.yz);
 
 float camDistM = length(WorldPosCm - CamPosCm) * 0.01;
 float detailFade = 1.0 - smoothstep(55.0, 290.0, camDistM);
@@ -916,62 +935,86 @@ float wWin = saturate(1.0 - abs(localS - 3.0));
 float wTot = max(wSpr + wSum + wAut + wWin, 1e-4);
 wSpr /= wTot; wSum /= wTot; wAut /= wTot; wWin /= wTot;
 
-float3 macroSamp =
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xy * 0.012).rgb * w.z +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xz * 0.012).rgb * w.y +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.yz * 0.012).rgb * w.x;
-float3 ultraSamp =
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xy * 0.0042).rgb * w.z +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xz * 0.0042).rgb * w.y +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.yz * 0.0042).rgb * w.x;
+float3 macroSamp = float3(0.0, 0.0, 0.0);
+[branch] if (w.z > 0.025) macroSamp += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xy * 0.012, ddxXY * 0.012, ddyXY * 0.012).rgb * w.z;
+[branch] if (w.y > 0.025) macroSamp += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xz * 0.012, ddxXZ * 0.012, ddyXZ * 0.012).rgb * w.y;
+[branch] if (w.x > 0.025) macroSamp += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.yz * 0.012, ddxYZ * 0.012, ddyYZ * 0.012).rgb * w.x;
+float3 ultraSamp = float3(0.0, 0.0, 0.0);
+[branch] if (w.z > 0.025) ultraSamp += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xy * 0.0042, ddxXY * 0.0042, ddyXY * 0.0042).rgb * w.z;
+[branch] if (w.y > 0.025) ultraSamp += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xz * 0.0042, ddxXZ * 0.0042, ddyXZ * 0.0042).rgb * w.y;
+[branch] if (w.x > 0.025) ultraSamp += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.yz * 0.0042, ddxYZ * 0.0042, ddyYZ * 0.0042).rgb * w.x;
 float macroVal = saturate(dot(macroSamp, float3(0.33, 0.34, 0.33)) * 0.56 + dot(ultraSamp, float3(0.33, 0.34, 0.33)) * 0.44);
 float macroMod = lerp(0.80, 1.24, macroVal);
 
-// 岩石色板随季节微调（严格对齐 CoastalDrive 写实线性亮度：春夏清爽石灰岩 -> 秋地中海红赭 -> 冬深花岗冷岩）
-float3 dynRockTint =
-    RockTint * float3(0.98, 0.98, 0.96) * wSpr +
-    RockTint * float3(1.04, 0.98, 0.90) * wSum +
-    RockTint * float3(1.12, 0.80, 0.62) * wAut +
-    RockTint * float3(0.72, 0.78, 0.90) * wWin;
-
-float sMid = RockScale * 0.072;
-float sDet = RockScale * 0.25;
-float3 rockMid =
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xy * sMid).rgb * w.z +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xz * sMid).rgb * w.y +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.yz * sMid).rgb * w.x;
-float3 rockDet =
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xy * sDet).rgb * w.z +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.xz * sDet).rgb * w.y +
-    Texture2DSample(RockDiff, RockDiffSampler, wpM.yz * sDet).rgb * w.x;
-float3 rockTex = lerp(rockMid * 0.68 + ultraSamp * 0.34, rockMid * 0.52 + rockDet * 0.52, detailFade * 0.85);
-float strataWave = 0.5 + 0.5 * sin(wpM.z * 0.26 + ultraSamp.r * 5.0) * (0.65 + 0.35 * sin(wpM.z * 0.78 + macroSamp.r * 4.2));
-float3 rockCol = rockTex * dynRockTint * (macroMod * lerp(0.88, 1.12, strataWave));
-
-// 草甸/林坡色板（对齐 ExpresswayMorning/RidgeClub -4 EV 写实标定：春夏浓郁地中海翡翠绿 -> 秋琥珀金 -> 冬凛冽霜苔）
-float3 dynMeadowTint =
-    float3(0.068, 0.228, 0.036) * wSpr +
-    float3(0.054, 0.190, 0.032) * wSum +
-    float3(0.265, 0.155, 0.040) * wAut +
-    float3(0.180, 0.215, 0.260) * wWin;
-dynMeadowTint = lerp(MeadowTint, dynMeadowTint, 0.90);
-
-float2 uvM1 = wpM.xy * (MeadowScale * 0.16);
-float2 uvM2 = float2(wpM.x * 0.866 - wpM.y * 0.5, wpM.x * 0.5 + wpM.y * 0.866) * (MeadowScale * 0.042);
-float3 meadDet = Texture2DSample(MeadowDiff, MeadowDiffSampler, uvM1).rgb;
-float3 meadMac = Texture2DSample(MeadowDiff, MeadowDiffSampler, uvM2).rgb;
-float3 meadTex = lerp(meadMac, meadDet * 0.62 + meadMac * 0.42, detailFade * 0.85);
-float3 meadCol = meadTex * dynMeadowTint * lerp(0.84, 1.18, macroVal);
-
+// 提前计算草/岩坡度遮罩，纯草坡跳过昂贵岩石采样、纯陡崖跳过草甸采样
 float altFactor = saturate((wpM.z - 25.0) / 145.0);
 float effectiveThresh = SlopeThresh + farMtnMask * altFactor * 0.16;
 float slopeSignal = wn.z + (macroVal - 0.5) * 0.24;
 float grassMask = saturate((slopeSignal - effectiveThresh) * 5.6) * GrassWeight;
 
-float forestBand = farMtnMask * grassMask * (1.0 - altFactor * 0.72);
-float treeDot = Texture2DSample(MeadowDiff, MeadowDiffSampler, wpM.xy * 0.032).g;
-float3 farForestCol = meadCol * lerp(0.72, 1.16, smoothstep(0.35, 0.78, treeDot));
-float3 finalMeadow = lerp(meadCol, farForestCol, forestBand * 0.65);
+// 岩石色板随季节微调
+float sMid = RockScale * 0.072;
+float sDet = RockScale * 0.25;
+float3 rockCol = float3(0.10, 0.10, 0.10);
+[branch] if (grassMask < 0.995)
+{
+    float3 dynRockTint =
+        RockTint * float3(0.98, 0.98, 0.96) * wSpr +
+        RockTint * float3(1.04, 0.98, 0.90) * wSum +
+        RockTint * float3(1.12, 0.80, 0.62) * wAut +
+        RockTint * float3(0.72, 0.78, 0.90) * wWin;
+
+    float3 rockMid = float3(0.0, 0.0, 0.0);
+    [branch] if (w.z > 0.025) rockMid += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xy * sMid, ddxXY * sMid, ddyXY * sMid).rgb * w.z;
+    [branch] if (w.y > 0.025) rockMid += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xz * sMid, ddxXZ * sMid, ddyXZ * sMid).rgb * w.y;
+    [branch] if (w.x > 0.025) rockMid += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.yz * sMid, ddxYZ * sMid, ddyYZ * sMid).rgb * w.x;
+    float3 rockTex = rockMid * 0.68 + ultraSamp * 0.34;
+    [branch] if (detailFade > 0.01)
+    {
+        float3 rockDet = float3(0.0, 0.0, 0.0);
+        [branch] if (w.z > 0.025) rockDet += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xy * sDet, ddxXY * sDet, ddyXY * sDet).rgb * w.z;
+        [branch] if (w.y > 0.025) rockDet += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.xz * sDet, ddxXZ * sDet, ddyXZ * sDet).rgb * w.y;
+        [branch] if (w.x > 0.025) rockDet += Texture2DSampleGrad(RockDiff, RockDiffSampler, wpM.yz * sDet, ddxYZ * sDet, ddyYZ * sDet).rgb * w.x;
+        rockTex = lerp(rockTex, rockMid * 0.52 + rockDet * 0.52, detailFade * 0.85);
+    }
+    float strataWave = 0.5 + 0.5 * sin(wpM.z * 0.26 + ultraSamp.r * 5.0) * (0.65 + 0.35 * sin(wpM.z * 0.78 + macroSamp.r * 4.2));
+    rockCol = rockTex * dynRockTint * (macroMod * lerp(0.88, 1.12, strataWave));
+}
+
+// 草甸/林坡色板（陡崖纯岩像素直接跳过）
+float3 finalMeadow = float3(0.05, 0.14, 0.03);
+[branch] if (grassMask > 0.005)
+{
+    float3 dynMeadowTint =
+        float3(0.068, 0.228, 0.036) * wSpr +
+        float3(0.054, 0.190, 0.032) * wSum +
+        float3(0.265, 0.155, 0.040) * wAut +
+        float3(0.180, 0.215, 0.260) * wWin;
+    dynMeadowTint = lerp(MeadowTint, dynMeadowTint, 0.90);
+
+    float mMacScale = MeadowScale * 0.042;
+    float2 uvM2 = float2(wpM.x * 0.866 - wpM.y * 0.5, wpM.x * 0.5 + wpM.y * 0.866) * mMacScale;
+    float2 ddxM2 = float2(ddxXY.x * 0.866 - ddxXY.y * 0.5, ddxXY.x * 0.5 + ddxXY.y * 0.866) * mMacScale;
+    float2 ddyM2 = float2(ddyXY.x * 0.866 - ddyXY.y * 0.5, ddyXY.x * 0.5 + ddyXY.y * 0.866) * mMacScale;
+    float3 meadMac = Texture2DSampleGrad(MeadowDiff, MeadowDiffSampler, uvM2, ddxM2, ddyM2).rgb;
+    float3 meadTex = meadMac;
+    [branch] if (detailFade > 0.01)
+    {
+        float mDetScale = MeadowScale * 0.16;
+        float3 meadDet = Texture2DSampleGrad(MeadowDiff, MeadowDiffSampler, wpM.xy * mDetScale, ddxXY * mDetScale, ddyXY * mDetScale).rgb;
+        meadTex = lerp(meadMac, meadDet * 0.62 + meadMac * 0.42, detailFade * 0.85);
+    }
+    float3 meadCol = meadTex * dynMeadowTint * lerp(0.84, 1.18, macroVal);
+
+    float forestBand = farMtnMask * grassMask * (1.0 - altFactor * 0.72);
+    finalMeadow = meadCol;
+    [branch] if (forestBand > 0.01)
+    {
+        float treeDot = Texture2DSampleGrad(MeadowDiff, MeadowDiffSampler, wpM.xy * 0.032, ddxXY * 0.032, ddyXY * 0.032).g;
+        float3 farForestCol = meadCol * lerp(0.72, 1.16, smoothstep(0.35, 0.78, treeDot));
+        finalMeadow = lerp(meadCol, farForestCol, forestBand * 0.65);
+    }
+}
 
 // 中和源瓦片顶点色中的暮金暖偏，同时保留环境光遮蔽明暗层次，使春夏草坡纯净青翠
 float vcLum = dot(VertCol, float3(0.299, 0.587, 0.114));
@@ -989,25 +1032,44 @@ finalCol = lerp(finalCol, snowAlbedo, snowMask * 0.88);
 float rainWet = saturate(RainIntensity * 0.95 + RoadWetness * 0.25) * (1.0 - snowMask * 0.85);
 finalCol *= lerp(1.0, 0.62, rainWet);
 
-// 三向法线
-float3 rNorUltra =
-    (Texture2DSample(RockNor, RockNorSampler, wpM.xy * 0.009).xyz * 2.0 - 1.0) * w.z +
-    (Texture2DSample(RockNor, RockNorSampler, wpM.xz * 0.009).xyz * 2.0 - 1.0) * w.y +
-    (Texture2DSample(RockNor, RockNorSampler, wpM.yz * 0.009).xyz * 2.0 - 1.0) * w.x;
-float3 rNorMid =
-    (Texture2DSample(RockNor, RockNorSampler, wpM.xy * sMid).xyz * 2.0 - 1.0) * w.z +
-    (Texture2DSample(RockNor, RockNorSampler, wpM.xz * sMid).xyz * 2.0 - 1.0) * w.y +
-    (Texture2DSample(RockNor, RockNorSampler, wpM.yz * sMid).xyz * 2.0 - 1.0) * w.x;
-float3 rNorDet =
-    (Texture2DSample(RockNor, RockNorSampler, wpM.xy * sDet).xyz * 2.0 - 1.0) * w.z +
-    (Texture2DSample(RockNor, RockNorSampler, wpM.xz * sDet).xyz * 2.0 - 1.0) * w.y +
-    (Texture2DSample(RockNor, RockNorSampler, wpM.yz * sDet).xyz * 2.0 - 1.0) * w.x;
-float3 mNor = (Texture2DSample(MeadowNor, MeadowNorSampler, uvM1).xyz * 2.0 - 1.0);
-float3 rockNorMix = rNorUltra * (0.78 + 0.32 * farMtnMask) + rNorMid * (0.52 + 0.32 * detailFade) + rNorDet * (0.45 * detailFade);
-float3 blendNor = lerp(rockNorMix, mNor * (0.68 * detailFade + 0.25) + rNorUltra * (0.42 + 0.28 * farMtnMask), grassMask);
+// 三向法线（显式导数 + [branch] 硬件真剪枝，大幅降低纹理带宽且像素视觉完全一致）
+float2 rNorUltraXY = float2(0.0, 0.0);
+[branch] if (w.z > 0.025) rNorUltraXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.xy * 0.014, ddxXY * 0.014, ddyXY * 0.014)).xy * w.z;
+[branch] if (w.y > 0.025) rNorUltraXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.xz * 0.014, ddxXZ * 0.014, ddyXZ * 0.014)).xy * w.y;
+[branch] if (w.x > 0.025) rNorUltraXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.yz * 0.014, ddxYZ * 0.014, ddyYZ * 0.014)).xy * w.x;
+
+float2 rNorMidXY = float2(0.0, 0.0);
+[branch] if (grassMask < 0.995 || detailFade > 0.01)
+{
+    [branch] if (w.z > 0.025) rNorMidXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.xy * sMid, ddxXY * sMid, ddyXY * sMid)).xy * w.z;
+    [branch] if (w.y > 0.025) rNorMidXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.xz * sMid, ddxXZ * sMid, ddyXZ * sMid)).xy * w.y;
+    [branch] if (w.x > 0.025) rNorMidXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.yz * sMid, ddxYZ * sMid, ddyYZ * sMid)).xy * w.x;
+}
+
+float2 rNorDetXY = float2(0.0, 0.0);
+[branch] if (grassMask < 0.995 && detailFade > 0.01)
+{
+    [branch] if (w.z > 0.025) rNorDetXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.xy * sDet, ddxXY * sDet, ddyXY * sDet)).xy * w.z;
+    [branch] if (w.y > 0.025) rNorDetXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.xz * sDet, ddxXZ * sDet, ddyXZ * sDet)).xy * w.y;
+    [branch] if (w.x > 0.025) rNorDetXY += UnpackNormalMap(Texture2DSampleGrad(RockNor, RockNorSampler, wpM.yz * sDet, ddxYZ * sDet, ddyYZ * sDet)).xy * w.x;
+}
+
+float nearGrassFade = 1.0 - smoothstep(16.0, 68.0, camDistM);
+float2 mNorXY = float2(0.0, 0.0);
+[branch] if (grassMask > 0.005 && nearGrassFade > 0.01)
+{
+    mNorXY = UnpackNormalMap(Texture2DSampleGrad(MeadowNor, MeadowNorSampler, wpM.xy * 0.42, ddxXY * 0.42, ddyXY * 0.42)).xy;
+}
+float3 rockNorMix = normalize(float3(
+    rNorUltraXY * (0.48 + 0.18 * farMtnMask) + rNorMidXY * (0.46 + 0.24 * detailFade) + rNorDetXY * (0.34 * detailFade),
+    1.0));
+float3 grassNorMix = normalize(float3(
+    mNorXY * (0.28 * nearGrassFade) + rNorUltraXY * (0.32 + 0.16 * farMtnMask) + rNorMidXY * (0.18 * detailFade),
+    1.0));
+float3 blendNor = lerp(rockNorMix, grassNorMix, grassMask);
 blendNor = lerp(blendNor, float3(0.0, 0.0, 1.0), snowMask * 0.45);
-float norAmp = lerp(0.88, 0.98, detailFade);
-OutNormal = normalize(float3(blendNor.xy * norAmp, max(blendNor.z, 0.38)));
+float norAmp = lerp(0.82, 0.96, detailFade);
+OutNormal = normalize(float3(blendNor.xy * norAmp, max(blendNor.z, 0.48)));
 
 float baseR = lerp(0.78 + 0.10 * (1.0 - macroSamp.r), 0.88, grassMask);
 baseR = lerp(baseR, 0.62, snowMask);
@@ -1043,7 +1105,7 @@ struct WetNoise
 float wet = saturate(max(Wetness, RainIntensity * 0.92));
 float rain = saturate(RainIntensity);
 float snow = saturate(SnowCoverage);
-float2 pM = WorldPosCm.xy * 0.01;
+float2 pM = WorldPosCm.xy * 0.01 + float2(WorldOriginShiftM, 0.0);
 float camDistM = length(WorldPosCm - CamPosCm) * 0.01;
 
 float macroTone = WetNoise::ValueNoise(pM * 0.032 + float2(3.1, -7.4));
@@ -1158,8 +1220,8 @@ return baseCol;
 
 
 SEASON_OCEAN_HLSL = r"""
-// 四季动态海面（春日碧蓝 -> 盛夏宝石蓝 -> 雷暴暗青狂涛 -> 冬日极地钢蓝，严格控制 SkyReflAO 防泛白）
-float2 wpM = WorldPosCm.xy * 0.01;
+// 四季动态海面（春日碧蓝 -> 盛夏宝石蓝 -> 雷暴暗青狂涛 -> 冬日极地钢蓝；采用单调积分 WindPhase 防阵风回弹）
+float2 wpM = WorldPosCm.xy * 0.01 + float2(WorldOriginShiftM, 0.0);
 float camDistM = length(WorldPosCm - CamPosCm) * 0.01;
 
 float localS = fmod(SeasonPhase + 8.0, 4.0);
@@ -1171,11 +1233,11 @@ float wTot = max(wSpr + wSum + wAut + wWin, 1e-4);
 wSpr /= wTot; wSum /= wTot; wAut /= wTot; wWin /= wTot;
 
 float storm = saturate(StormIntensity);
-float waveSpd = 1.0 + 1.85 * saturate(WindStrength);
+float waveT = WindPhase * 0.72;
 
-float2 uv1 = wpM * 0.022 + float2(TimeSec * 0.012, -TimeSec * 0.008) * waveSpd;
-float2 uv2 = float2(wpM.x * 0.80 - wpM.y * 0.60, wpM.x * 0.60 + wpM.y * 0.80) * 0.068 + float2(-TimeSec * 0.019, TimeSec * 0.015) * waveSpd;
-float2 uv3 = float2(wpM.x * 0.50 + wpM.y * 0.866, -wpM.x * 0.866 + wpM.y * 0.50) * 0.22 + float2(TimeSec * 0.030, TimeSec * 0.020) * waveSpd;
+float2 uv1 = wpM * 0.022 + float2(waveT * 0.012, -waveT * 0.008);
+float2 uv2 = float2(wpM.x * 0.80 - wpM.y * 0.60, wpM.x * 0.60 + wpM.y * 0.80) * 0.068 + float2(-waveT * 0.019, waveT * 0.015);
+float2 uv3 = float2(wpM.x * 0.50 + wpM.y * 0.866, -wpM.x * 0.866 + wpM.y * 0.50) * 0.22 + float2(waveT * 0.030, waveT * 0.020);
 
 float3 n1 = Texture2DSample(WaterNor, WaterNorSampler, uv1).xyz * 2.0 - 1.0;
 float3 n2 = Texture2DSample(WaterNor, WaterNorSampler, uv2).xyz * 2.0 - 1.0;
@@ -1223,6 +1285,15 @@ return baseCol;
 """.strip()
 
 
+def _world_pos_no_wpo(mat, x: int, y: int):
+    """创建排除材质 WPO 位移的世界坐标节点，防止风摆或防 Z-fighting 下沉偏移引起像素采样抖动。"""
+    node = LIB.create_material_expression(mat, ue.MaterialExpressionWorldPosition, x, y)
+    enum_cls = getattr(ue, "WorldPositionIncludedOffsets", None)
+    if enum_cls is not None and hasattr(enum_cls, "WPT_EXCLUDE_ALL_SHADER_OFFSETS"):
+        node.set_editor_property("world_position_shader_offset", enum_cls.WPT_EXCLUDE_ALL_SHADER_OFFSETS)
+    return node
+
+
 def _build_season_foliage_mat(
     mpc,
     name: str,
@@ -1242,15 +1313,17 @@ def _build_season_foliage_mat(
     LIB.set_base_material_usage(mat, ue.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES)
     LIB.set_base_material_usage(mat, ue.MaterialUsage.MATUSAGE_NANITE)
 
-    n_wp = LIB.create_material_expression(mat, ue.MaterialExpressionWorldPosition, -860, -240)
-    n_vn = LIB.create_material_expression(mat, ue.MaterialExpressionVertexNormalWS, -860, -140)
-    n_tm = LIB.create_material_expression(mat, ue.MaterialExpressionTime, -860, -40)
-    n_sp = _mpc_param(mat, mpc, "SeasonPhase", -860, 60)
-    n_sn = _mpc_param(mat, mpc, "SnowCoverage", -860, 150)
-    n_rn = _mpc_param(mat, mpc, "RainIntensity", -860, 240)
-    n_rw = _mpc_param(mat, mpc, "RoadWetness", -860, 330)
-    n_wd = _mpc_param(mat, mpc, "WindStrength", -860, 420)
-    n_pp = _mpc_param(mat, mpc, "PlayerWorldPos", -860, 510)
+    n_wp = _world_pos_no_wpo(mat, -860, -240)
+    n_cp = LIB.create_material_expression(mat, ue.MaterialExpressionCameraPositionWS, -860, -160)
+    n_vn = LIB.create_material_expression(mat, ue.MaterialExpressionVertexNormalWS, -860, -80)
+    n_wph = _mpc_param(mat, mpc, "WindPhase", -860, 0)
+    n_wos = _mpc_param(mat, mpc, "WorldOriginShiftM", -860, 80)
+    n_sp = _mpc_param(mat, mpc, "SeasonPhase", -860, 160)
+    n_sn = _mpc_param(mat, mpc, "SnowCoverage", -860, 240)
+    n_rn = _mpc_param(mat, mpc, "RainIntensity", -860, 320)
+    n_rw = _mpc_param(mat, mpc, "RoadWetness", -860, 400)
+    n_wd = _mpc_param(mat, mpc, "WindStrength", -860, 480)
+    n_pp = _mpc_param(mat, mpc, "PlayerWorldPos", -860, 560)
 
     custom = LIB.create_material_expression(mat, ue.MaterialExpressionCustom, -220, 120)
     custom.set_editor_property("description", desc)
@@ -1259,7 +1332,10 @@ def _build_season_foliage_mat(
     if is_wildflower:
         _set_custom_io(
             custom,
-            ("WorldPosCm", "VertexNormalWS", "TimeSec", "SeasonPhase", "SnowCoverage", "RainIntensity", "WindStrength", "PlayerPos"),
+            (
+                "WorldPosCm", "CamPosCm", "VertexNormalWS", "WindPhase", "WorldOriginShiftM",
+                "SeasonPhase", "SnowCoverage", "RainIntensity", "WindStrength", "PlayerPos",
+            ),
             (
                 ("OutSSS", ue.CustomMaterialOutputType.CMOT_FLOAT3),
                 ("OutRoughness", ue.CustomMaterialOutputType.CMOT_FLOAT1),
@@ -1268,22 +1344,23 @@ def _build_season_foliage_mat(
         )
         custom.set_editor_property("code", code)
         for src, dst in (
-            (n_wp, "WorldPosCm"), (n_vn, "VertexNormalWS"), (n_tm, "TimeSec"),
+            (n_wp, "WorldPosCm"), (n_cp, "CamPosCm"), (n_vn, "VertexNormalWS"),
+            (n_wph, "WindPhase"), (n_wos, "WorldOriginShiftM"),
             (n_sp, "SeasonPhase"), (n_sn, "SnowCoverage"), (n_rn, "RainIntensity"),
             (n_wd, "WindStrength"), (n_pp, "PlayerPos"),
         ):
             _connect(src, "", custom, dst, f"{name}:{dst}")
     else:
-        n_cspr = _const3(mat, c_spr, -860, 620)
-        n_csum = _const3(mat, c_sum, -860, 720)
-        n_caut = _const3(mat, c_aut, -860, 820)
-        n_cwin = _const3(mat, c_win, -860, 920)
+        n_cspr = _const3(mat, c_spr, -860, 660)
+        n_csum = _const3(mat, c_sum, -860, 760)
+        n_caut = _const3(mat, c_aut, -860, 860)
+        n_cwin = _const3(mat, c_win, -860, 960)
         inputs = (
-            "WorldPosCm", "VertexNormalWS", "TimeSec",
+            "WorldPosCm", "CamPosCm", "VertexNormalWS", "WindPhase", "WorldOriginShiftM",
             "SeasonPhase", "SnowCoverage", "RainIntensity", "RoadWetness", "WindStrength", "PlayerPos",
             "ColSpring", "ColSummer", "ColAutumn", "ColWinter",
         ) if code is SEASON_FOLIAGE_HLSL else (
-            "WorldPosCm", "VertexNormalWS", "TimeSec",
+            "WorldPosCm", "CamPosCm", "VertexNormalWS", "WindPhase", "WorldOriginShiftM",
             "SeasonPhase", "SnowCoverage", "RainIntensity", "WindStrength", "PlayerPos",
             "ColSpring", "ColSummer", "ColAutumn", "ColWinter",
         )
@@ -1298,7 +1375,8 @@ def _build_season_foliage_mat(
         )
         custom.set_editor_property("code", code)
         pairs = [
-            (n_wp, "WorldPosCm"), (n_vn, "VertexNormalWS"), (n_tm, "TimeSec"),
+            (n_wp, "WorldPosCm"), (n_cp, "CamPosCm"), (n_vn, "VertexNormalWS"),
+            (n_wph, "WindPhase"), (n_wos, "WorldOriginShiftM"),
             (n_sp, "SeasonPhase"), (n_sn, "SnowCoverage"), (n_rn, "RainIntensity"),
             (n_wd, "WindStrength"), (n_pp, "PlayerPos"),
             (n_cspr, "ColSpring"), (n_csum, "ColSummer"), (n_caut, "ColAutumn"), (n_cwin, "ColWinter"),
@@ -1331,6 +1409,7 @@ def _build_season_terrain_mat(
     meadow_scale: float,
     nanite: bool = False,
     use_gravel_diff: bool = False,
+    z_offset_cm: float = 0.0,
 ):
     mat, path = _create_or_load_material(FS_MAT_DIR, name)
     t_rock_d = ASSETS.load_asset(f"{COAST_ROOT}/Textures/{'gravel_diff' if use_gravel_diff else 'rock_diff'}")
@@ -1351,7 +1430,7 @@ def _build_season_terrain_mat(
     n_rn = _tex_obj(mat, t_rock_n, -960, -240)
     n_md = _tex_obj(mat, t_mead_d, -960, -120)
     n_mn = _tex_obj(mat, t_mead_n, -960, 0)
-    n_wp = LIB.create_material_expression(mat, ue.MaterialExpressionWorldPosition, -960, 120)
+    n_wp = _world_pos_no_wpo(mat, -960, 120)
     n_cp = LIB.create_material_expression(mat, ue.MaterialExpressionCameraPositionWS, -960, 220)
     n_vn = LIB.create_material_expression(mat, ue.MaterialExpressionVertexNormalWS, -960, 320)
     n_rt = _const3(mat, rock_tint, -960, 420)
@@ -1366,6 +1445,7 @@ def _build_season_terrain_mat(
     n_rn_i = _mpc_param(mat, mpc, "RainIntensity", -960, 1220)
     n_rw = _mpc_param(mat, mpc, "RoadWetness", -960, 1310)
     n_pp = _mpc_param(mat, mpc, "PlayerWorldPos", -960, 1400)
+    n_wos = _mpc_param(mat, mpc, "WorldOriginShiftM", -960, 1490)
 
     custom = LIB.create_material_expression(mat, ue.MaterialExpressionCustom, -220, 260)
     custom.set_editor_property("description", "FourSeasonsTerrain")
@@ -1377,7 +1457,7 @@ def _build_season_terrain_mat(
             "WorldPosCm", "CamPosCm", "VertexNormalWS",
             "RockTint", "MeadowTint", "SlopeThresh", "GrassWeight",
             "RockScale", "MeadowScale", "VertCol",
-            "SeasonPhase", "SnowCoverage", "RainIntensity", "RoadWetness", "PlayerPos",
+            "SeasonPhase", "SnowCoverage", "RainIntensity", "RoadWetness", "PlayerPos", "WorldOriginShiftM",
         ),
         (
             ("OutNormal", ue.CustomMaterialOutputType.CMOT_FLOAT3),
@@ -1392,7 +1472,7 @@ def _build_season_terrain_mat(
         (n_rt, "RockTint"), (n_mt, "MeadowTint"), (n_st, "SlopeThresh"), (n_gw, "GrassWeight"),
         (n_rs, "RockScale"), (n_ms, "MeadowScale"), (n_vc, "VertCol"),
         (n_sp, "SeasonPhase"), (n_sn, "SnowCoverage"), (n_rn_i, "RainIntensity"),
-        (n_rw, "RoadWetness"), (n_pp, "PlayerPos"),
+        (n_rw, "RoadWetness"), (n_pp, "PlayerPos"), (n_wos, "WorldOriginShiftM"),
     ):
         _connect(src, "", custom, dst, f"{name}:{dst}")
 
@@ -1400,6 +1480,9 @@ def _build_season_terrain_mat(
     _connect_prop(custom, "OutNormal", MP.MP_NORMAL, f"{name}:Nor")
     _connect_prop(custom, "OutRoughness", MP.MP_ROUGHNESS, f"{name}:Rough")
     _connect_prop(_const1(mat, 0.0, -220, 520), "", MP.MP_METALLIC, f"{name}:Met")
+    if abs(z_offset_cm) > 1e-4:
+        # 消除路肩碎石（±7.8..±13.0 m）与山崖/草坡（±12.5..±235 m）在 0.5 m 搭接带上的共面 Z-fighting 闪烁
+        _connect_prop(_const3(mat, (0.0, 0.0, float(z_offset_cm)), -220, 620), "", MP.MP_WORLD_POSITION_OFFSET, f"{name}:ZBias")
     LIB.recompile_material(mat)
     ASSETS.save_asset(path, only_if_is_dirty=False)
     return mat
@@ -1456,6 +1539,7 @@ def _build_season_asphalt_mat(mpc):
     p_pos = _mpc_param(mat, mpc, "PlayerWorldPos", -640, 830)
     p_fwd = _mpc_param(mat, mpc, "PlayerForward", -640, 920)
     p_rgt = _mpc_param(mat, mpc, "PlayerRight", -640, 1010)
+    p_wos = _mpc_param(mat, mpc, "WorldOriginShiftM", -640, 1100)
 
     custom = LIB.create_material_expression(mat, ue.MaterialExpressionCustom, -180, 160)
     custom.set_editor_property("description", "FourSeasonsWeatherAsphalt")
@@ -1465,7 +1549,7 @@ def _build_season_asphalt_mat(mpc):
         (
             "DryBase", "DryNormal", "DryRough", "WorldPosCm", "CamPosCm", "TimeSec",
             "Wetness", "RainIntensity", "SnowCoverage", "LightningFlash",
-            "BrakeGlow", "PlayerPos", "PlayerFwd", "PlayerRight",
+            "BrakeGlow", "PlayerPos", "PlayerFwd", "PlayerRight", "WorldOriginShiftM",
         ),
         (
             ("OutNormal", ue.CustomMaterialOutputType.CMOT_FLOAT3),
@@ -1482,6 +1566,7 @@ def _build_season_asphalt_mat(mpc):
         (p_wet, "", "Wetness"), (p_rain, "", "RainIntensity"), (p_snow, "", "SnowCoverage"),
         (p_flash, "", "LightningFlash"), (p_brk, "", "BrakeGlow"),
         (p_pos, "", "PlayerPos"), (p_fwd, "", "PlayerFwd"), (p_rgt, "", "PlayerRight"),
+        (p_wos, "", "WorldOriginShiftM"),
     ):
         _connect(src, pin, custom, dst, f"Asp:{dst}")
 
@@ -1506,20 +1591,20 @@ def _build_season_ocean_mat(mpc):
     _set(mat, "shading_model", ue.MaterialShadingModel.MSM_DEFAULT_LIT)
 
     n_wn = _tex_obj(mat, t_wnor, -860, -240)
-    n_wp = LIB.create_material_expression(mat, ue.MaterialExpressionWorldPosition, -860, -100)
+    n_wp = _world_pos_no_wpo(mat, -860, -100)
     n_cp = LIB.create_material_expression(mat, ue.MaterialExpressionCameraPositionWS, -860, 0)
-    n_tm = LIB.create_material_expression(mat, ue.MaterialExpressionTime, -860, 100)
-    n_vc = LIB.create_material_expression(mat, ue.MaterialExpressionVertexColor, -860, 200)
-    n_sp = _mpc_param(mat, mpc, "SeasonPhase", -860, 300)
-    n_st = _mpc_param(mat, mpc, "StormIntensity", -860, 390)
-    n_wd = _mpc_param(mat, mpc, "WindStrength", -860, 480)
+    n_wph = _mpc_param(mat, mpc, "WindPhase", -860, 100)
+    n_wos = _mpc_param(mat, mpc, "WorldOriginShiftM", -860, 180)
+    n_vc = LIB.create_material_expression(mat, ue.MaterialExpressionVertexColor, -860, 260)
+    n_sp = _mpc_param(mat, mpc, "SeasonPhase", -860, 350)
+    n_st = _mpc_param(mat, mpc, "StormIntensity", -860, 440)
 
     custom = LIB.create_material_expression(mat, ue.MaterialExpressionCustom, -220, 120)
     custom.set_editor_property("description", "FourSeasonsOcean")
     custom.set_editor_property("output_type", ue.CustomMaterialOutputType.CMOT_FLOAT3)
     _set_custom_io(
         custom,
-        ("WaterNor", "WorldPosCm", "CamPosCm", "TimeSec", "VertCol", "SeasonPhase", "StormIntensity", "WindStrength"),
+        ("WaterNor", "WorldPosCm", "CamPosCm", "WindPhase", "WorldOriginShiftM", "VertCol", "SeasonPhase", "StormIntensity"),
         (
             ("OutNormal", ue.CustomMaterialOutputType.CMOT_FLOAT3),
             ("OutRoughness", ue.CustomMaterialOutputType.CMOT_FLOAT1),
@@ -1529,8 +1614,8 @@ def _build_season_ocean_mat(mpc):
     )
     custom.set_editor_property("code", SEASON_OCEAN_HLSL)
     for src, dst in (
-        (n_wn, "WaterNor"), (n_wp, "WorldPosCm"), (n_cp, "CamPosCm"), (n_tm, "TimeSec"),
-        (n_vc, "VertCol"), (n_sp, "SeasonPhase"), (n_st, "StormIntensity"), (n_wd, "WindStrength"),
+        (n_wn, "WaterNor"), (n_wp, "WorldPosCm"), (n_cp, "CamPosCm"), (n_wph, "WindPhase"),
+        (n_wos, "WorldOriginShiftM"), (n_vc, "VertCol"), (n_sp, "SeasonPhase"), (n_st, "StormIntensity"),
     ):
         _connect(src, "", custom, dst, f"Ocean:{dst}")
 
@@ -1567,6 +1652,7 @@ def build_four_seasons_material_library(mpc) -> dict[str, Any]:
         rock_tint=(0.48, 0.46, 0.42), meadow_tint=(0.088, 0.195, 0.040),
         slope_thresh=0.88, grass_weight=0.14, rock_scale=1.30, meadow_scale=1.0,
         use_gravel_diff=True,
+        z_offset_cm=-4.5,
     )
     mats["rock_nanite"] = _build_season_terrain_mat(
         mpc, "M_FourSeasons_HeroRock",
@@ -1825,8 +1911,8 @@ def duplicate_and_rebind_level(mats: dict[str, Any]) -> dict[str, Any]:
 
     # 按 seed=53 排列初始槽位 -1, 0, +1, +2（确保编辑器预览与首帧开场即对准 seed=53）
     advance_cm = 989.958564072 * 100.0
-    for tag in pools:
-        pools[tag].sort(key=lambda a: a.get_name())
+    for arr in pools.values():
+        arr.sort(key=lambda a: a.get_name())
     used: dict[str, int] = {t: 0 for t in pools}
     for slot in (-1, 0, 1, 2):
         tag = _tile_tag_for_cell(slot, seed=53)
@@ -1877,7 +1963,7 @@ def refresh_shader_prewarm_manifest() -> None:
                 and "." in p.rsplit("/", 1)[-1]
                 and not any(ex in p for ex in excluded)
             ]
-        except Exception:
+        except (OSError, ValueError):
             existing = []
     seen = set(existing)
     for sub in ("Materials", "FX"):
@@ -1898,11 +1984,41 @@ def refresh_shader_prewarm_manifest() -> None:
     ue.log(f"[FourSeasons] Updated {MANIFEST_OUT} ({len(existing)} assets)")
 
 
+def patch_endless_gravel_z_offset() -> None:
+    """为 ExpresswayAmber / ExpresswayMorning 无限高速路肩碎石材质补齐 -4.5 cm Z 偏移，根治 0.5 m 共面搭接带闪烁。"""
+    for mat_path in (
+        "/Game/Maps/ExpresswayAmber/Materials/M_ExpresswayAmber_Gravel",
+        "/Game/Maps/ExpresswayMorning/Materials/M_ExpresswayMorning_Gravel",
+    ):
+        if not ASSETS.does_asset_exist(mat_path):
+            continue
+        mat = ASSETS.load_asset(mat_path)
+        if mat is None:
+            continue
+        existing = LIB.get_material_property_input_node(mat, MP.MP_WORLD_POSITION_OFFSET)
+        if existing is not None:
+            ue.log(f"[FourSeasons] Gravel Z-bias already present on {mat_path}")
+            continue
+        # 将材质中已有的 WorldPosition 节点切换为排除 WPO，防止 -4.5 cm 下沉改变三向贴图坐标
+        enum_cls = getattr(ue, "WorldPositionIncludedOffsets", None)
+        if enum_cls is not None and hasattr(enum_cls, "WPT_EXCLUDE_ALL_SHADER_OFFSETS"):
+            for idx in range(12):
+                wp = ue.find_object(mat, f"MaterialExpressionWorldPosition_{idx}")
+                if wp is not None:
+                    wp.set_editor_property("world_position_shader_offset", enum_cls.WPT_EXCLUDE_ALL_SHADER_OFFSETS)
+        bias = _const3(mat, (0.0, 0.0, -4.5), -220, 620)
+        _connect_prop(bias, "", MP.MP_WORLD_POSITION_OFFSET, f"Patch:{mat_path}:ZBias")
+        LIB.recompile_material(mat)
+        ASSETS.save_asset(mat_path, only_if_is_dirty=False)
+        ue.log(f"[FourSeasons] Patched -4.5 cm gravel Z-bias on {mat_path}")
+
+
 def main() -> None:
     mpc = extend_mpc()
     upgrade_post_process_for_weather(mpc)
     build_fx_assets(mpc)
     mats = build_four_seasons_material_library(mpc)
+    patch_endless_gravel_z_offset()
     duplicate_and_rebind_level(mats)
     refresh_shader_prewarm_manifest()
     ue.log("[FourSeasons] ALL DONE!")

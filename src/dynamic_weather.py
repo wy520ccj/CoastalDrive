@@ -1,12 +1,13 @@
-"""四季山海长廊（four-seasons）动态天时与气象导演。
+"""全局动态天时与气象导演（支持全部三大旗舰地图与自动流转 / 锁定单章模式）。
 
-以平滑循环的时间/里程状态机驱动春夏秋冬无缝融洽切换：
+以平滑循环的时间/里程状态机驱动春夏秋冬与璀璨夜幕无缝融洽切换：
   0: 春 · 樱风初晴（樱瓣与嫩叶飘舞、清澈春阳）
   1: 夏 · 烈日艳阳（高悬烈日、浓翠林海与碧蓝远海）
   2: 夏末 · 烈日夕阳（低角熔金晚霞、长影与炽热余晖）
   3: 骤雨 · 电闪雷鸣（浓墨雷云、倾盆大雨、积水反光、闪电与滚雷、湿地附着降低）
   4: 秋 · 落叶金风（漫天红枫金叶飘零、清冽秋阳）
   5: 冬 · 霜雪山海（山脊与林冠覆雪、细雪纷飞、清寒冬阳）
+  6: 夜 · 璀璨夜幕（深靛星月夜空、城市霓虹与路灯自发光、双远近光车灯领航）
 
 严格保持纯状态/数据职责，不依赖渲染、UI 或物理实现；
 物理层仅按权威输出读取 asphalt_mu，表现层与音频层同步消费 WeatherSnapshot。
@@ -17,11 +18,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-# 完整六章节四季轮回的基准跨度（里程与时间共同推进，单章节约 40–50 秒充分沉浸，完整四季+雷暴约 4.5 分钟）
-CYCLE_DISTANCE_M = 10800.0
-CYCLE_TIME_S = 540.0
-MENU_CYCLE_TIME_S = 300.0
+# 完整七章节天时轮回的基准跨度（里程与时间共同推进，单章节约 40–50 秒充分沉浸）
+CYCLE_DISTANCE_M = 12600.0
+CYCLE_TIME_S = 630.0
+MENU_CYCLE_TIME_S = 350.0
 CHAPTER_HOLD_FRAC = 0.58  # 每个章节前 58% 稳定停留展现核心氛围，后 42% C1 平滑过渡至下一章节
+
+WEATHER_MODES = ("auto", "locked")
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class WeatherChapter:
     leaf_kind: int            # 0=春樱嫩叶, 1=夏翠叶, 2=秋红枫金叶, 3=冬雪花
     road_wetness: float       # 路面湿滑积水反光 0..1
     asphalt_mu: float         # 物理轮胎干/湿/霜雪附着系数
+    night_factor: float = 0.0 # 夜幕与都市灯火强度 0..1
 
 
 CHAPTERS: tuple[WeatherChapter, ...] = (
@@ -104,6 +108,7 @@ CHAPTERS: tuple[WeatherChapter, ...] = (
         leaf_kind=2,
         road_wetness=0.22,
         asphalt_mu=0.98,
+        night_factor=0.26,
     ),
     WeatherChapter(
         index=3,
@@ -123,6 +128,7 @@ CHAPTERS: tuple[WeatherChapter, ...] = (
         leaf_kind=2,
         road_wetness=0.96,
         asphalt_mu=0.74,
+        night_factor=0.48,
     ),
     WeatherChapter(
         index=4,
@@ -142,6 +148,7 @@ CHAPTERS: tuple[WeatherChapter, ...] = (
         leaf_kind=2,
         road_wetness=0.10,
         asphalt_mu=0.96,
+        night_factor=0.04,
     ),
     WeatherChapter(
         index=5,
@@ -161,10 +168,32 @@ CHAPTERS: tuple[WeatherChapter, ...] = (
         leaf_kind=3,
         road_wetness=0.28,
         asphalt_mu=0.82,
+        night_factor=0.14,
+    ),
+    WeatherChapter(
+        index=6,
+        key="nightfall",
+        label="夜 · 璀璨夜幕",
+        season_phase=3.55,
+        sun_pitch=-14.0,
+        sun_yaw=-142.0,
+        sun_temp=7800.0,
+        sun_intensity=185.0,
+        sun_glow=0.06,
+        rain_intensity=0.0,
+        storm_intensity=0.12,
+        snow_coverage=0.0,
+        wind_strength=0.24,
+        leaf_rate=0.08,
+        leaf_kind=1,
+        road_wetness=0.38,
+        asphalt_mu=0.96,
+        night_factor=1.00,
     ),
 )
 
 CHAPTER_COUNT = len(CHAPTERS)
+CHAPTER_BY_KEY: dict[str, WeatherChapter] = {c.key: c for c in CHAPTERS}
 
 
 @dataclass(frozen=True)
@@ -191,8 +220,14 @@ class WeatherSnapshot:
     lightning_azimuth: float  # [-35, +35] deg relative to forward
     lightning_seq: int        # monotonic strike id
     asphalt_mu: float         # [0.65, 1.00]
+    night_factor: float = 0.0 # [0, 1] 夜景/路灯/楼宇自发光驱动
+    locked: bool = False      # True=锁定单章, False=自动流转
+    lightning_distance_m: float = 350.0  # 闪电物理距离（m），联动视觉亮暗与物理声速延迟
     thunder_trigger: bool = False
     thunder_strength: float = 0.0
+    thunder_distance_m: float = 350.0
+    thunder_azimuth: float = 0.0
+    thunder_tier: int = 1     # 0=近距震耳劈雷, 1=中距滚雷, 2=远山沉闷闷雷
 
 
 def _smoothstep01(t: float) -> float:
@@ -222,6 +257,7 @@ class DynamicWeatherDirector:
         self._seed = int(seed)
         self._phase = 0.0                # 连续章节相位 [0, CHAPTER_COUNT)
         self._target_phase: float | None = None
+        self._locked = False
         self._last_station_m: float | None = None
         self._elapsed_s = 0.0
 
@@ -231,9 +267,13 @@ class DynamicWeatherDirector:
         self._lightning_age = 99.0
         self._lightning_duration = 0.34
         self._lightning_azimuth = 6.0
+        self._lightning_distance_m = 350.0
+        self._lightning_flash_gain = 1.0
         self._lightning_seq = 0
-        self._pending_thunder_s = -1.0
-        self._pending_thunder_strength = 0.0
+        self._last_thunder_tier = -1
+        # 多事件待到达雷声队列：(remaining_s, distance_m, strength, azimuth_deg, tier)
+        # 防止远雷仍在传播途中时被下一道近闪覆盖丢失
+        self._pending_thunders: list[tuple[float, float, float, float, int]] = []
         self._current = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
 
     def _next_rand01(self) -> float:
@@ -248,13 +288,48 @@ class DynamicWeatherDirector:
     def snapshot(self) -> WeatherSnapshot:
         return self._current
 
-    def reset(self, *, chapter_index: int = 0) -> WeatherSnapshot:
+    @property
+    def locked(self) -> bool:
+        return self._locked
+
+    @property
+    def mode(self) -> str:
+        return "locked" if self._locked else "auto"
+
+    def set_locked(self, locked: bool) -> WeatherSnapshot:
+        """切换自动流转（False）或锁定当前章节（True）。"""
+        self._locked = bool(locked)
+        if self._locked and self._target_phase is None:
+            # 锁定后对齐至当前主章节核心氛围，防止停留在半过渡态
+            idx = round(self._phase) % CHAPTER_COUNT
+            self._target_phase = float(idx)
+        self._current = self._evaluate(lightning_flash=self._compute_flash(), thunder_trigger=False, thunder_strength=0.0)
+        return self._current
+
+    def toggle_locked(self) -> WeatherSnapshot:
+        return self.set_locked(not self._locked)
+
+    def set_mode(self, mode: str, chapter_index: int | None = None, *, instant: bool = False) -> WeatherSnapshot:
+        """统一配置全局天时模式：'auto' 自动流转 | 'locked' 锁定指定章节。"""
+        norm_mode = "locked" if str(mode).strip().lower() == "locked" else "auto"
+        self._locked = norm_mode == "locked"
+        if chapter_index is not None:
+            return self.set_chapter(chapter_index, instant=instant)
+        if self._locked and self._target_phase is None:
+            self._target_phase = float(round(self._phase) % CHAPTER_COUNT)
+        self._current = self._evaluate(lightning_flash=self._compute_flash(), thunder_trigger=False, thunder_strength=0.0)
+        return self._current
+
+    def reset(self, *, chapter_index: int = 0, locked: bool | None = None) -> WeatherSnapshot:
         self._phase = float(int(chapter_index) % CHAPTER_COUNT)
         self._target_phase = None
+        if locked is not None:
+            self._locked = bool(locked)
         self._last_station_m = None
         self._lightning_cooldown = 1.2
         self._lightning_age = 99.0
-        self._pending_thunder_s = -1.0
+        self._pending_thunders.clear()
+        self._last_thunder_tier = -1
         self._current = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
         return self._current
 
@@ -281,27 +356,64 @@ class DynamicWeatherDirector:
         age = self._lightning_age
         if age < 0.0 or age > self._lightning_duration:
             return 0.0
-        # 真实闪电双脉冲回击（主闪 + 110ms 后次闪）
+        # 真实闪电双脉冲回击（主闪 + 110ms 后次闪），按物理距离衰减闪光强度
         p1 = math.exp(-((age - 0.032) / 0.036) ** 2)
         p2 = 0.78 * math.exp(-((age - 0.145) / 0.055) ** 2)
         tail = 0.22 * max(0.0, 1.0 - age / self._lightning_duration)
-        return max(0.0, min(1.0, max(p1, p2) + tail * 0.25))
+        raw = max(0.0, min(1.0, max(p1, p2) + tail * 0.25))
+        return max(0.0, min(1.0, raw * self._lightning_flash_gain))
 
-    def trigger_lightning_now(self, *, azimuth_deg: float | None = None) -> WeatherSnapshot:
-        """立即触发一道闪电并排程滚雷（供雷暴章节自动演进或测试验证）。"""
+    def trigger_lightning_now(
+        self,
+        *,
+        azimuth_deg: float | None = None,
+        distance_m: float | None = None,
+    ) -> WeatherSnapshot:
+        """立即触发一道闪电并按真实声速（343 m/s）排程近/中/远对应延迟与响度的滚雷。"""
         self._lightning_seq += 1
         self._lightning_age = 0.0
-        self._lightning_duration = 0.34 + 0.12 * self._next_rand01()
+        self._lightning_duration = 0.34 + 0.14 * self._next_rand01()
         self._lightning_azimuth = (
             float(azimuth_deg)
             if azimuth_deg is not None
-            else -26.0 + 52.0 * self._next_rand01()
+            else -30.0 + 60.0 * self._next_rand01()
         )
-        # 声速延迟 0.25..1.10 s 后滚雷炸响，距离越近雷声越强
-        delay = 0.25 + 0.85 * self._next_rand01()
-        self._pending_thunder_s = delay
-        self._pending_thunder_strength = max(0.55, min(1.0, 1.12 - delay * 0.42))
-        self._lightning_cooldown = 3.2 + 3.8 * self._next_rand01()
+
+        # 采样忽近忽远的真实落雷距离，并避免连续两道落在同一距离档位
+        if distance_m is not None:
+            dist_m = max(60.0, min(2200.0, float(distance_m)))
+            tier = 0 if dist_m < 340.0 else (1 if dist_m < 920.0 else 2)
+        else:
+            u = self._next_rand01()
+            tier = 0 if u < 0.36 else (1 if u < 0.70 else 2)
+            if tier == self._last_thunder_tier:
+                tier = (tier + (1 if self._next_rand01() < 0.5 else 2)) % 3
+            r = self._next_rand01()
+            if tier == 0:
+                # 近距震耳劈雷：85–285 m，声速延迟 0.25–0.83 s
+                dist_m = 85.0 + 200.0 * r
+            elif tier == 1:
+                # 中距裂空滚雷：380–840 m，声速延迟 1.11–2.45 s
+                dist_m = 380.0 + 460.0 * r
+            else:
+                # 远山沉闷闷雷：1020–1720 m，声速延迟 2.97–5.01 s
+                dist_m = 1020.0 + 700.0 * r
+
+        self._last_thunder_tier = tier
+        self._lightning_distance_m = dist_m
+        self._lightning_flash_gain = 1.00 if tier == 0 else (0.82 if tier == 1 else 0.58)
+
+        # 真实物理声速传播延迟（c = 343 m/s）与随距离反比衰减的震撼响度
+        delay_s = dist_m / 343.0
+        if tier == 0:
+            strength = max(0.88, min(1.00, 1.03 - (dist_m - 85.0) / 1600.0))
+        elif tier == 1:
+            strength = max(0.64, min(0.85, 0.85 - (dist_m - 380.0) / 2200.0))
+        else:
+            strength = max(0.36, min(0.56, 0.56 - (dist_m - 1020.0) / 3600.0))
+
+        self._pending_thunders.append((delay_s, dist_m, strength, self._lightning_azimuth, tier))
+        self._lightning_cooldown = 2.8 + 3.6 * self._next_rand01()
         self._current = self._evaluate(lightning_flash=self._compute_flash(), thunder_trigger=False, thunder_strength=0.0)
         return self._current
 
@@ -323,6 +435,9 @@ class DynamicWeatherDirector:
             else:
                 self._phase = (self._phase + math.copysign(step, diff)) % float(CHAPTER_COUNT)
             self._last_station_m = float(station_m)
+        elif self._locked:
+            # 锁定单章模式：保持当前天时与季节不变，仅持续演进微风、雨丝与雷暴闪电
+            self._last_station_m = float(station_m) if driving else None
         else:
             delta_phase = 0.0
             if driving:
@@ -338,18 +453,32 @@ class DynamicWeatherDirector:
                 delta_phase = float(CHAPTER_COUNT) * (dt / MENU_CYCLE_TIME_S)
             self._phase = (self._phase + delta_phase) % float(CHAPTER_COUNT)
 
-        # 2) 雷暴期电闪雷鸣调度
+        # 2) 雷暴期电闪雷鸣调度（支持远近多道雷声并发传播，不互相覆盖）
         if self._lightning_age < 10.0:
             self._lightning_age += dt
 
         thunder_trigger = False
         thunder_strength = 0.0
-        if self._pending_thunder_s >= 0.0:
-            self._pending_thunder_s -= dt
-            if self._pending_thunder_s <= 0.0:
-                self._pending_thunder_s = -1.0
+        thunder_distance_m = self._lightning_distance_m
+        thunder_azimuth = self._lightning_azimuth
+        thunder_tier = 1
+        if self._pending_thunders:
+            still_pending: list[tuple[float, float, float, float, int]] = []
+            arrived: list[tuple[float, float, float, float, int]] = []
+            for rem_s, dist_m, strength, az_deg, tier in self._pending_thunders:
+                rem_s -= dt
+                if rem_s <= 0.0:
+                    arrived.append((rem_s, dist_m, strength, az_deg, tier))
+                else:
+                    still_pending.append((rem_s, dist_m, strength, az_deg, tier))
+            self._pending_thunders = still_pending
+            if arrived:
+                # 若同帧多道到达，优先触发最强一道，其余延后一拍顺次播放
+                arrived.sort(key=lambda item: item[2], reverse=True)
+                _, thunder_distance_m, thunder_strength, thunder_azimuth, thunder_tier = arrived[0]
                 thunder_trigger = True
-                thunder_strength = self._pending_thunder_strength
+                for extra in arrived[1:]:
+                    self._pending_thunders.append((0.06, extra[1], extra[2], extra[3], extra[4]))
 
         prelim = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
         if prelim.storm_intensity >= 0.45:
@@ -364,10 +493,22 @@ class DynamicWeatherDirector:
             lightning_flash=flash,
             thunder_trigger=thunder_trigger,
             thunder_strength=thunder_strength,
+            thunder_distance_m=thunder_distance_m,
+            thunder_azimuth=thunder_azimuth,
+            thunder_tier=thunder_tier,
         )
         return self._current
 
-    def _evaluate(self, *, lightning_flash: float, thunder_trigger: bool, thunder_strength: float) -> WeatherSnapshot:
+    def _evaluate(
+        self,
+        *,
+        lightning_flash: float,
+        thunder_trigger: bool,
+        thunder_strength: float,
+        thunder_distance_m: float | None = None,
+        thunder_azimuth: float | None = None,
+        thunder_tier: int = 1,
+    ) -> WeatherSnapshot:
         p = self._phase % float(CHAPTER_COUNT)
         idx0 = math.floor(p) % CHAPTER_COUNT
         idx1 = (idx0 + 1) % CHAPTER_COUNT
@@ -407,21 +548,31 @@ class DynamicWeatherDirector:
             lightning_azimuth=float(self._lightning_azimuth),
             lightning_seq=int(self._lightning_seq),
             asphalt_mu=max(0.65, min(1.0, _lerp(c0.asphalt_mu, c1.asphalt_mu, blend))),
+            night_factor=max(0.0, min(1.0, _lerp(c0.night_factor, c1.night_factor, blend))),
+            locked=bool(self._locked),
+            lightning_distance_m=float(self._lightning_distance_m),
             thunder_trigger=bool(thunder_trigger),
             thunder_strength=float(thunder_strength),
+            thunder_distance_m=float(
+                self._lightning_distance_m if thunder_distance_m is None else thunder_distance_m
+            ),
+            thunder_azimuth=float(
+                self._lightning_azimuth if thunder_azimuth is None else thunder_azimuth
+            ),
+            thunder_tier=int(thunder_tier),
         )
 
 
 def format_weather_packet(snap: WeatherSnapshot | None) -> bytes:
-    """将动态天时快照编码为单行 UDP `WEATHER` 数据包（末尾 UTF-8 标签）。"""
+    """将动态天时快照编码为单行 UDP `WEATHER` 数据包（兼容旧前 20 字段 + night_factor + locked + UTF-8 标签）。"""
     if snap is None or not snap.active:
-        return b"WEATHER 0 0 0 0 0 0.15 0 0 0.08 -30 -120 5800 4200 0.15 0 0 0 0 1.00 \n"
+        return b"WEATHER 0 0 0 0 0 0.15 0 0 0.08 -30 -120 5800 4200 0.15 0 0 0 0 1.00 0.000 0 \n"
     line = (
         f"WEATHER 1 {snap.season_phase:.4f} {snap.rain_intensity:.4f} {snap.storm_intensity:.4f} "
         f"{snap.snow_coverage:.4f} {snap.wind_strength:.4f} {snap.leaf_rate:.4f} {int(snap.leaf_kind)} "
         f"{snap.road_wetness:.4f} {snap.sun_pitch:.3f} {snap.sun_yaw:.3f} {snap.sun_temp:.1f} "
         f"{snap.sun_intensity:.1f} {snap.sun_glow:.4f} {snap.lightning_flash:.4f} "
         f"{snap.lightning_azimuth:.2f} {int(snap.lightning_seq)} {int(snap.chapter_index)} "
-        f"{snap.asphalt_mu:.3f} {snap.label}\n"
+        f"{snap.asphalt_mu:.3f} {snap.night_factor:.4f} {1 if snap.locked else 0} {snap.label}\n"
     )
     return line.encode("utf-8")

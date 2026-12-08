@@ -1,7 +1,7 @@
 """Small, display-independent state types shared by vehicle simulation code."""
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from powertrain import PowertrainState
 from suspension import SuspensionState
@@ -131,6 +131,11 @@ class WheelDynamicsState:
     force_rolling_radius: float = 0.0
 
 
+_DEFAULT_DYNAMICS = DynamicsState()
+_DEFAULT_TRACTION = TractionState()
+_DEFAULT_STABILITY = StabilityState()
+
+
 @dataclass(frozen=True)
 class CarState:
     position: tuple[float, float, float]
@@ -147,7 +152,7 @@ class CarState:
     gear: int = 1
     acceleration: float = 0.0
     lateral_acceleration: float = 0.0
-    dynamics: DynamicsState = field(default_factory=DynamicsState)
+    dynamics: DynamicsState = _DEFAULT_DYNAMICS
     active: bool = True
     generation: int = 0
     signal: int = 0
@@ -159,9 +164,9 @@ class CarState:
     brake_states: tuple[BrakeState, ...] = ()
     abs_enabled: bool = False
     tcs_enabled: bool = False
-    traction_state: TractionState = field(default_factory=TractionState)
+    traction_state: TractionState = _DEFAULT_TRACTION
     esc_enabled: bool = False
-    stability_state: StabilityState = field(default_factory=StabilityState)
+    stability_state: StabilityState = _DEFAULT_STABILITY
     powertrain_state: PowertrainState | None = None
     suspension_state: SuspensionState | None = None
     orientation: tuple = (1., 0., 0., 0.)  # 完成物理步的body→world四元数，Hamilton标量在前。

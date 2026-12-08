@@ -341,6 +341,9 @@ class GameSettingsStore:
         self.ghost_default = True
         self.show_diagnostics = False
         self.pause_on_focus_loss = True
+        # 全局动态天时偏好（支持自动四季流转或锁定单章）
+        self.weather_mode = "auto"
+        self.weather_chapter = 0
 
     def _parse(self, data):
         invalid = False
@@ -418,6 +421,14 @@ class GameSettingsStore:
                 setattr(self, field_name, data[field_name])
             elif field_name in data:
                 invalid = True
+        if data.get("weather_mode") in ("auto", "locked"):
+            self.weather_mode = data["weather_mode"]
+        elif "weather_mode" in data:
+            invalid = True
+        if type(data.get("weather_chapter")) is int and 0 <= data["weather_chapter"] < 7:
+            self.weather_chapter = data["weather_chapter"]
+        elif "weather_chapter" in data:
+            invalid = True
         if invalid:
             self.notice = "部分游戏设置无效，已恢复为默认值"
 
@@ -503,6 +514,8 @@ class GameSettingsStore:
             self.ghost_default = True
             self.show_diagnostics = False
             self.pause_on_focus_loss = True
+            self.weather_mode = "auto"
+            self.weather_chapter = 0
         else:
             raise ValueError(f"Unknown settings category: {category}")
         return self.save()
@@ -526,6 +539,8 @@ class GameSettingsStore:
             "ghost_default": self.ghost_default,
             "show_diagnostics": self.show_diagnostics,
             "pause_on_focus_loss": self.pause_on_focus_loss,
+            "weather_mode": self.weather_mode,
+            "weather_chapter": self.weather_chapter,
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

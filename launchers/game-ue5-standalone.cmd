@@ -8,5 +8,10 @@ if not exist "%UE5_EXE%" (
     pause
     exit /b 1
 )
+tasklist /FI "IMAGENAME eq CoastalCareerUE-Win64-Shipping.exe" 2>nul | find /I "CoastalCareerUE-Win64-Shipping.exe" >nul
+if not errorlevel 1 (
+    echo [CoastalDrive UE5] Game is already running; skipping duplicate launch.
+    exit /b 0
+)
 start "" /D "%UE5_DIR%" "%UE5_EXE%" -ResX=1600 -ResY=900 -windowed
 endlocal

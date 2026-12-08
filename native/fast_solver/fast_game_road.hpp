@@ -39,6 +39,8 @@ struct GameRoadSample {
     double x = 0., y = 0., z = 0.;
     double heading = 0.; // degrees
     double grade = 0.;   // degrees
+    double bank_deg = 0.; // 弯道横坡/超高（度，正值抬高右侧路面）
+    double local_asphalt_half = 0.;
     double tangent[3] = {0., 1., 0.};
     double right[3] = {1., 0., 0.};
     double normal[3] = {0., 0., 1.};
@@ -93,6 +95,28 @@ public:
     double total_length() const { return total_length_; }
     double advance() const { return advance_; }
 
+    // 零 ABI 破坏扩展：为折线道路逐点设置弯道超高（bank_deg）与局部路面半宽（asphalt_half_widths）
+    void set_profile(const double* bank_deg, const double* half_widths, int count) {
+        point_bank_deg_.clear();
+        point_half_width_.clear();
+        const int n = static_cast<int>(points_.size());
+        if (n >= 2 && count == n) {
+            if (bank_deg) {
+                point_bank_deg_.resize(n);
+                for (int i = 0; i < n; ++i) {
+                    point_bank_deg_[i] = std::clamp(bank_deg[i], -15.0, 15.0);
+                }
+            }
+            if (half_widths) {
+                point_half_width_.resize(n);
+                for (int i = 0; i < n; ++i) {
+                    point_half_width_[i] = std::clamp(half_widths[i], 3.2, 16.0);
+                }
+            }
+        }
+        reset_hints();
+    }
+
     double heading_at(double s) const {
         if (kind_ != GameRoadKind::HighwayCurve) return sample_at(s).heading;
         const double idx = std::floor(s / kCellLength);
@@ -143,9 +167,10 @@ public:
         }
         if (kind_ == GameRoadKind::PolylineOpen && points_.size() >= 2) {
             const double len = static_cast<double>(points_.size() - 1);
-            double cx, cy, cz, h, g;
+            double cx, cy, cz, h, g, b_deg = 0., ah = asphalt_half_;
             if (s < 0. || s > len) {
-                const auto& p = (s < 0.) ? points_.front() : points_.back();
+                const int end_i = (s < 0.) ? 0 : static_cast<int>(points_.size()) - 1;
+                const auto& p = points_[end_i];
                 const double extra = (s < 0.) ? s : (s - len);
                 const double a = p.heading * kDegToRad;
                 cx = p.x - extra * std::sin(a);
@@ -153,6 +178,8 @@ public:
                 cz = p.z;
                 h = p.heading;
                 g = 0.;
+                if (!point_bank_deg_.empty()) b_deg = point_bank_deg_[end_i];
+                if (!point_half_width_.empty()) ah = point_half_width_[end_i];
             } else {
                 const int i = std::min(static_cast<int>(s), static_cast<int>(points_.size()) - 2);
                 const double t = s - i;
@@ -163,15 +190,22 @@ public:
                 cz = a.z + (b.z - a.z) * t;
                 h = blend_angle(a.heading, b.heading, t);
                 g = a.grade + (b.grade - a.grade) * t;
+                if (!point_bank_deg_.empty()) {
+                    b_deg = point_bank_deg_[i] + (point_bank_deg_[i + 1] - point_bank_deg_[i]) * t;
+                }
+                if (!point_half_width_.empty()) {
+                    ah = point_half_width_[i] + (point_half_width_[i + 1] - point_half_width_[i]) * t;
+                }
             }
-            const double rad = h * kDegToRad;
-            out.x = cx + lateral * std::cos(rad);
-            out.y = cy + lateral * std::sin(rad);
-            out.z = cz;
             out.heading = h;
             out.grade = g;
+            out.bank_deg = b_deg;
+            out.local_asphalt_half = ah;
             fill_frame(out);
-            out.on_asphalt = std::fabs(lateral) <= asphalt_half_;
+            out.x = cx + lateral * out.right[0];
+            out.y = cy + lateral * out.right[1];
+            out.z = cz + lateral * out.right[2];
+            out.on_asphalt = std::fabs(lateral) <= ah;
             return out;
         }
         if (kind_ == GameRoadKind::PolylineClosed && points_.size() >= 2) {
@@ -179,6 +213,20 @@ public:
         }
         fill_frame(out);
         return out;
+    }
+
+    // 3D 高度感知 + 局部弧长连续投影：在多层高架立交与叠层盘山路杜绝跨层误吸附
+    GameRoadSample project_3d(double x, double y, double z, double s_hint = 0., bool has_s_hint = false) const {
+        if (kind_ == GameRoadKind::Straight) {
+            return sample_at(y, x);
+        }
+        if (kind_ == GameRoadKind::HighwayCurve) {
+            return has_s_hint ? project_near(x, y, s_hint) : project(x, y);
+        }
+        if (points_.size() >= 2) {
+            return project_polyline(x, y, z, true, &polyline_hint_, s_hint, has_s_hint);
+        }
+        return sample_at(y, x);
     }
 
     GameRoadSample project(double x, double y) const {
@@ -200,12 +248,12 @@ public:
             const double lat = (x - p.x) * p.right[0] + (y - p.y) * p.right[1];
             return sample_at(s, lat);
         }
-        if (points_.size() >= 2) return project_polyline(x, y);
+        if (points_.size() >= 2) return project_polyline(x, y, 0., false, nullptr, 0., false);
         return sample_at(y, x);
     }
 
-    // 热启动 O(1) 投影：已知上拍弧长 s_hint 时，1–2 次切线牛顿步即可精确收敛，避免重复全局搜索
-    GameRoadSample project_near(double x, double y, double s_hint) const {
+    // 热启动 O(1) 投影：已知上拍弧长 s_hint 时，1–2 次切线牛顿步或局部折线窗口精确收敛
+    GameRoadSample project_near(double x, double y, double s_hint, double z = 0., bool use_z = false) const {
         if (kind_ == GameRoadKind::Straight) {
             return sample_at(y, x);
         }
@@ -223,14 +271,13 @@ public:
                 if (std::fabs(corr) < 1e-4) break;
             }
             const double lat = (x - p.x) * p.right[0] + (y - p.y) * p.right[1];
-            // 直接复用中心点样本拼出带横向偏移的结果，省去一次额外 sample_at！
             p.lateral = lat;
             p.x += lat * p.right[0];
             p.y += lat * p.right[1];
             p.on_asphalt = std::fabs(lat) <= asphalt_half_;
             return p;
         }
-        if (points_.size() >= 2) return project_polyline(x, y, &polyline_hint_, s_hint);
+        if (points_.size() >= 2) return project_polyline(x, y, z, use_z, &polyline_hint_, s_hint, true);
         return project(x, y);
     }
 
@@ -251,10 +298,10 @@ public:
             return;
         }
         for (int i = 0; i < 4; ++i) {
-            const double x = centers[i][0], y = centers[i][1];
+            const double x = centers[i][0], y = centers[i][1], z = centers[i][2];
             const GameRoadSample s = points_.size() >= 2
-                ? project_polyline(x, y, &wheel_polyline_hints_[i], wheel_s_hint_[i])
-                : has_wheel_s_hint_ ? project_near(x, y, wheel_s_hint_[i]) : project(x, y);
+                ? project_polyline(x, y, z, true, &wheel_polyline_hints_[i], wheel_s_hint_[i], has_wheel_s_hint_)
+                : has_wheel_s_hint_ ? project_near(x, y, wheel_s_hint_[i], z, true) : project(x, y);
             wheel_s_hint_[i] = s.s;
             out_asphalt[i] = s.on_asphalt;
             double z_ground = s.z;
@@ -298,7 +345,7 @@ public:
         if (wheel_planes_ready_ && lane >= 0) {
             plane = wheel_planes_[lane & 3];
         } else {
-            const GameRoadSample s = project(center[0], center[1]);
+            const GameRoadSample s = project_3d(center[0], center[1], center[2]);
             double z_ground = s.z;
             if (std::fabs(s.lateral) > shoulder_half_) {
                 const double over = std::min(1.0, (std::fabs(s.lateral) - shoulder_half_) / 0.8);
@@ -398,12 +445,24 @@ private:
         s.tangent[0] = -sh * cg;
         s.tangent[1] = ch * cg;
         s.tangent[2] = sg;
-        s.right[0] = ch;
-        s.right[1] = sh;
-        s.right[2] = 0.;
-        s.normal[0] = sh * sg;
-        s.normal[1] = -ch * sg;
-        s.normal[2] = cg;
+        if (std::fabs(s.bank_deg) > 1e-6) {
+            const double b = s.bank_deg * kDegToRad;
+            const double cb = std::cos(b), sb = std::sin(b);
+            const double n0x = sh * sg, n0y = -ch * sg, n0z = cg;
+            s.right[0] = ch * cb + n0x * sb;
+            s.right[1] = sh * cb + n0y * sb;
+            s.right[2] = n0z * sb;
+            s.normal[0] = -ch * sb + n0x * cb;
+            s.normal[1] = -sh * sb + n0y * cb;
+            s.normal[2] = n0z * cb;
+        } else {
+            s.right[0] = ch;
+            s.right[1] = sh;
+            s.right[2] = 0.;
+            s.normal[0] = sh * sg;
+            s.normal[1] = -ch * sg;
+            s.normal[2] = cg;
+        }
     }
 
     static Surface make_horizontal_plane(double z) {
@@ -462,52 +521,121 @@ private:
         }
         const double seg_l = seg_len_[i];
         const double t = seg_l > 0. ? std::clamp((sw - cum_s_[i]) / seg_l, 0., 1.) : 0.;
+        const int i_next = (i + 1) % n;
         const auto& a = points_[i];
-        const auto& b = points_[(i + 1) % n];
+        const auto& b = points_[i_next];
         const double cx = a.x + (b.x - a.x) * t;
         const double cy = a.y + (b.y - a.y) * t;
         const double cz = a.z + (b.z - a.z) * t;
         const double h = blend_angle(a.heading, b.heading, t);
         const double g = a.grade + (b.grade - a.grade) * t;
-        const double rad = h * kDegToRad;
+        double b_deg = 0., ah = asphalt_half_;
+        if (!point_bank_deg_.empty()) {
+            b_deg = point_bank_deg_[i] + (point_bank_deg_[i_next] - point_bank_deg_[i]) * t;
+        }
+        if (!point_half_width_.empty()) {
+            ah = point_half_width_[i] + (point_half_width_[i_next] - point_half_width_[i]) * t;
+        }
         out.s = sw;
         out.lateral = lateral;
-        out.x = cx + lateral * std::cos(rad);
-        out.y = cy + lateral * std::sin(rad);
-        out.z = cz;
         out.heading = h;
         out.grade = g;
+        out.bank_deg = b_deg;
+        out.local_asphalt_half = ah;
         fill_frame(out);
-        out.on_asphalt = std::fabs(lateral) <= asphalt_half_;
+        out.x = cx + lateral * out.right[0];
+        out.y = cy + lateral * out.right[1];
+        out.z = cz + lateral * out.right[2];
+        out.on_asphalt = std::fabs(lateral) <= ah;
         return out;
     }
 
     struct PolylineHint {
         int nearest = -1;
         std::uint64_t cell = 0;
-        double x = 0., y = 0., s = 0., safe_motion = 0.;
+        double x = 0., y = 0., z = 0., s = 0., safe_motion = 0.;
     };
 
-    GameRoadSample project_polyline(double x, double y, PolylineHint* hint = nullptr, double s_hint = 0.) const {
+    int segment_index_for_s(double s) const {
+        const int n = static_cast<int>(points_.size());
+        if (kind_ == GameRoadKind::PolylineClosed) {
+            if (total_length_ <= 0.) return 0;
+            double sw = std::fmod(s, total_length_);
+            if (sw < 0.) sw += total_length_;
+            const auto it = std::upper_bound(cum_s_.begin(), cum_s_.end(), sw);
+            return std::clamp(static_cast<int>(it - cum_s_.begin()) - 1, 0, n - 1);
+        }
+        return std::clamp(static_cast<int>(std::floor(s)), 0, std::max(0, n - 2));
+    }
+
+    GameRoadSample project_polyline(double x, double y, double z = 0., bool use_z = false,
+                                    PolylineHint* hint = nullptr, double s_hint = 0.,
+                                    bool has_s_hint = false) const {
         const int n = static_cast<int>(points_.size());
         const bool closed = kind_ == GameRoadKind::PolylineClosed;
         const int count = closed ? n : n - 1;
         const int stride = closed ? 2 : 8;
+        constexpr double kZWeight = 6.0;
+
+        // 1) 优先在已知弧长 s_hint 局部窗口内连续追踪：多层立交上下层绝不跨层吸附
+        if (has_s_hint && count > 0) {
+            const int base_seg = segment_index_for_s(s_hint);
+            const int win = 48;
+            double best_score = INFINITY, best_err2d = INFINITY, best_dz = INFINITY, best_s = 0.;
+            int best_seg = base_seg;
+            for (int off = -win; off <= win; ++off) {
+                const int raw_i = base_seg + off;
+                if (!closed && (raw_i < 0 || raw_i >= count)) continue;
+                const int i = closed ? ((raw_i % n) + n) % n : raw_i;
+                const auto& a = points_[i];
+                const auto& b = points_[(i + 1) % n];
+                const double dx = b.x - a.x, dy = b.y - a.y;
+                const double denom = dx * dx + dy * dy;
+                const double t = denom > 0. ? std::clamp(((x - a.x) * dx + (y - a.y) * dy) / denom, 0., 1.) : 0.;
+                const double ex = x - a.x - t * dx, ey = y - a.y - t * dy;
+                const double err2d = ex * ex + ey * ey;
+                const double ez = use_z ? (z - (a.z + (b.z - a.z) * t)) : 0.;
+                const double score = err2d + (use_z ? kZWeight * ez * ez : 0.);
+                if (score < best_score) {
+                    best_score = score;
+                    best_err2d = err2d;
+                    best_dz = std::fabs(ez);
+                    best_seg = i;
+                    best_s = closed ? cum_s_[i] + seg_len_[i] * t : i + t;
+                }
+            }
+            const double max_lat_accept = shoulder_half_ + 10.0;
+            if (best_err2d <= max_lat_accept * max_lat_accept && (!use_z || best_dz <= 4.5)) {
+                const auto center = closed ? sample_polyline_closed(best_s, 0., best_seg) : sample_at(best_s);
+                if (hint) {
+                    hint->nearest = best_seg;
+                    hint->s = center.s;
+                    hint->x = x;
+                    hint->y = y;
+                    hint->z = z;
+                }
+                const double hr = center.heading * kDegToRad;
+                const double lat = (x - center.x) * std::cos(hr) + (y - center.y) * std::sin(hr);
+                return closed ? sample_polyline_closed(best_s, lat, best_seg) : sample_at(best_s, lat);
+            }
+        }
+
+        // 2) 全局 3D 加权网格搜索（用于首次出生、长距瞬移或越界回退）
         const int cx = static_cast<int>(std::floor(x / 32.));
         const int cy = static_cast<int>(std::floor(y / 32.));
         const auto cell = cell_key(cx, cy);
 
         int nearest = -1;
         double best_coarse = INFINITY, second = INFINITY;
-        // 同一网格内，位移小于最近与次近距离差的一半时，粗搜索结果必然相同。
-        if (hint && hint->nearest >= 0 && cell == hint->cell && std::fabs(s_hint - hint->s) <= 8. &&
+        if (!use_z && hint && hint->nearest >= 0 && cell == hint->cell && std::fabs(s_hint - hint->s) <= 8. &&
             std::hypot(x - hint->x, y - hint->y) < hint->safe_motion) {
             nearest = hint->nearest;
         }
         const bool reused = nearest >= 0;
         const auto check_coarse = [&](int i) {
             const double dx = points_[i].x - x, dy = points_[i].y - y;
-            const double d2 = dx * dx + dy * dy;
+            const double dz = use_z ? (points_[i].z - z) : 0.;
+            const double d2 = dx * dx + dy * dy + (use_z ? kZWeight * dz * dz : 0.);
             if (d2 < best_coarse) {
                 second = best_coarse;
                 best_coarse = d2;
@@ -540,7 +668,8 @@ private:
             const double denom = dx * dx + dy * dy;
             const double t = denom > 0. ? std::clamp(((x - a.x) * dx + (y - a.y) * dy) / denom, 0., 1.) : 0.;
             const double ex = x - a.x - t * dx, ey = y - a.y - t * dy;
-            const double err = ex * ex + ey * ey;
+            const double ez = use_z ? (z - (a.z + (b.z - a.z) * t)) : 0.;
+            const double err = ex * ex + ey * ey + (use_z ? kZWeight * ez * ez : 0.);
             if (err < best) {
                 best = err;
                 best_segment = i;
@@ -548,7 +677,6 @@ private:
             }
         }
         if (!closed) {
-            // 开放道路两端按原切线外推。
             for (int end_idx = 0; end_idx < 2; ++end_idx) {
                 const auto& p = (end_idx == 0) ? points_.front() : points_.back();
                 const double origin = (end_idx == 0) ? 0. : static_cast<double>(n - 1);
@@ -556,7 +684,8 @@ private:
                 const double extra = -(x - p.x) * std::sin(a) + (y - p.y) * std::cos(a);
                 if ((end_idx == 0 && extra < 0.) || (end_idx == 1 && extra > 0.)) {
                     const double lat = (x - p.x) * std::cos(a) + (y - p.y) * std::sin(a);
-                    const double err = lat * lat;
+                    const double ez = use_z ? (z - p.z) : 0.;
+                    const double err = lat * lat + (use_z ? kZWeight * ez * ez : 0.);
                     if (err < best) {
                         best = err;
                         best_s = origin + extra;
@@ -566,12 +695,12 @@ private:
         }
         if (hint && best > shoulder_half_ * shoulder_half_) {
             *hint = {};
-            if (reused) return project(x, y);
+            if (reused) return project_3d(x, y, z);
         } else if (hint && !reused) {
             const double nearest_distance = std::sqrt(best_coarse);
             const double next_distance = std::sqrt(second);
             const double safe_motion = std::min(16., 0.5 * (next_distance - nearest_distance));
-            *hint = {nearest, cell, x, y, best_s, safe_motion};
+            *hint = {nearest, cell, x, y, z, best_s, safe_motion};
         }
 
         const auto center = closed ? sample_polyline_closed(best_s, 0., best_segment) : sample_at(best_s);
@@ -589,6 +718,8 @@ private:
     double total_length_ = 0.;
     std::vector<double> y_table_;
     std::vector<GameRoadPoint> points_;
+    std::vector<double> point_bank_deg_;
+    std::vector<double> point_half_width_;
     std::vector<double> seg_len_, cum_s_;
     std::unordered_map<std::uint64_t, std::vector<int>> grid_;
     Surface flat_surface_{};

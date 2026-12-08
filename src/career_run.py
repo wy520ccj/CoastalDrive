@@ -4,9 +4,16 @@ import math
 from dataclasses import dataclass, replace
 
 from career import EVENT_BY_ID
+from ue5_career import UE5_EVENT_BY_ID
 
 GATE_HALF_WIDTH = 2.6
 ROAD_HALF_WIDTH = 8.5
+
+
+def _resolve_career_event(event_id: str):
+    if event_id in UE5_EVENT_BY_ID:
+        return UE5_EVENT_BY_ID[event_id]
+    return EVENT_BY_ID[event_id]
 
 
 @dataclass(frozen=True)
@@ -26,7 +33,7 @@ class CareerResult:
 
 class CareerRun:
     def __init__(self, event_id, start_progress, config):
-        self.event, self.config = EVENT_BY_ID[event_id], config
+        self.event, self.config = _resolve_career_event(event_id), config
         self.snapshot = CareerResult(event_id, start_progress)
         self.previous = (0., 0., 0.)
 

@@ -13,6 +13,7 @@ from race import GameMode
 from short_braking import MAX_DISTANCE, ShortBraking
 from slalom_lesson import GATES, SlalomLesson, SlalomResult
 from sprint_run import SprintResult, SprintRun
+from ue5_career import UE5_EVENT_BY_ID
 from vehicle_config import body_center
 
 
@@ -70,7 +71,8 @@ class HighwayRun:
         self.snapshot = HighwayResult(challenge=challenge, running=True)
         self.career = None if career_event_id is None else CareerRun(career_event_id, progress, vehicle_config)
         if self.career is not None:
-            self.snapshot = replace(self.snapshot, challenge=True, target=EVENT_BY_ID[career_event_id].distance,
+            ev = UE5_EVENT_BY_ID.get(career_event_id) or EVENT_BY_ID[career_event_id]
+            self.snapshot = replace(self.snapshot, challenge=True, target=ev.distance,
                                     career=self.career.snapshot)
         self.braking = None if braking_scores is None else BrakingLesson(progress, braking_scores, record_scores=record_scores)
         if braking_scores is not None and short_braking:

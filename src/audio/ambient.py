@@ -6,8 +6,11 @@ import math
 
 from panda3d.core import Filename
 
-# 全部 9 张 UE5 地图的自然生态氛围混音权重
+# 三大旗舰地图与兼容旧地图的自然生态氛围混音权重
 MAP_AMBIENCE: dict[str, dict[str, float]] = {
+    "coastal-corridor": {"ocean_waves": 0.22, "forest_birds": 0.14, "valley_stream": 0.08},
+    "mountain-touge": {"forest_birds": 0.24, "valley_stream": 0.18, "meadow_breeze": 0.12},
+    "metro-interchange": {"ocean_waves": 0.12, "meadow_breeze": 0.10},
     "coast-club": {"ocean_waves": 0.24},
     "coast-final": {"ocean_waves": 0.27},
     "coastal-loop": {"ocean_waves": 0.25},
@@ -45,6 +48,8 @@ class AmbientAudio:
                     self.sounds[name] = snd
         self.levels = dict.fromkeys(self.LAYERS, 0.0)
         self.playing = dict.fromkeys(self.LAYERS, False)
+        self._last_vol = dict.fromkeys(self.LAYERS, -1.0)
+        self._last_spray_rate = -1.0
 
     def update(
         self,
@@ -98,14 +103,21 @@ class AmbientAudio:
                 self.playing[name] = False
                 self.levels[name] = 0.0
                 vol = 0.0
-            snd.setVolume(vol)
+            if abs(vol - self._last_vol[name]) > 5e-4 or (vol == 0.0 and self._last_vol[name] != 0.0):
+                snd.setVolume(vol)
+                self._last_vol[name] = vol
             if name == "wet_spray" and self.playing[name]:
-                snd.setPlayRate(0.84 + 0.34 * min(1.0, abs(speed) / 36.0))
+                rate = 0.84 + 0.34 * min(1.0, abs(speed) / 36.0)
+                if abs(rate - self._last_spray_rate) > 1e-3:
+                    snd.setPlayRate(rate)
+                    self._last_spray_rate = rate
 
     def stop(self) -> None:
         for name, snd in self.sounds.items():
             if self.playing[name]:
                 snd.stop()
-            snd.setVolume(0.0)
+            if self._last_vol[name] != 0.0:
+                snd.setVolume(0.0)
+                self._last_vol[name] = 0.0
             self.levels[name] = 0.0
             self.playing[name] = False

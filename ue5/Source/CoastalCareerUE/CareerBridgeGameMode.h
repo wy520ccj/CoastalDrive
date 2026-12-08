@@ -280,7 +280,7 @@ struct FAiDriverItem
     int32 Generation = 1;
     FString Algo = TEXT("ppo");
     int32 HiddenDim = 96;
-    FString ScenarioId = TEXT("expressway-amber");
+    FString ScenarioId = TEXT("coastal-corridor");
     FString SurfaceId = TEXT("dry");
     int32 TotalSteps = 0;
     double BestDistanceM = 0.0;
@@ -447,17 +447,6 @@ struct FAiGhostCompareState
     double RecvSec = -10.0;
 };
 
-struct FAdsHudState
-{
-    bool bActive = false;
-    FString AgentName;
-    FString Behavior;
-    FString SensorMode;
-    float MinTtc = 99.0f;
-    float LatJerk = 0.0f;
-    double RecvSec = -10.0;
-};
-
 struct FDynamicWeatherState
 {
     bool bActive = false;
@@ -479,6 +468,8 @@ struct FDynamicWeatherState
     int32 LightningSeq = 0;
     int32 ChapterIndex = 0;
     float AsphaltMu = 1.0f;
+    float NightFactor = 0.0f;
+    bool bLocked = false;
     FString Label;
 };
 
@@ -546,11 +537,11 @@ public:
     FString AiLicenseTierNote;
     bool bHasAiWeakestExam = false;
     FAiLicenseItem AiWeakestExamItem;
-    FString AiTrainingScenarioId = TEXT("expressway-amber");
+    FString AiTrainingScenarioId = TEXT("coastal-corridor");
     FString AiTrainingScenarioName = TEXT("暮金红岩弯坡高速");
     FString AiTrainingSurfaceId = TEXT("dry");
     FString AiTrainingSurfaceName = TEXT("干爽沥青");
-    FString AiHistoryScenarioId = TEXT("expressway-amber");
+    FString AiHistoryScenarioId = TEXT("coastal-corridor");
     FString AiHistorySurfaceId = TEXT("dry");
     FString AiTrainingAlgo = TEXT("ppo");
     int32 AiTrainingHiddenDim = 96;
@@ -613,7 +604,6 @@ public:
     }
     FAiXrayState AiXray;
     FAiGhostCompareState AiGhostCompare;
-    FAdsHudState AdsHud;
     FDynamicWeatherState WeatherState;
     TArray<FAiChallengeItem> AiChallenges;
     TArray<FString> AiDriverStyleTags;
@@ -628,12 +618,18 @@ public:
     FAiEvoHudState AiEvoHud;
     FAiRaceHudState AiRaceHud;
     FAiCoachHudState AiCoachHud;
-    bool IsDynamicWeatherActive() const { return WeatherState.bActive || ActiveMapId == TEXT("four-seasons"); }
+    bool IsDynamicWeatherActive() const { return WeatherState.bActive || true; }
     void CycleDynamicWeatherChapter();
+    void ToggleDynamicWeatherLock();
+    void SetDynamicWeatherMode(const FString& Mode, int32 ChapterIdx = -1, bool bInstant = true);
+    FString WeatherMode = TEXT("auto");
+    int32 WeatherChapterPref = 0;
     int32 HeadlightMode = 0;       // 0=自动, 1=常亮, 2=关闭
     bool bHeadlightsLit = false;   // 当前车灯实际亮起状态
     void CycleHeadlightMode();
     FString GetHeadlightStatusLabel() const;
+    FString GetHeadlightShortLabel() const;
+    float GetWeatherSwitchPulse() const;
     bool IsAiXrayFresh() const;
     bool IsAiGhostCompareFresh() const;
     bool IsAiEvoFresh() const;
@@ -641,8 +637,7 @@ public:
     bool IsAiCoachFresh() const;
     bool IsAiTrainingBusy() const { return AiTrainingStatus == TEXT("running") || AiTrainingStatus == TEXT("stopping"); }
     void OpenAiTraining();
-    void LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount);
-    void LaunchAiDemoRecord(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount);
+    void LaunchAiTrialOnScenario(const FString& ScenarioId, const FString& SurfaceId, int32 TrafficCount, const FString& ChallengeId = TEXT(""));
     void LaunchAiLiveEvolution(const FString& ChallengeId, const FString& ScenarioId, const FString& SurfaceId,
         const FString& StylePreset, const FString& InitMode, int32 TrafficCount);
     void LaunchAiGrandPrix(const FString& ScenarioId, const FString& SurfaceId);
@@ -657,11 +652,11 @@ public:
 
     // 视图模型
     FString RunMode = TEXT("career");
-    FString ActiveEventId = TEXT("coast-sprint");
+    FString ActiveEventId = TEXT("coast-first-drive");
     FString EventKind = TEXT("sprint");
-    FString EventName = TEXT("沿海冲刺");
-    FString EventGoal = TEXT("完成900米沿海组合弯");
-    FString EventTip = TEXT("长右弯后接紧凑左右弯，入弯前刹车，出弯再加速。");
+    FString EventName = TEXT("海岸初驶");
+    FString EventGoal = TEXT("在樱风初晴的海滨长廊冲过 600 m 终点");
+    FString EventTip = TEXT("平稳给油提速，沿三车道海滨长廊顺着弯势保持流畅走线。");
     TArray<FVector2D> ActiveEventGates;
     double ActiveGateHalfWidthM = 2.6;
     double CareerStartProgressM = 8.0;
@@ -673,8 +668,8 @@ public:
     double EventBestSeconds = 0.0;
     int32 TotalCareerStars = 0;
     int32 TotalCareerCredits = 0;
-    FString RecommendedEventId = TEXT("coast-sprint");
-    FString RecommendedEventName = TEXT("沿海冲刺");
+    FString RecommendedEventId = TEXT("coast-first-drive");
+    FString RecommendedEventName = TEXT("海岸初驶");
 
     FString ActiveCarId = TEXT("gr86-2022-premium-6mt");
     FString ActiveCarName = TEXT("GR86 Premium");
@@ -732,13 +727,13 @@ public:
     int32 FpsLimitIdx = 2;   // 0=60, 1=90, 2=120, 3=不限
 
     FString StatusNotice;
-    FString ActiveMapId = TEXT("coast-club");
-    FString ActiveUeLevel = TEXT("/Game/CoastSprint/CoastSprint");
-    FString ActiveSplineName = TEXT("CoastSprint");
-    FString ActiveMapName = TEXT("沿海冲刺");
-    FString ActiveMapTheme = TEXT("午后晴海悬崖");
-    FString SelectedMapId = TEXT("coast-club");
-    FString SelectedEndlessMapId = TEXT("four-seasons");
+    FString ActiveMapId = TEXT("coastal-corridor");
+    FString ActiveUeLevel = TEXT("/Game/Maps/FourSeasons/FourSeasons");
+    FString ActiveSplineName = TEXT("FourSeasons");
+    FString ActiveMapName = TEXT("海滨山海长廊");
+    FString ActiveMapTheme = TEXT("山海高速 · 全景视野");
+    FString SelectedMapId = TEXT("coastal-corridor");
+    FString SelectedEndlessMapId = TEXT("coastal-corridor");
     FString TrafficDensity = TEXT("normal"); // "light" | "normal" | "busy"
     bool bEndlessChallenge = false;
     double EndlessDistanceM = 0.0;
@@ -762,7 +757,7 @@ public:
 
     int32 HomeSelectedCard = 0;       // 0=生涯赛事, 1=无限高速, 2=自由探索
     int32 BoardChapter = 1;           // 0=初次上路, 1=俱乐部挑战, 2=海岸杯
-    FString SelectedEventId = TEXT("coast-sprint");
+    FString SelectedEventId = TEXT("coast-first-drive");
     int32 GarageSubTab = 0;           // 0=我的车辆, 1=车身颜色, 2=改装套件, 3=专业调校
     int32 SettingsCategory = 0;       // 0=画面, 1=声音, 2=驾驶辅助, 3=镜头与界面
     FString SettingsDetailTitle = TEXT("显示模式");
@@ -820,6 +815,8 @@ public:
     bool IsHudToastVisible() const { return !HudToastText.IsEmpty() && Elapsed < HudToastExpireTime; }
     FString GetHudToastText() const { return HudToastText; }
     bool IsHighwayHud() const { return RunMode == TEXT("endless") || RunMode == TEXT("distance_challenge"); }
+    bool IsEndlessTilesActive() const { return bEndlessTilesActive; }
+    bool IsClosedLoopMap() const { return ActiveMapId == TEXT("mountain-touge") || ActiveMapId == TEXT("metro-interchange") || ActiveMapId == TEXT("coastal-loop"); }
     double GetHudTime() const { return Elapsed; }
     FVector GetHudCarWorldPosition() const { return CarPosCm + FVector(CellShiftCm, 0.0, 0.0); }
     double GetHudCarYaw() const { return CarRot.Yaw; }
@@ -931,6 +928,18 @@ private:
     UPROPERTY()
     TArray<TObjectPtr<UMaterialInstanceDynamic>> CareerMarkerMIDs;
 
+    struct FCareerMarkerSlotCache
+    {
+        FVector LocCm = FVector::ZeroVector;
+        FRotator Rot = FRotator::ZeroRotator;
+        FVector Scale = FVector::ZeroVector;
+        FLinearColor Color = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+        FLinearColor BaseTint = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+        float Gain = -1.0f;
+        bool bValid = false;
+    };
+    TArray<FCareerMarkerSlotCache> CareerMarkerCache;
+
     TArray<FCareerWorldCallout> CareerWorldCallouts;
 
     UPROPERTY()
@@ -948,9 +957,62 @@ private:
     UPROPERTY()
     TObjectPtr<USpotLightComponent> HeadRoadFillLight;
 
+    // 独立 NPC 自动车灯材质与近距 4 辆 NPC 车真实前照光束池（不受玩家手动关灯影响，夜间/暴雨/隧道自动点亮）
+    UPROPERTY()
+    TObjectPtr<UMaterialInstanceDynamic> NpcHeadLampMat;
+
+    UPROPERTY()
+    TObjectPtr<UMaterialInstanceDynamic> NpcTailLampMat;
+
+    static constexpr int32 MAX_NPC_HEAD_LIGHTS = 4;
+    UPROPERTY()
+    TObjectPtr<AActor> DynamicLightPoolRoot;
+
+    UPROPERTY()
+    TArray<TObjectPtr<USpotLightComponent>> NpcHeadLights;
+    float NpcHeadLightAppliedCd[MAX_NPC_HEAD_LIGHTS] = { -1.f, -1.f, -1.f, -1.f };
+    int8 NpcHeadLightAppliedTone[MAX_NPC_HEAD_LIGHTS] = { -1, -1, -1, -1 };
+
+    // 都会全线固定真实物理路灯与隧道顶灯群（永久锚定在每盏灯头正下方，缓存坐标避免每帧查询）
+    UPROPERTY()
+    TObjectPtr<AActor> MetroFixedLightsRoot;
+
+    UPROPERTY()
+    TArray<TObjectPtr<UPointLightComponent>> MetroFixedStreetLights;
+    TArray<FVector> MetroFixedStreetLightPosCm;
+
+    UPROPERTY()
+    TArray<TObjectPtr<UPointLightComponent>> MetroFixedTunnelLights;
+    TArray<FVector> MetroFixedTunnelLightPosCm;
+
+    bool bAnyMetroStreetLightVisible = false;
+    bool bAnyMetroTunnelLightVisible = false;
+    float AppliedMetroStreetLightMix = -1.0f;
+    FVector LastMetroLightsCamPosCm = FVector(1e9, 1e9, 1e9);
+    FVector LastMetroLightsCamFwd = FVector::ZeroVector;
+    float LastMetroLightsDarkMix = -1.0f;
+    bool bWeatherFxRootVisible = false;
+    float LastAppliedCamExp = -999.0f;
+    float LastAppliedCamBloom = -999.0f;
+    float LastAppliedCamBloomThresh = -999.0f;
+
+    // UDP 控制包按状态变更即时发送 + 低频心跳（零输入延迟，减少 4x-10x 宿主唤醒）
+    int32 LastSentKeysMask = -1;
+    bool bLastSentAnalog = false;
+    double LastSentAnalogThrottle = -1.0;
+    double LastSentAnalogBrake = -1.0;
+    double LastSentAnalogSteer = -9.0;
+    double LastSentCtrlTimeSec = -10.0;
+
+    // 窗口失焦或最小化时自动限帧至 20 FPS 降低后台 GPU/CPU 功耗与发热
+    bool bBackgroundThrottled = false;
+    float CachedUserFpsLimit = 120.0f;
+
     bool bAppliedHeadlightVisible = false;
     bool bAppliedHeadlightStorm = false;
     float AppliedHeadlightGain = -1.0f;
+    float AppliedNpcHeadGain = -1.0f;
+    float AppliedNpcTailGain = -1.0f;
 
     FVehicleLampRig PlayerLamps;
     TMap<FString, FVehicleVisualAsset> VehicleCatalog;
@@ -1007,6 +1069,11 @@ private:
     TWeakObjectPtr<UExponentialHeightFogComponent> ActiveHeightFog;
     TWeakObjectPtr<UVolumetricCloudComponent> ActiveVolumetricCloud;
 
+    UPROPERTY(Transient)
+    TObjectPtr<UMaterialInstanceDynamic> ActiveVolumetricCloudMID;
+
+    float CloudPlanetOffsetKm = 0.0f;
+
     TArray<TPair<TWeakObjectPtr<USkyLightComponent>, float>> CalibratedSkyLights;
 
     // 四季山海长廊 3D 落叶/花瓣/雪花、倾盆斜雨与多分支电弧闪电渲染池
@@ -1047,8 +1114,22 @@ private:
     bool bWeatherRainVisible = false;
     bool bWeatherBoltVisible = false;
     bool bWeatherSprayVisible = false;
+    int32 LastActiveLeaves = 0;
+    int32 LastActiveRain = 0;
+    bool bCachedIsTougeMap = false;
+    bool bCachedIsMetroMap = false;
+    bool bAppliedSunCastShadow = true;
+    bool bAnyTrafficVisible = false;
+    bool bAnyAiFleetVisible = false;
+    bool bAnyCareerMarkerVisible = false;
+    bool bAnyAdsDebugVisible = false;
     int32 RenderedLightningSeq = 0;
     float LastCloudStorm = -1.0f;
+    float LastCloudBottomKm = -1.0f;
+    float LastCloudHeightKm = -1.0f;
+    float LastCloudCoverage = -99.0f;
+    float LastCloudDensity = -1.0f;
+    float LastCloudFlash = -1.0f;
     float LastSunRotPitch = 999.0f;
     float LastSunRotYaw = 999.0f;
     float LastSunAppliedIntensity = -1.0f;
@@ -1057,6 +1138,8 @@ private:
     float LastWeatherAppliedAtmoSunset = -1.0f;
     float LastWeatherAppliedAtmoSnow = -1.0f;
     float LastWeatherAppliedAtmoFlash = -1.0f;
+    float LastWeatherAppliedAtmoNight = -1.0f;
+    float LastWeatherAppliedAtmoSeason = -1.0f;
     float LastWeatherAppliedRoadWetness = -1.0f;
     FLinearColor LastWeatherAppliedSunGlowCol = FLinearColor(-1.f, -1.f, -1.f, -1.f);
     FLinearColor LastWeatherAppliedPuddleTint = FLinearColor(-1.f, -1.f, -1.f, -1.f);
@@ -1066,7 +1149,11 @@ private:
     int32 RequestedWeatherChapter = -1;
     bool bRequestedWeatherLightning = false;
     bool bAppliedRequestedWeather = false;
-    float LastWeatherScalars[6] = { -1.f, -1.f, -1.f, -1.f, -1.f, -1.f };
+    float LastWeatherScalars[11] = { -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f };
+    double WeatherWindPhase = 0.0;
+    float LastWeatherWorldOriginShiftM = -99999.0f;
+    double WeatherSwitchPulseTime = -10.0;
+    int32 LastDynamicIslandChapter = -1;
 
     float ActiveRoadWetness = 0.60f;
     float ActiveSunGlowBase = 0.22f;
@@ -1320,7 +1407,6 @@ private:
     void ParseAdTrajPacket(const FString& Payload);
     void ParseAdObsPacket(const FString& Payload, bool bPerception);
     void ParseAdPredPacket(const FString& Payload);
-    void ParseAdHudPacket(const FString& Payload);
     void UpdateAdsDebugVisuals();
     void TickOfflineCameraCapture(float DeltaSeconds);
 
@@ -1341,6 +1427,8 @@ private:
     void UpdateGhostVisual(float DeltaSeconds);
     void PrewarmTrafficPool();
     void EnsureTrafficSlotModel(FTrafficCarActorSlot& Slot, int32 ModelIdx);
+    void EnsureDynamicLightPools();
+    void UpdateMetroStreetLights();
     void UpdateTrafficVisuals(float DeltaSeconds);
     void LoadSplineFallback();
     void InitUdpBridge();

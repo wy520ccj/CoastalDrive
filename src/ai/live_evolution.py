@@ -17,7 +17,7 @@ import numpy as np
 
 from ai.highway_env import CoastalHighwayEnv, action_to_control
 from ai.observation import OBS_DIM
-from ai.policy_runtime import MLPPolicyRuntime, modulate_driving_action
+from ai.policy_runtime import MLPPolicyRuntime
 from ai.ppo_training import (
     WEIGHT_NAMES,
     _Adam,
@@ -37,6 +37,7 @@ from ai.scenarios import (
     RewardConfig,
     TrainingScenarioSpec,
     evaluate_challenge_outcome,
+    resolve_scenario_id,
 )
 from vehicle_state import FIXED_DT, Control
 
@@ -93,7 +94,7 @@ class LiveEvolutionSession:
         driver_id: str,
         driver_name: str,
         base_policy: MLPPolicyRuntime | None,
-        scenario_id: str = "coast-club",
+        scenario_id: str = "coastal-corridor",
         surface_id: str = "dry",
         traffic: int | None = None,
         style_preset: str = "balanced",
@@ -114,8 +115,18 @@ class LiveEvolutionSession:
             surface_id = self.challenge.surface_id
             if traffic is None:
                 traffic = self.challenge.traffic
-        self.scenario: TrainingScenarioSpec = SCENARIO_BY_ID.get(scenario_id, SCENARIO_BY_ID["coast-club"])
+        self.scenario: TrainingScenarioSpec = SCENARIO_BY_ID[resolve_scenario_id(scenario_id)]
         self.surface = SURFACE_BY_ID.get(surface_id, SURFACE_BY_ID["dry"])
+        self.traffic_scenario = (
+            int(self.challenge.traffic_scenario)
+            if self.challenge is not None
+            else int(self.scenario.traffic_scenario)
+        )
+        self.traffic_intensity = (
+            float(self.challenge.traffic_intensity)
+            if self.challenge is not None
+            else float(self.scenario.traffic_intensity)
+        )
         self.traffic = (
             int(self.scenario.default_traffic)
             if traffic is None
@@ -158,12 +169,12 @@ class LiveEvolutionSession:
             mean = (
                 base_policy.obs_mean.copy()
                 if base_policy.obs_mean is not None
-                else np.zeros(48, dtype=np.float32)
+                else np.zeros(OBS_DIM, dtype=np.float32)
             )
             std = (
                 base_policy.obs_std.copy()
                 if base_policy.obs_std is not None
-                else np.ones(48, dtype=np.float32)
+                else np.ones(OBS_DIM, dtype=np.float32)
             )
             self.hidden_dim = int(base_policy.W0.shape[1])
             self._sigma = 0.055
@@ -263,10 +274,11 @@ class LiveEvolutionSession:
             "substeps": 6,
             "asphalt_mu": self.surface.asphalt_mu,
             "wind": self.surface.wind,
-            "traffic_scenario": self.scenario.traffic_scenario,
-            "traffic_intensity": self.scenario.traffic_intensity,
+            "traffic_scenario": self.traffic_scenario,
+            "traffic_intensity": self.traffic_intensity,
             "reward_config": self.reward_cfg,
             "seed": self.episode_seed,
+            "road_seed": self.scenario.road_seed,
         }
         if self.vehicle_config is not None:
             kwargs["vehicle_config"] = self.vehicle_config
@@ -463,16 +475,7 @@ class LiveEvolutionSession:
             slot.ou_noise[0] = 0.78 * slot.ou_noise[0] + 0.625 * std0 * float(eps[0])
             slot.ou_noise[1] = 0.78 * slot.ou_noise[1] + 0.625 * std1 * float(eps[1])
             raw_act = np.clip(raw_act + slot.ou_noise, -0.98, 0.98).astype(np.float32)
-        exec_act = raw_act
-        if self.style_preset != "balanced":
-            exec_act, _ = modulate_driving_action(
-                obs,
-                raw_act,
-                style_preset=self.style_preset,
-                coach_command=0,
-                asphalt_mu=self.surface.asphalt_mu,
-            )
-        return exec_act, raw_act
+        return raw_act, raw_act
 
     def _predict_action(self, params: dict[str, np.ndarray], obs: np.ndarray) -> np.ndarray:
         x = np.clip((obs - self.obs_mean) * self._inv_safe_std, -4.0, 4.0)
@@ -481,14 +484,6 @@ class LiveEvolutionSession:
         act = np.tanh(h2 @ params["W2"] + params["b2"])
         if act.dtype != np.float32:
             act = act.astype(np.float32)
-        if self.style_preset != "balanced":
-            act, _ = modulate_driving_action(
-                obs,
-                act,
-                style_preset=self.style_preset,
-                coach_command=0,
-                asphalt_mu=self.surface.asphalt_mu,
-            )
         return act
 
     def _finish_slot_control_frame(

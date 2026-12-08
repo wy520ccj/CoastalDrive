@@ -8,11 +8,10 @@ import numpy as np
 
 from ai.highway_env import action_to_control, instantaneous_reward_terms
 from ai.observation import (
-    ASPHALT_HALF_WIDTH,
     FRONT_RANGE_M,
-    LANE_CENTERS,
     REAR_RANGE_M,
     extract_observation_from_raw,
+    lane_centers_for_width,
 )
 from ai.policy_runtime import MLPPolicyRuntime
 from ai.rule_policy import RuleBaselinePolicy
@@ -32,43 +31,42 @@ def compute_xray_metrics(
     steer_delta: float = 0.0,
     r_overtake: float = 0.0,
 ) -> dict:
-    """从统一 48 维观测和 2 维动作解析 AI 当前感知与单步奖励拆分。"""
+    """从统一 44 维 v2 观测和 2 维动作解析 AI 当前感知与单步奖励拆分。"""
     speed_mps = max(0.0, float(obs[0]) * 50.0)
     speed_kmh = speed_mps * 3.6
     ay = float(obs[2]) * 12.0
     on_asphalt = float(obs[8]) > 0.5
-    road_lat = float(obs[12]) * ASPHALT_HALF_WIDTH
-    curv_near = float(obs[20]) / 50.0
-    curv_mid = float(obs[21]) / 50.0
-    curv_far = float(obs[22]) / 50.0
+    half_w = max(2.8, float(obs[15]) * 7.0)
+    road_lat = float(obs[12]) * half_w
+    curv_near = float(obs[23]) / 50.0
+    curv_mid = float(obs[24]) / 50.0
+    curv_far = float(obs[25]) / 50.0
 
-    front_gaps = []
-    rear_gaps = []
+    front_center = float(obs[28]) * FRONT_RANGE_M
+    front_left = float(obs[32]) * FRONT_RANGE_M
+    front_right = float(obs[36]) * FRONT_RANGE_M
+    rear_center = float(obs[40]) * REAR_RANGE_M
+    front_gaps = [front_left, front_center, front_right]
+    rear_gaps = [REAR_RANGE_M, rear_center, REAR_RANGE_M]
+
     min_ttc = 99.0
-    for lane in range(3):
-        base = 24 + lane * 8
-        fg = float(obs[base + 0]) * FRONT_RANGE_M
-        frv = float(obs[base + 1]) * 40.0
-        rg = float(obs[base + 4]) * REAR_RANGE_M
-        front_gaps.append(fg)
-        rear_gaps.append(rg)
-        front_lat = LANE_CENTERS[lane] + float(obs[base + 2]) * 4.5
-        if has_traffic and 0.0 < fg <= 95.0 and abs(front_lat - road_lat) < 2.2:
-            closing = -frv
-            if closing > 0.5:
-                ttc = max(0.05, (fg - 4.3) / closing)
-                min_ttc = min(min_ttc, ttc)
+    if has_traffic and 0.0 < front_center <= 95.0:
+        closing = -(float(obs[29]) * 40.0)
+        if closing > 0.5:
+            min_ttc = min(min_ttc, max(0.05, (front_center - 4.3) / closing))
 
     steer = float(np.clip(action[0], -1.0, 1.0))
     accel = float(np.clip(action[1], -1.0, 1.0))
     rc = reward_cfg.clamped()
 
-    heading_error = float(obs[13]) * 0.5
-    lane_off = min(abs(road_lat - c) for c in LANE_CENTERS) if has_traffic else abs(road_lat)
+    heading_error = float(obs[16]) * 0.5
+    lanes = lane_centers_for_width(half_w)
+    lane_off = min(abs(road_lat - c) for c in lanes) if has_traffic else abs(road_lat)
     r_safety, r_lane, r_smooth = instantaneous_reward_terms(
         rc, speed=speed_mps, lat=road_lat, lane_offset=lane_off, heading_err_rad=heading_error,
         ay=ay, steer_delta=steer_delta, on_asphalt=on_asphalt, min_ttc=min_ttc, asphalt_mu=asphalt_mu,
         ahead_curv=max(abs(curv_near), abs(curv_mid), abs(curv_far)),
+        asphalt_half_width=half_w,
     )
     # 单帧观测只能估计进度，无法判断已完成的超车或终止事件。
     r_speed = 0.14 * speed_mps * 0.05 * math.cos(heading_error) * rc.speed_weight
@@ -265,7 +263,7 @@ def record_reference_ghost_with_meta(
                 float(raw.steering),
                 float(raw.speed),
             )
-            obs = extract_observation_from_raw(raw, sim.road)
+            obs = extract_observation_from_raw(raw, sim.road, asphalt_mu=asphalt_mu)
             action, _ = policy.predict(obs, dt=0.05)
             sim.step_fast_control(action_to_control(action), substeps=6, dt=FIXED_DT)
             if int(sim._raw.collisions) > 0:
