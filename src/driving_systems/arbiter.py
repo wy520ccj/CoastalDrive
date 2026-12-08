@@ -31,8 +31,9 @@ def validate_profile_compatibility(
     }
     if coordinated:
         notes.append("协调 ABS-DYC 已接管原厂 ABS 与 ESC")
+    valid_presets = (*PRESET_LABELS, "custom")
     for selected, options, label in (
-        (profile.preset_name, PRESET_LABELS, "预设"),
+        (profile.preset_name, valid_presets, "预设"),
         (profile.planner_id, PLANNERS, "规划器"),
         (profile.tracker_id, TRACKERS, "跟踪器"),
         (profile.assist_mode, ASSIST_MODES, "局部辅助"),

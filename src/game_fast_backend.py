@@ -639,6 +639,8 @@ class FastGameSimulation:
         self.traffic_input_config = traffic_input_config
         self.controller_profile = validate_controller_profile(controller_profile)
         self._chassis_controller = None
+        self._coord_wheel_abs: tuple[bool, bool, bool, bool] = (False, False, False, False)
+        self._coord_dyc_active: bool = False
         self.last_vehicle_command: VehicleCommand = VehicleCommand()
         self.wind = wind
         self.asphalt_mu = max(0.25, min(1.3, float(asphalt_mu)))
@@ -867,6 +869,8 @@ class FastGameSimulation:
         self._chassis_sensor = None
         self._coast_beta = None
         self._coast_yaw_int = 0.0
+        self._coord_wheel_abs = (False, False, False, False)
+        self._coord_dyc_active = False
         profile = self.controller_profile
         if profile is None or profile.get("mode") != "coord_abs_dyc":
             self._chassis_controller = None
@@ -881,8 +885,8 @@ class FastGameSimulation:
         options_stub = SimpleNamespace(
             friction=float(self.config.road_friction),
             right_friction=float(self.config.road_friction),
-            abs_enabled=bool(self.config.braking.abs_enabled),
-            esc_enabled=bool(self.config.stability.esc_enabled),
+            abs_enabled=True,
+            esc_enabled=True,
             maneuver="manual",
         )
         initial = self.snapshot()
@@ -940,15 +944,20 @@ class FastGameSimulation:
         self._coast_beta = inp.beta_rad
         # 实际横摆跟随参考值时不因过弯本身加刹车。
         if abs(moment) < 1e-6:
+            self._coord_wheel_abs = (False, False, False, False)
+            self._coord_dyc_active = False
             return command
         caps = wheel_brake_capacities(self.config)
         arms = wheel_yaw_lever_arms_iso(self.config, inp.wheel_steer_rad)
         mu = inp.wheel_mu if inp.wheel_mu is not None else inp.mu_est
-        pressure_limits, _, _ = controller.abs_limiter.step(inp.wheel_kappa, inp.speed_mps, mu, dt)
-        brakes = allocate_coordinated_d(
+        pressure_limits, abs_act, _ = controller.abs_limiter.step(inp.wheel_kappa, inp.speed_mps, mu, dt)
+        alloc = allocate_coordinated_d(
             command.brake, moment, inp, self.config, caps, arms, pressure_limits,
             params, yaw_err_radps=yaw_error,
-        )["pressures"]
+        )
+        brakes = alloc["pressures"]
+        self._coord_wheel_abs = tuple(bool(flag) for flag in abs_act)
+        self._coord_dyc_active = abs(float(alloc.get("mz_alloc_delta_nm", 0.0))) > 60.0 or max(brakes) > 0.03
         return replace(command, wheel_brakes=brakes)
 
 
@@ -1191,9 +1200,22 @@ class FastGameSimulation:
                     self._coast_beta = None
                     self._coast_yaw_int = 0.0
                     cmd = controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
+                    telem = controller.telemetry()
+                    self._coord_wheel_abs = (
+                        bool(telem.get("abs_act_fl", False)),
+                        bool(telem.get("abs_act_fr", False)),
+                        bool(telem.get("abs_act_rl", False)),
+                        bool(telem.get("abs_act_rr", False)),
+                    )
+                    self._coord_dyc_active = abs(float(telem.get("mz_alloc_delta_nm", 0.0))) > 60.0
             else:
                 self._coast_beta = None
                 self._coast_yaw_int = 0.0
+                self._coord_wheel_abs = (False, False, False, False)
+                self._coord_dyc_active = False
+        else:
+            self._coord_wheel_abs = (False, False, False, False)
+            self._coord_dyc_active = False
         self.last_vehicle_command = cmd
 
         c_cmd = self._c_cmd
@@ -1471,7 +1493,8 @@ class FastGameSimulation:
                     force_mode="fast_cpp_game",
                 )
             )
-            abs_i = w_abs[i] > 0.5
+            coord_abs_i = self._coord_wheel_abs[i]
+            abs_i = (w_abs[i] > 0.5) or coord_abs_i
             brakes_l.append(
                 BrakeState(
                     brake_val,
@@ -1479,7 +1502,7 @@ class FastGameSimulation:
                     w_bp[i],
                     kp_i,
                     abs_i,
-                    "abs" if abs_i else "direct",
+                    "coord_abs" if coord_abs_i else ("abs" if abs_i else "direct"),
                     tick,
                 )
             )
@@ -1566,7 +1589,7 @@ class FastGameSimulation:
             tcs_enabled=self._tcs_on,
             traction_state=TractionState(active=bool(raw.tcs_active)),
             esc_enabled=self._esc_on,
-            stability_state=StabilityState(active=bool(raw.esc_active)),
+            stability_state=StabilityState(active=bool(raw.esc_active) or self._coord_dyc_active),
             powertrain_state=powertrain_state,
             orientation=body_q,
         )

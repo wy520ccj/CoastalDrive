@@ -27,6 +27,7 @@ from driving_systems.arbiter import (
     validate_profile_compatibility,
 )
 from driving_systems.catalog import (
+    ASSIST_MODES,
     CHASSIS_MODES,
     TRACKERS,
     VECTOR_CONTRACTS,
@@ -240,7 +241,10 @@ class DrivingSystemRuntime:
             action = np.asarray(action, dtype=float).reshape(2)
             control = action_to_control(action)
             action = np.clip(action, -1.0, 1.0)
-            self._label = label or self.policy_name
+            if label and label not in ("AI 巡航", self.policy_name):
+                self._label = f"{self.policy_name} · {label}"
+            else:
+                self._label = self.policy_name
             if self._manifest["action_contract"] == "direct-2d-v1":
                 return control
 
@@ -252,7 +256,11 @@ class DrivingSystemRuntime:
                 speed_scale=0.90 + float(action[1]) * 0.35,
             )
         self.trajectory = trajectory
-        self._label = trajectory.behavior_label
+        behavior = trajectory.behavior_label
+        if behavior and behavior != self.policy_name:
+            self._label = f"{self.policy_name} · {behavior}" if self.policy_name else behavior
+        else:
+            self._label = self.policy_name
         return self.tracker.compute(frame.ego, trajectory, POLICY_DT)
 
     def step(self, human: Control, dt: float, *, keyboard_override: bool = False) -> Control:
@@ -333,6 +341,15 @@ class DrivingSystemRuntime:
         shadow = self.shadow_control
         chassis = self.profile.chassis
         chassis_key = chassis.mode if chassis.mode == "stock_esc" else f"{chassis.mode}:{chassis.version}:{chassis.feedback}"
+        if self.policy_name:
+            if self.profile.tracker_id in _TRACKERS:
+                stack_label = f"{self.policy_name} ({TRACKERS[self.profile.tracker_id]})"
+            else:
+                stack_label = self.policy_name
+        elif self.profile.assist_mode in ("acc", "lka"):
+            stack_label = ASSIST_MODES[self.profile.assist_mode]
+        else:
+            stack_label = "纯人工驾驶"
         return {
             "control_state": machine.state,
             "blend_alpha": machine.blend_alpha,
@@ -343,7 +360,7 @@ class DrivingSystemRuntime:
             "ai_allowed": machine.ai_allowed,
             "ai_blocked_reason": CAREER_LOCKOUT if not machine.ai_allowed else self.blocked_reason,
             "active_policy_name": self.policy_name,
-            "active_stack_label": TRACKERS[self.profile.tracker_id] if self.profile.tracker_id in _TRACKERS else "",
+            "active_stack_label": stack_label,
             "chassis_label": CHASSIS_MODES.get(chassis_key, chassis_key),
             "shadow_active": machine.state == "SHADOW",
             "notice": machine.notice or "；".join(self.validation.warnings),

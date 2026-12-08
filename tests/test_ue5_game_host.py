@@ -14,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from career_garage import DEFAULT_PAINT, GARAGE_CARS
-from driving_systems.profile import VehicleDrivingSystemProfile
+from driving_systems.profile import ChassisConfig, VehicleDrivingSystemProfile
 from game_fast_backend import FastGameSimulation
 from impact_events import ImpactEvent
 from race import GameMode
@@ -1307,6 +1307,42 @@ def test_flagship_career_snap_progress_weather_isolation_and_slalom_finish(open_
         assert reward["saved"] is True
         assert reward["credits"] == 3 * UE5_EVENT_BY_ID["metro-rush"].reward
         assert len(reward["unlocked"]) > 0
+
+
+def test_driving_system_custom_click_xray_no_flicker_and_coord_guard(open_host):
+    with open_host(map_id="coastal-corridor") as (host, client):
+        # 1) 模拟车库单点编辑（preset_name="custom"）：必须正常保存而非被“未知预设”拒绝
+        custom = VehicleDrivingSystemProfile(
+            preset_name="custom",
+            driver_policy_id="ppo_highway_44d_v1",
+            chassis=ChassisConfig(mode="coord_abs_dyc", version="v4.0", feedback="sensor_ekf"),
+        )
+        st = client.command("set_driving_system", driving_system=custom.to_dict())
+        assert st["driving_system"]["preset_name"] == "custom"
+        assert st["driving_system"]["chassis"]["mode"] == "coord_abs_dyc"
+        assert st["driving_system"]["chassis"]["feedback"] == "sensor_ekf"
+
+        # 2) 在协调 ABS-DYC 启用时从系统设置点击 ABS/ESC 必须显式提示“协调底盘接管”
+        guarded = client.command("toggle_assist", assist="abs")
+        assert "协调底盘接管" in guarded["toast_text"]
+        assert guarded["driving_system"]["chassis"]["abs_enabled"] is True
+
+        # 3) 即使轨迹点列表暂时为空，AIXRAY 也不得误发 AIXRAY 0 闪烁掉线
+        client.command("start_free_drive", traffic_count=0)
+        client.command("toggle_ai_xray")
+        client.command("toggle_ai_shadow")
+        client.control(keys=1)
+        host._step_driving_ticks(FIXED_DT)
+        original_traj = host.driving.build_traj_points
+        host.driving.build_traj_points = lambda: (0, ())
+        try:
+            host._last_drvsys_t = 0.0
+            host._send_snapshot()
+            client.receive(b"AIXRAY 2 ")
+            assert host._ai_xray_was_visible is True
+            assert host._adtraj_was_visible is False
+        finally:
+            host.driving.build_traj_points = original_traj
 
 
 

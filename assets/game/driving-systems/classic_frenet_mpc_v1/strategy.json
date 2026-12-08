@@ -17,5 +17,6 @@
     "mpc",
     "pure_pursuit",
     "stanley"
-  ]
+  ],
+  "eval_summary": "Frenet 格点轨迹规划，可自由搭配 MPC / Pure Pursuit / Stanley"
 }

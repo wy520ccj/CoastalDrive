@@ -4404,12 +4404,12 @@ void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
     if (bHasTraj)
     {
         const FLinearColor TrajCol = (AdsTrajMode == 2)
-            ? FLinearColor(0.98f, 0.24f, 0.18f, 1.0f)
-            : (AdsTrajMode == 1 ? FLinearColor(1.0f, 0.68f, 0.12f, 1.0f) : FLinearColor(0.14f, 0.92f, 0.56f, 1.0f));
+            ? FLinearColor(0.96f, 0.24f, 0.18f, 1.0f)
+            : (AdsTrajMode == 1 ? FLinearColor(0.62f, 0.42f, 0.98f, 1.0f) : FLinearColor(0.10f, 0.86f, 0.62f, 1.0f));
         for (int32 i = 0; i + 1 < AdsTrajWorldPtsCm.Num(); ++i)
         {
-            const FVector P0 = AdsTrajWorldPtsCm[i] - ShiftCm + FVector(0.0, 0.0, 18.0);
-            const FVector P1 = AdsTrajWorldPtsCm[i + 1] - ShiftCm + FVector(0.0, 0.0, 18.0);
+            const FVector P0 = AdsTrajWorldPtsCm[i] - ShiftCm + FVector(0.0, 0.0, 10.0);
+            const FVector P1 = AdsTrajWorldPtsCm[i + 1] - ShiftCm + FVector(0.0, 0.0, 10.0);
             const FVector Delta = P1 - P0;
             const double Len = Delta.Size();
             if (Len < 12.0)
@@ -4418,8 +4418,8 @@ void ACareerBridgeGameMode::UpdateAdsDebugVisuals()
             }
             const FVector MidPt = 0.5 * (P0 + P1);
             const FRotator SegRot = Delta.Rotation();
-            const float AlphaGain = FMath::Lerp(2.8f, 1.1f, float(i) / float(FMath::Max(1, AdsTrajWorldPtsCm.Num() - 1)));
-            AcquireAdsPiece(false, MidPt, SegRot, FVector(Len + 14.0, 92.0, 6.0), TrajCol, AlphaGain, TrajCol * 0.25f);
+            const float AlphaGain = FMath::Lerp(1.15f, 0.38f, float(i) / float(FMath::Max(1, AdsTrajWorldPtsCm.Num() - 1)));
+            AcquireAdsPiece(false, MidPt, SegRot, FVector(Len + 10.0, 56.0, 2.8), TrajCol, AlphaGain, TrajCol * 0.18f);
         }
     }
 

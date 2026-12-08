@@ -596,14 +596,17 @@ class UE5GameHost:
                 self._switch_menu_world(self.active_map)
             else:
                 self._bind_driving_runtime()
+            self.status_notice = f"已保存驾驶系统 · {self.driving.status()['active_stack_label']}"
         elif (
             self.driving.takeover.state in ("MANUAL", "SHADOW")
             and profile.chassis == self.driving.profile.chassis
             and profile.handling_mode == self.driving.profile.handling_mode
         ):
             self._bind_driving_runtime()
+            self.status_notice = f"已更新驾驶系统 · {self.driving.status()['active_stack_label']}"
         else:
             self.status_notice = "已保存，下一场驾驶生效"
+        self._play_cue("select")
         self._state_dirty = True
 
     def _toggle_ai(self, *, shadow: bool = False) -> None:
@@ -1186,15 +1189,16 @@ class UE5GameHost:
         phase_code = self._phase_code()
         countdown_num = math.ceil(self.session.countdown_ticks / 120.0) if phase_code == 1 else 0
         use_mph = 1 if self.settings_store.speed_unit == "mph" else 0
+        coord_chassis = self.vehicle.driving_profile.chassis.mode == "coord_abs_dyc"
         abs_active = any(brake.abs_active for brake in p.brake_states)
         tcs_active = bool(p.traction_state.active)
         esc_active = bool(p.stability_state.active)
         assists = (
-            (1 if self.session.abs_enabled else 0)
+            (1 if (self.session.abs_enabled or coord_chassis) else 0)
             | (2 if abs_active else 0)
             | (4 if self.session.tcs_enabled else 0)
             | (8 if tcs_active else 0)
-            | (16 if self.session.esc_enabled else 0)
+            | (16 if (self.session.esc_enabled or coord_chassis) else 0)
             | (32 if esc_active else 0)
         )
         r, g, b = SKINS[self.paint_index].color
@@ -1465,19 +1469,22 @@ class UE5GameHost:
             f"{int(status['ai_ready'])} {int(status['ai_allowed'])}\n"
         ).encode("ascii"))
 
+        xray_sent = False
+        traj_sent = False
         if self._ai_xray_enabled and self.session.phase == Phase.DRIVING:
             packet = self.driving.build_xray_packet(self.active_map.name)
             if packet != "AIXRAY 0\n" and self._send_bytes(packet.encode("utf-8")):
                 self._ai_xray_was_visible = True
+                xray_sent = True
             mode, points = self.driving.build_traj_points()
             if points:
                 coords = ";".join(f"{x:.3f},{y:.3f},{z:.3f}" for x, y, z in points)
                 if self._send_bytes(f"ADTRAJ {mode} {len(points)}|{coords}\n".encode("ascii")):
                     self._adtraj_was_visible = True
-                return
-        if self._ai_xray_was_visible and self._send_bytes(b"AIXRAY 0\n"):
+                    traj_sent = True
+        if not xray_sent and self._ai_xray_was_visible and self._send_bytes(b"AIXRAY 0\n"):
             self._ai_xray_was_visible = False
-        if self._adtraj_was_visible and self._send_bytes(b"ADTRAJ 0 0|\n"):
+        if not traj_sent and self._adtraj_was_visible and self._send_bytes(b"ADTRAJ 0 0|\n"):
             self._adtraj_was_visible = False
 
     def _send_traffic(self, override_snap=None, now: float | None = None) -> None:
@@ -2222,21 +2229,23 @@ class UE5GameHost:
                     self._play_cue("select")
                     self._state_dirty = True
             elif op == "set_driving_mode":
-                profile = replace(self.vehicle.driving_profile, handling_mode=cmd["mode"], preset_name="lab_custom")
+                profile = replace(self.vehicle.driving_profile, handling_mode=cmd["mode"], preset_name="custom")
                 self._save_driving_profile(profile, validate=False)
-                self._play_cue("select")
             elif op in ("toggle_assist", "set_abs", "set_tcs", "set_esc"):
                 which = cmd.get("assist") if op == "toggle_assist" else op.removeprefix("set_")
                 if which not in ("abs", "tcs", "esc"):
                     raise InvalidCommandValue
                 profile = self.vehicle.driving_profile
+                if profile.chassis.mode == "coord_abs_dyc" and which in ("abs", "esc"):
+                    self._emit_toast("当前已装配协调 ABS-DYC，ABS/ESC 由协调底盘接管")
+                    self._send_state()
+                    return
                 field = f"{which}_enabled"
                 enabled = not getattr(profile.chassis, field) if op == "toggle_assist" else cmd["enabled"]
                 if type(enabled) is not bool:
                     raise InvalidCommandValue
                 chassis = replace(profile.chassis, **{field: enabled})
-                self._save_driving_profile(replace(profile, chassis=chassis, preset_name="lab_custom"), validate=False)
-                self._play_cue("select")
+                self._save_driving_profile(replace(profile, chassis=chassis, preset_name="custom"), validate=False)
             elif op == "toggle_unit":
                 self.settings_store.speed_unit = "mph" if self.settings_store.speed_unit == "kmh" else "kmh"
                 self.settings_store.save()

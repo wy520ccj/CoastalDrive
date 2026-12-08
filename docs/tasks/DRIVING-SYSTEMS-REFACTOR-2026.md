@@ -78,3 +78,18 @@
    2. UE 5.8 Shipping 独立版 0 错编译、Cook 与打包（`BUILD SUCCESSFUL`，`3m 31s`，`939 packages`，`SimBundle 309.3 MB`，零 PyTorch/SB3/Gymnasium/SciPy）；隔离校验 `ISOLATED_SIM_OK`（`coastal-corridor 0.224 ms/tick`、`mountain-touge 0.139 ms/tick`、`metro-interchange 0.203 ms/tick`，`emerg=0`）。
    3. 实机运行打包版采集并逐张肉眼审验 4 组 `1600×900` 截屏（`logs/driving-systems-visual-verify/`）：`01_home_no_academy.png`（无 AI 学院顶栏）、`02_garage_driving_systems.png`（车库「驾驶系统」全分页零裁切无重复项）、`03_drive_ai_active_coast.png`（海滨长廊 PPO AI 接管实驾 + 3D 轨迹带 + 诊断卡）、`04_drive_shadow_touge.png`（云岭盘山影子模式实驾 + 影子诊断与预测轨迹带），全部通过。
 3. **人工体验 Gate**：待用户运行 `launchers/game-ue5-standalone.cmd` 上机实驾体验（车库装配、跨图持久化、`T` / `Shift+T` / 人工硬接管手感与 Lab 发布闭环）后签收。
+
+## 专项打磨与缺陷修复（2026-12-08，基线 `e269159f`）
+
+1. **后端与物理宿主 6 项实测缺陷根治**：
+   1. 修复车库「驾驶系统」分页单点编辑携带 `preset_name="custom"` 被 `src/driving_systems/arbiter.py` 拒绝的阻塞 Bug；修复 `apply_preset("lab_custom", ...)` 空操作问题，未启用协调底盘时默认切至 `coord_abs_dyc v4.0 sensor_ekf` 并保留既有协调版本/反馈源。
+   2. 修复 `tools/ue5/ue5_game_host.py::_send_driving_status()` 轨迹点为空时误发 `AIXRAY 0` 导致诊断卡闪烁掉线的问题，解耦 `AIXRAY` 与 `ADTRAJ` 显隐状态；补齐 `set_driving_system` 保存反馈与 `toggle_assist` 在 `coord_abs_dyc` 启用时的「协调底盘接管」显式提示。
+   3. 修复 `src/driving_systems/runtime.py` X-Ray 诊断卡将直出 PPO 策略笼统显示为「AI 巡航」的问题，改显真实策略名称与动作后缀，并完善 `status()["active_stack_label"]` 覆盖直出、规划跟踪、ACC/LKA 与纯人工。
+   4. 在 `src/game_fast_backend.py` 将 Lab `coord_abs_dyc` 刹车与滑行 DYC 主动介入回写至 `BrakeState.abs_active` / `StabilityState.active`（且不再受旧 `stock_esc` 关闭状态误禁），并在 `SNAP` `assists` 掩码联动右下角 HUD ABS/ESC 指示灯；为 3 份内置 `assets/game/driving-systems/*/strategy.json` 补全精炼实测 `eval_summary`。
+2. **UE5 前端与视觉打磨（`CoastalAtelierUI.cpp`、`CareerBridgeGameMode.cpp`）**：
+   1. 修复 `RebuildGarageDrivingSystemPanel()` 缓存键漏掉 `ChassisFeedback` 导致切换 `truth / sensor_ekf / observer` 不刷新的 Bug；将 L3 底盘区重构为精简双栏切换（原厂底盘电子 vs Lab 协调 ABS-DYC）+ 条件展开版本与反馈源行，首屏整洁呈现。
+   2. 修复主页左下角车辆卡「`掀背 / 四轮驱动`」裁切，并在主页/车库左下车辆条展示当前随车驾驶系统摘要；系统设置「驾驶辅助」在协调底盘模式下同步显示「协调接管」；驾驶底部快捷键栏在智驾可用时动态显示 `T 智驾 · Y 诊断`。
+   3. 调优 3D `ADTRAJ` 轨迹带亮度、厚度与配色（AI 接管青绿、影子模式紫罗兰、告警红，贴地无过曝）。
+3. **验证与实拍**：
+   1. 三旗舰图 × 7 套驾驶组合（`ppo_direct` / `rule_direct` / `frenet_mpc` / `frenet_pp` / `frenet_stanley` / `manual_acc` / `manual_lka`）真实车流压测 **21/21 零碰撞、`emerg=0`**。
+   2. 改动范围 Ruff `0 errors`；新增回归后 8 套核心测试 **188/188 passed**；UE 5.8 Shipping 独立版重编打包 `BUILD SUCCESSFUL`（`4m 0s`，`ISOLATED_SIM_OK`，三图 `0.114–0.190 ms/tick`、`emerg=0`）；已逐张审验新拍 4 组 `1600×900` 截屏（`logs/driving-systems-visual-verify/05_p2_home.png` 至 `08_p2_drive_shadow.png`），全部达标。

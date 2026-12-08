@@ -87,5 +87,8 @@ def apply_preset(preset_name: str, current: VehicleDrivingSystemProfile) -> Vehi
     if preset_name not in PRESETS:
         raise ValueError(f"未知驾驶系统预设：{preset_name!r}")
     if preset_name == "lab_custom":
-        return replace(current, preset_name=preset_name)
+        chassis = current.chassis
+        if chassis.mode != "coord_abs_dyc":
+            chassis = replace(chassis, mode="coord_abs_dyc", version="v4.0", feedback="sensor_ekf")
+        return replace(current, preset_name=preset_name, chassis=chassis)
     return PRESETS[preset_name]

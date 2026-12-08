@@ -1429,8 +1429,11 @@ namespace
                             .Text_Lambda([this]()
                             {
                                 const TCHAR* Reset = GM.IsValid() && GM->RunMode == TEXT("career") ? TEXT("重赛") : TEXT("复位");
+                                const bool bAiAvail = GM.IsValid() && GM->DrivingStatus.bAiAllowed && GM->DrivingStatus.bAiReady;
                                 return FText::FromString(FString::Printf(
-                                    TEXT("C 视角  ·  V 后视  ·  R %s  ·  K 天时  ·  L 车灯  ·  N 电台  ·  H 隐藏"), Reset));
+                                    TEXT("C 视角 · V 后视 · R %s · K 天时 · L 车灯 · N 电台%s · H 隐藏"),
+                                    Reset,
+                                    bAiAvail ? TEXT(" · T 智驾 · Y 诊断") : TEXT("")));
                             })
                             .Font(FReg12).ColorAndOpacity(DarkSub)
                         ]
@@ -2458,11 +2461,11 @@ namespace
                         // 左下角当前车辆信息卡
                         + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(FMargin(28.0f, 0.0f, 0.0f, 18.0f))
                         [
-                            SNew(SBox).WidthOverride(500.0f).HeightOverride(112.0f)
+                            SNew(SBox).WidthOverride(556.0f).HeightOverride(126.0f)
                             [
                                 SNew(SBorder)
                                 .BorderImage(&Surfaces().VehicleStrip)
-                                .Padding(FMargin(20.0f, 12.0f, 16.0f, 12.0f))
+                                .Padding(FMargin(20.0f, 10.0f, 16.0f, 10.0f))
                                 [
                                     SNew(SHorizontalBox)
                                     + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
@@ -2472,7 +2475,7 @@ namespace
                                         [
                                             SNew(SHorizontalBox)
                                             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                                            [ SNew(STextBlock).Text(FText::FromString(TEXT("当前车辆"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                            [ SNew(STextBlock).Text(FText::FromString(TEXT("当前车辆"))).Font(FontRegular(13.0f)).ColorAndOpacity(DarkSub) ]
                                             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(10.0f, 0.0f, 0.0f, 0.0f))
                                             [
                                                 MakePillBadge(
@@ -2485,11 +2488,12 @@ namespace
                                                     SteelBg, SteelText, 12.5f, true)
                                             ]
                                         ]
-                                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 4.0f, 0.0f, 2.0f))
+                                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 3.0f, 0.0f, 2.0f))
                                         [
                                             SNew(STextBlock)
                                             .Text_Lambda([this]() { return FText::FromString(GM.IsValid() ? GM->ActiveCarName : TEXT("GR86 Premium")); })
-                                            .Font(FontBold(22.0f)).ColorAndOpacity(White)
+                                            .Font(FontBold(21.0f)).ColorAndOpacity(White)
+                                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                                         ]
                                         + SVerticalBox::Slot().AutoHeight()
                                         [
@@ -2497,10 +2501,26 @@ namespace
                                             .Text_Lambda([this]()
                                             {
                                                 if (!GM.IsValid()) return FText::GetEmpty();
-                                                return FText::FromString(FString::Printf(TEXT("%d kW  ·  %d kg  ·  %s"),
+                                                return FText::FromString(FString::Printf(TEXT("%d kW · %d kg · %s"),
                                                     GM->ActiveCarPowerKw, GM->ActiveCarMassKg, *GM->ActiveCarCategory));
                                             })
-                                            .Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub)
+                                            .Font(FontRegular(13.0f)).ColorAndOpacity(DarkSub)
+                                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                                        ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 3.0f, 0.0f, 0.0f))
+                                        [
+                                            SNew(STextBlock)
+                                            .Text_Lambda([this]()
+                                            {
+                                                if (!GM.IsValid()) return FText::GetEmpty();
+                                                const FString Stack = GM->DrivingStatus.ActiveStackLabel.IsEmpty()
+                                                    ? TEXT("纯人工驾驶") : GM->DrivingStatus.ActiveStackLabel;
+                                                const FString Chassis = GM->DrivingStatus.ChassisLabel.IsEmpty()
+                                                    ? TEXT("原厂 ABS/TCS/ESC") : GM->DrivingStatus.ChassisLabel;
+                                                return FText::FromString(FString::Printf(TEXT("驾驶系统 · %s · %s"), *Stack, *Chassis));
+                                            })
+                                            .Font(FontRegular(12.0f)).ColorAndOpacity(SteelText)
+                                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                                         ]
                                     ]
                                     + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(10.0f, 0.0f, 0.0f, 0.0f))
@@ -4027,21 +4047,21 @@ namespace
                         ]
                         + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(FMargin(24.0f, 0.0f, 0.0f, 18.0f))
                         [
-                            SNew(SBox).WidthOverride(760.0f).HeightOverride(126.0f)
+                            SNew(SBox).WidthOverride(772.0f).HeightOverride(132.0f)
                             [
                                 SNew(SBorder)
                                 .BorderImage(&Surfaces().VehicleStrip)
-                                .Padding(FMargin(20.0f, 12.0f, 16.0f, 12.0f))
+                                .Padding(FMargin(20.0f, 10.0f, 16.0f, 10.0f))
                                 [
                                     SNew(SHorizontalBox)
-                                    + SHorizontalBox::Slot().FillWidth(0.48f).VAlign(VAlign_Center)
+                                    + SHorizontalBox::Slot().FillWidth(0.50f).VAlign(VAlign_Center)
                                     [
                                         SNew(SVerticalBox)
                                         + SVerticalBox::Slot().AutoHeight()
                                         [
                                             SNew(SHorizontalBox)
                                             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                                            [ SNew(STextBlock).Text(FText::FromString(TEXT("当前座驾"))).Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub) ]
+                                            [ SNew(STextBlock).Text(FText::FromString(TEXT("当前座驾"))).Font(FontRegular(13.0f)).ColorAndOpacity(DarkSub) ]
                                             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(8.0f, 0.0f, 0.0f, 0.0f))
                                             [
                                                 MakePillBadge(
@@ -4054,11 +4074,12 @@ namespace
                                                     SteelBg, SteelText, 12.0f, true)
                                             ]
                                         ]
-                                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 4.0f, 0.0f, 2.0f))
+                                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 3.0f, 0.0f, 2.0f))
                                         [
                                             SNew(STextBlock)
                                             .Text_Lambda([this]() { return FText::FromString(GM.IsValid() ? GM->ActiveCarName : TEXT("GR86 Premium")); })
                                             .Font(FontBold(18.5f)).ColorAndOpacity(White)
+                                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                                         ]
                                         + SVerticalBox::Slot().AutoHeight()
                                         [
@@ -4066,12 +4087,28 @@ namespace
                                             .Text_Lambda([this]()
                                             {
                                                 if (!GM.IsValid()) return FText::GetEmpty();
-                                                return FText::FromString(FString::Printf(TEXT("%s  ·  %s"), *GM->ActiveCarDrive, *GM->ActivePaintName));
+                                                return FText::FromString(FString::Printf(TEXT("%s · %s"), *GM->ActiveCarDrive, *GM->ActivePaintName));
                                             })
-                                            .Font(FontRegular(13.5f)).ColorAndOpacity(DarkSub)
+                                            .Font(FontRegular(13.0f)).ColorAndOpacity(DarkSub)
+                                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                                        ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 3.0f, 0.0f, 0.0f))
+                                        [
+                                            SNew(STextBlock)
+                                            .Text_Lambda([this]()
+                                            {
+                                                if (!GM.IsValid()) return FText::GetEmpty();
+                                                const FString Stack = GM->DrivingStatus.ActiveStackLabel.IsEmpty()
+                                                    ? TEXT("纯人工驾驶") : GM->DrivingStatus.ActiveStackLabel;
+                                                const FString Chassis = GM->DrivingStatus.ChassisLabel.IsEmpty()
+                                                    ? TEXT("原厂 ABS/TCS/ESC") : GM->DrivingStatus.ChassisLabel;
+                                                return FText::FromString(FString::Printf(TEXT("%s · %s"), *Stack, *Chassis));
+                                            })
+                                            .Font(FontRegular(12.0f)).ColorAndOpacity(SteelText)
+                                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                                         ]
                                     ]
-                                    + SHorizontalBox::Slot().FillWidth(0.52f).VAlign(VAlign_Center).Padding(FMargin(14.0f, 0.0f, 12.0f, 0.0f))
+                                    + SHorizontalBox::Slot().FillWidth(0.50f).VAlign(VAlign_Center).Padding(FMargin(14.0f, 0.0f, 12.0f, 0.0f))
                                     [
                                         SNew(SVerticalBox)
                                         + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 0.0f, 0.0f, 4.0f))
@@ -6201,22 +6238,42 @@ namespace
                     });
 
                 AddToggleSettingRow(TEXT("ABS 防抱死制动"), TEXT("全力刹车时保留前轮转向能力"),
-                    [this]() { return (GM.IsValid() && GM->bAbsEnabled) ? TEXT("开启") : TEXT("关闭"); },
-                    TEXT("急刹时防止车轮抱死推头，让你在重刹入弯时仍能修正车头方向。"),
-                    TEXT("默认：开启  ·  下次发车生效"),
-                    [this]() { if (GM.IsValid()) { GM->bAbsEnabled = !GM->bAbsEnabled; GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"abs\"}")); } });
+                    [this]()
+                    {
+                        if (!GM.IsValid()) return FString(TEXT("关闭"));
+                        if (GM->DrivingSystem.ChassisMode == TEXT("coord_abs_dyc")) return FString(TEXT("协调接管"));
+                        return GM->bAbsEnabled ? FString(TEXT("开启")) : FString(TEXT("关闭"));
+                    },
+                    TEXT("急刹时防止车轮抱死推头，让你在重刹入弯时仍能修正车头方向；若在车库启用 Lab 协调 ABS-DYC，将由协调底盘接管。"),
+                    TEXT("默认：开启  ·  随当前车辆保存"),
+                    [this]()
+                    {
+                        if (!GM.IsValid()) return;
+                        if (GM->DrivingSystem.ChassisMode != TEXT("coord_abs_dyc")) GM->bAbsEnabled = !GM->bAbsEnabled;
+                        GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"abs\"}"));
+                    });
 
                 AddToggleSettingRow(TEXT("TCS 牵引力控制"), TEXT("出弯大油门时抑制驱动轮空转"),
                     [this]() { return (GM.IsValid() && GM->bTcsEnabled) ? TEXT("开启") : TEXT("关闭"); },
                     TEXT("加速打滑瞬间平顺控制驱动力，减少大马力后驱车出弯甩尾风险。"),
-                    TEXT("默认：开启  ·  下次发车生效"),
+                    TEXT("默认：开启  ·  随当前车辆保存"),
                     [this]() { if (GM.IsValid()) { GM->bTcsEnabled = !GM->bTcsEnabled; GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"tcs\"}")); } });
 
                 AddToggleSettingRow(TEXT("ESC 车身稳定控制"), TEXT("监测车身偏摆并分轮纠偏"),
-                    [this]() { return (GM.IsValid() && GM->bEscEnabled) ? TEXT("开启") : TEXT("关闭"); },
-                    TEXT("当车辆出现明显转向过度或不足时自动施加差动制动，协助稳住车身姿态。"),
-                    TEXT("默认：开启  ·  下次发车生效"),
-                    [this]() { if (GM.IsValid()) { GM->bEscEnabled = !GM->bEscEnabled; GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"esc\"}")); } });
+                    [this]()
+                    {
+                        if (!GM.IsValid()) return FString(TEXT("关闭"));
+                        if (GM->DrivingSystem.ChassisMode == TEXT("coord_abs_dyc")) return FString(TEXT("协调接管"));
+                        return GM->bEscEnabled ? FString(TEXT("开启")) : FString(TEXT("关闭"));
+                    },
+                    TEXT("当车辆出现明显转向过度或不足时自动施加差动制动，协助稳住车身姿态；若在车库启用 Lab 协调 ABS-DYC，将由协调底盘接管。"),
+                    TEXT("默认：开启  ·  随当前车辆保存"),
+                    [this]()
+                    {
+                        if (!GM.IsValid()) return;
+                        if (GM->DrivingSystem.ChassisMode != TEXT("coord_abs_dyc")) GM->bEscEnabled = !GM->bEscEnabled;
+                        GM->SendJsonCommand(TEXT("{\"op\":\"toggle_assist\",\"assist\":\"esc\"}"));
+                    });
 
                 AddStepperSettingRow(TEXT("手柄转向死区"), TEXT("过滤左摇杆中心微小漂移"),
                     [this]() { return FString::Printf(TEXT("%d%%"), GM.IsValid() ? FMath::RoundToInt(GM->GamepadDeadzone * 100.0) : 10); },
@@ -6289,7 +6346,7 @@ namespace
             const FVehicleDrivingSystemConfig& Cfg = GM->DrivingSystem;
             const FDrivingSystemStatus& St = GM->DrivingStatus;
             const FString Key = FString::Printf(
-                TEXT("%s|%u|%s|%s|%s|%s|%s|%s|%s|%d%d%d%d|%s"),
+                TEXT("%s|%u|%s|%s|%s|%s|%s|%s|%s|%s|%d%d%d%d|%s"),
                 *GM->ActiveCarId,
                 GM->DrivingCatalogRevision,
                 *Cfg.PresetName,
@@ -6299,6 +6356,7 @@ namespace
                 *Cfg.AssistMode,
                 *Cfg.ChassisMode,
                 *Cfg.ChassisVersion,
+                *Cfg.ChassisFeedback,
                 Cfg.bAbsEnabled ? 1 : 0,
                 Cfg.bTcsEnabled ? 1 : 0,
                 Cfg.bEscEnabled ? 1 : 0,
@@ -6536,50 +6594,94 @@ namespace
                 GarageDrivingSystemBox->AddSlot().AutoHeight()[ AsRow ];
             }
 
-            // 4. L3 底盘稳定与辅助控制
+            // 4. L3 底盘稳定与辅助控制（精简双栏切换 + 条件展开版本与反馈源）
             GarageDrivingSystemBox->AddSlot().AutoHeight().Padding(FMargin(0.0f, 4.0f, 0.0f, 6.0f))
             [ SectionLabel(TEXT("L3 · 底盘稳定与辅助系统"), TEXT("启用 Lab 协调 ABS-DYC 四轮制动控制时，系统会自动关闭原厂 ABS/ESC 防止双重调制；切换人工或 AI 接管时底盘配置保持不变。")) ];
 
             const bool bCoordChassis = (Cfg.ChassisMode == TEXT("coord_abs_dyc"));
-            const FString CurChassisKey = bCoordChassis
-                ? FString::Printf(TEXT("coord_abs_dyc:%s:%s"), *Cfg.ChassisVersion, *Cfg.ChassisFeedback)
-                : TEXT("stock_esc");
 
-            TArray<FDrivingNamedOption> ChassisOpts = GM->DrivingChassisModes;
-            if (ChassisOpts.Num() == 0)
+            TSharedRef<SHorizontalBox> ChassisModeRow = SNew(SHorizontalBox);
+            ChassisModeRow->AddSlot().FillWidth(1.0f).Padding(FMargin(0.0f, 0.0f, 4.0f, 6.0f))
+            [
+                MakeChoiceTile(TEXT("原厂底盘电子"), TEXT("ABS / TCS / ESC"), !bCoordChassis ? TEXT("当前") : TEXT(""), !bCoordChassis, true, [this]()
+                {
+                    if (!GM.IsValid()) return;
+                    FVehicleDrivingSystemConfig Next = GM->DrivingSystem;
+                    Next.PresetName = TEXT("custom");
+                    Next.ChassisMode = TEXT("stock_esc");
+                    GM->SendDrivingSystemConfig(Next);
+                })
+            ];
+            ChassisModeRow->AddSlot().FillWidth(1.0f).Padding(FMargin(4.0f, 0.0f, 0.0f, 6.0f))
+            [
+                MakeChoiceTile(TEXT("Lab 协调 ABS-DYC"), TEXT("四轮独立差动制动与防抱死"), bCoordChassis ? TEXT("当前") : TEXT(""), bCoordChassis, true, [this]()
+                {
+                    if (!GM.IsValid()) return;
+                    FVehicleDrivingSystemConfig Next = GM->DrivingSystem;
+                    Next.PresetName = TEXT("custom");
+                    Next.ChassisMode = TEXT("coord_abs_dyc");
+                    if (Next.ChassisVersion != TEXT("v3.0") && Next.ChassisVersion != TEXT("v4.0")) Next.ChassisVersion = TEXT("v4.0");
+                    if (Next.ChassisFeedback != TEXT("truth") && Next.ChassisFeedback != TEXT("sensor_ekf") && Next.ChassisFeedback != TEXT("observer")) Next.ChassisFeedback = TEXT("sensor_ekf");
+                    GM->SendDrivingSystemConfig(Next);
+                })
+            ];
+            GarageDrivingSystemBox->AddSlot().AutoHeight()[ ChassisModeRow ];
+
+            if (bCoordChassis)
             {
-                ChassisOpts.Add({ TEXT("stock_esc"), TEXT("原厂底盘电子 (ABS / TCS / ESC)") });
-                ChassisOpts.Add({ TEXT("coord_abs_dyc:v4.0:truth"), TEXT("Lab 协调 ABS-DYC v4.0 (真值)") });
-                ChassisOpts.Add({ TEXT("coord_abs_dyc:v4.0:sensor_ekf"), TEXT("Lab 协调 ABS-DYC v4.0 (EKF)") });
-                ChassisOpts.Add({ TEXT("coord_abs_dyc:v4.0:observer"), TEXT("Lab 协调 ABS-DYC v4.0 (观测器)") });
-                ChassisOpts.Add({ TEXT("coord_abs_dyc:v3.0:truth"), TEXT("Lab 协调 ABS-DYC v3.0 (正圆)") });
-            }
-            for (const FDrivingNamedOption& COpt : ChassisOpts)
-            {
-                const FString CKey = COpt.Id;
-                const bool bSel = (CurChassisKey == CKey);
-                GarageDrivingSystemBox->AddSlot().AutoHeight().Padding(FMargin(0.0f, 0.0f, 0.0f, 5.0f))
+                TSharedRef<SHorizontalBox> VerRow = SNew(SHorizontalBox);
+                const bool bV4 = (Cfg.ChassisVersion != TEXT("v3.0"));
+                VerRow->AddSlot().FillWidth(1.0f).Padding(FMargin(0.0f, 0.0f, 4.0f, 5.0f))
                 [
-                    MakeChoiceTile(COpt.DisplayName, FString(), bSel ? TEXT("已装配") : TEXT(""), bSel, true, [this, CKey]()
+                    MakeChoiceTile(TEXT("v4.0 摩擦椭圆"), FString(), FString(), bV4, true, [this]()
                     {
                         if (!GM.IsValid()) return;
                         FVehicleDrivingSystemConfig Next = GM->DrivingSystem;
                         Next.PresetName = TEXT("custom");
-                        if (CKey == TEXT("stock_esc"))
-                        {
-                            Next.ChassisMode = TEXT("stock_esc");
-                        }
-                        else
-                        {
-                            TArray<FString> Parts;
-                            CKey.ParseIntoArray(Parts, TEXT(":"), true);
-                            Next.ChassisMode = TEXT("coord_abs_dyc");
-                            Next.ChassisVersion = (Parts.Num() >= 2) ? Parts[1] : TEXT("v4.0");
-                            Next.ChassisFeedback = (Parts.Num() >= 3) ? Parts[2] : TEXT("truth");
-                        }
+                        Next.ChassisMode = TEXT("coord_abs_dyc");
+                        Next.ChassisVersion = TEXT("v4.0");
                         GM->SendDrivingSystemConfig(Next);
                     })
                 ];
+                VerRow->AddSlot().FillWidth(1.0f).Padding(FMargin(4.0f, 0.0f, 0.0f, 5.0f))
+                [
+                    MakeChoiceTile(TEXT("v3.0 正圆"), FString(), FString(), !bV4, true, [this]()
+                    {
+                        if (!GM.IsValid()) return;
+                        FVehicleDrivingSystemConfig Next = GM->DrivingSystem;
+                        Next.PresetName = TEXT("custom");
+                        Next.ChassisMode = TEXT("coord_abs_dyc");
+                        Next.ChassisVersion = TEXT("v3.0");
+                        GM->SendDrivingSystemConfig(Next);
+                    })
+                ];
+                GarageDrivingSystemBox->AddSlot().AutoHeight()[ VerRow ];
+
+                struct FFbDef { const TCHAR* Id; const TCHAR* Name; };
+                const FFbDef Fbs[3] = {
+                    { TEXT("truth"), TEXT("真值反馈") },
+                    { TEXT("sensor_ekf"), TEXT("传感器 EKF") },
+                    { TEXT("observer"), TEXT("状态观测器") },
+                };
+                TSharedRef<SHorizontalBox> FbRow = SNew(SHorizontalBox);
+                for (int32 i = 0; i < 3; ++i)
+                {
+                    const FString FbId(Fbs[i].Id);
+                    const bool bSel = (Cfg.ChassisFeedback == FbId) || (i == 0 && Cfg.ChassisFeedback.IsEmpty());
+                    FbRow->AddSlot().FillWidth(1.0f).Padding(FMargin(i == 0 ? 0.0f : 3.0f, 0.0f, i == 2 ? 0.0f : 3.0f, 6.0f))
+                    [
+                        MakeChoiceTile(Fbs[i].Name, FString(), FString(), bSel, true, [this, FbId]()
+                        {
+                            if (!GM.IsValid()) return;
+                            FVehicleDrivingSystemConfig Next = GM->DrivingSystem;
+                            Next.PresetName = TEXT("custom");
+                            Next.ChassisMode = TEXT("coord_abs_dyc");
+                            Next.ChassisFeedback = FbId;
+                            GM->SendDrivingSystemConfig(Next);
+                        })
+                    ];
+                }
+                GarageDrivingSystemBox->AddSlot().AutoHeight()[ FbRow ];
             }
 
             // 原厂 ABS / TCS / ESC 开关行（协调 ABS-DYC 启用时 ABS/ESC 明确标识已被接管）
@@ -6633,6 +6735,7 @@ namespace
                     {
                         if (!GM.IsValid()) return;
                         FVehicleDrivingSystemConfig Next = GM->DrivingSystem;
+                        Next.PresetName = TEXT("custom");
                         Next.bShadowModeDefault = !Next.bShadowModeDefault;
                         GM->SendDrivingSystemConfig(Next);
                     })

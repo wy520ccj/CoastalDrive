@@ -357,3 +357,89 @@ def test_workspace_legacy_controller_and_electronics_are_migrated(tmp_path):
     assert migrated.driving_system["chassis"]["feedback"] == "observer"
     assert migrated.driving_profile.chassis == profile
     assert migrated.controller_profile == profile.controller_profile()
+
+
+def test_custom_preset_lab_preset_eval_summaries_and_xray_label(tmp_path):
+    from driving_systems.profile import apply_preset
+
+    catalog = StrategyCatalog(published_dir=tmp_path)
+    # 所有内置策略必须提供非空 eval_summary 供车库卡片展示
+    for key in (PPO, RULE, CLASSIC):
+        assert catalog.strategies[key].to_dict()["eval_summary"].strip()
+
+    # 车库单点自定义 preset_name="custom" 必须合法通过校验
+    custom = VehicleDrivingSystemProfile(
+        preset_name="custom",
+        driver_policy_id=PPO,
+        chassis=ChassisConfig(mode="coord_abs_dyc", version="v4.0", feedback="sensor_ekf"),
+    )
+    res = validate_profile_compatibility(custom, catalog, vehicle_id=CAR_ID, map_id="coastal-corridor")
+    assert res.ok, res.errors
+
+    # lab_custom 快捷方案在原厂底盘下切至 Lab 协调 ABS-DYC v4.0 EKF，并保留已有协调版本与反馈源
+    lab_from_stock = apply_preset("lab_custom", VehicleDrivingSystemProfile())
+    assert lab_from_stock.preset_name == "lab_custom"
+    assert lab_from_stock.chassis.mode == "coord_abs_dyc"
+    assert lab_from_stock.chassis.version == "v4.0"
+    assert lab_from_stock.chassis.feedback == "sensor_ekf"
+    existing_v3 = VehicleDrivingSystemProfile(
+        chassis=ChassisConfig(mode="coord_abs_dyc", version="v3.0", feedback="observer"),
+    )
+    lab_kept = apply_preset("lab_custom", existing_v3)
+    assert lab_kept.chassis.version == "v3.0"
+    assert lab_kept.chassis.feedback == "observer"
+
+    # X-Ray 诊断名称必须呈现实际策略名而非泛称“AI 巡航”，且 active_stack_label 覆盖直出/规划/辅助/人工
+    sim = FastGameSimulation(
+        config=vehicle_design(CAR_ID).config, track="endless", road_shape="coastal", road_seed=21, traffic_count=0,
+    )
+    try:
+        runtime = DrivingSystemRuntime(VehicleDrivingSystemProfile(driver_policy_id=PPO), catalog)
+        runtime.bind(sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+        assert runtime.status()["active_stack_label"] == "PPO 公路巡航 v1.0"
+        assert runtime.toggle_ai()
+        runtime.step(Control(), FIXED_DT)
+        assert runtime.ai_label == "PPO 公路巡航 v1.0"
+        assert "PPO 公路巡航 v1.0|" in runtime.build_xray_packet("海滨山海长廊")
+
+        frenet_rt = DrivingSystemRuntime(
+            VehicleDrivingSystemProfile(driver_policy_id=CLASSIC, planner_id="frenet_lattice", tracker_id="stanley"),
+            catalog,
+        )
+        frenet_rt.bind(sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+        assert frenet_rt.status()["active_stack_label"] == "经典规划跟踪智驾 (Stanley)"
+
+        acc_rt = DrivingSystemRuntime(VehicleDrivingSystemProfile(assist_mode="acc"), catalog)
+        acc_rt.bind(sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+        assert acc_rt.status()["active_stack_label"] == "ACC 自适应巡航"
+    finally:
+        sim.close()
+
+
+def test_coord_abs_dyc_reports_active_intervention_in_snapshot():
+    sim = FastGameSimulation(
+        config=vehicle_design(CAR_ID).config,
+        track="endless",
+        road_shape="coastal",
+        road_seed=19,
+        traffic_count=0,
+        asphalt_mu=0.55,
+        controller_profile={"mode": "coord_abs_dyc", "version": "v4.0", "feedback": "truth"},
+    )
+    try:
+        for _ in range(180):
+            sim.step(Control(throttle=1.0), FIXED_DT)
+        saw_abs = False
+        saw_dyc = False
+        for _ in range(180):
+            sim.step(Control(steering=0.35, brake=1.0), FIXED_DT)
+            snap = sim.snapshot().player
+            if any(b.abs_active for b in snap.brake_states):
+                saw_abs = True
+            if snap.stability_state.active:
+                saw_dyc = True
+            if saw_abs and saw_dyc:
+                break
+        assert saw_abs or saw_dyc
+    finally:
+        sim.close()
