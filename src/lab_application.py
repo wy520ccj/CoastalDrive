@@ -1,5 +1,6 @@
-"""车辆实验视图：使用主窗口的渲染环境，持有自己的离线试验与分析。"""
+"""车辆动力学专家试验台：独立运行 120 Hz C++20 离线试验、遥测对比、智驾研发与 UE5 座驾联动。"""
 
+import ctypes
 import json
 import os
 from dataclasses import replace
@@ -19,9 +20,16 @@ from direct.showbase.ShowBase import ShowBase
 from panda3d.core import GraphicsWindow, TextNode, TransparencyAttrib, loadPrcFileData
 
 from career_garage import saved_vehicle, select_vehicle
+from chassis_registry import (
+    format_lab_mode_tag,
+    is_external_chassis_mode,
+    list_chassis_specs,
+    refresh_chassis_registry,
+)
 from driving_systems.catalog import StrategyCatalog
 from driving_systems.profile import VehicleDrivingSystemProfile
 from lab_experiment import ENGINEERING_PRESETS, MANEUVERS, LabExperiment, LabOptions
+from lab_fast_backend import fast_backend_available
 from lab_inputs import MANEUVER_HINTS, LabInputError, active_fields, read_number
 from lab_maneuvers import CIRCLE_BRAKING_MANEUVERS, PATH_MANEUVERS
 from lab_metrics import BRAKING_MANEUVERS, NEW_BRAKING_MANEUVERS
@@ -64,59 +72,51 @@ DISABLED_INK = LAB_DISABLED_TEXT
 ROAD_CLASSES = ("A", "B", "C", "D")
 FEEDBACK_SOURCES = ("truth", "sensor_ekf", "observer")
 TIRE_MODELS = (None, "pacejka52", "isotropic_circle")
+CONTROLLER_VERSIONS = ("v4.0", "v3.0")
 PLAY_SPEEDS = ("0.25×", "0.5×", "1×", "2×")
+
+
+def _set_win32_ime_enabled(win, enabled: bool) -> None:
+    """在 Windows 真实图形窗口上挂起/恢复 IME 上下文，避免中文输入法与远程桌面拦截数值框 WM_CHAR。"""
+    if os.name != "nt" or not isinstance(win, GraphicsWindow) or not hasattr(win, "getWindowHandle"):
+        return
+    handle = win.getWindowHandle()
+    if handle is None:
+        return
+    hwnd = handle.getIntHandle()
+    if not hwnd:
+        return
+    try:
+        # IACE_DEFAULT (0x0010) 恢复系统默认 IME，0 彻底脱离 IME 保证纯 ASCII 数字/小数点直达 PGEntry。
+        ctypes.windll.imm32.ImmAssociateContextEx(
+            ctypes.c_void_p(hwnd), ctypes.c_void_p(0), 0x0010 if enabled else 0,
+        )
+    except (AttributeError, OSError):
+        pass
 
 
 def control_mode_label(options):
     """根据试验选项字典返回简洁的电子稳定控制短标；缺省键时返回 None。"""
-    if not isinstance(options, dict):
-        return None
-    fb = options.get("feedback_source")
-    suffix = "·EKF" if fb == "sensor_ekf" else "·OBS" if fb == "observer" else ""
-    if options.get("controller_mode") == "coord_abs_dyc":
-        return "ABS–DYC" + suffix
-    if "abs_enabled" not in options and "esc_enabled" not in options:
-        return suffix.lstrip("·") or None
-    abs_on = bool(options.get("abs_enabled", False))
-    esc_on = bool(options.get("esc_enabled", False))
-    if abs_on and esc_on:
-        base = "ABS+ESC"
-    elif abs_on:
-        base = "ABS"
-    elif esc_on:
-        base = "ESC"
-    else:
-        base = "无控"
-    return base + suffix
+    return format_lab_mode_tag(options)
 
 
 class _LabShowBase(ShowBase):
-    """独立试验台窗口宿主，向工坊与车辆预览提供显式默认属性。"""
-
-    skin_index = 0
-    budget_origin = None
-
-    def challenge_presets(self, _spec):
-        return ()
+    """独立试验台窗口宿主。"""
 
 
 class VehicleLab(DirectObject):
-    def __init__(self, *, offscreen=False, output=None, render_size=(1280, 720), workspace_vehicle=None, lab_workspace=None, engine=None, on_back=None, activate=True, scheme_root=None, workspace_path=None):
-        self.owns_window = engine is None
+    def __init__(self, *, offscreen=False, output=None, render_size=(1280, 720),
+                 workspace_vehicle=None, scheme_root=None, workspace_path=None):
         self.offscreen = bool(offscreen)
-        self.on_back = on_back
-        if self.owns_window:
-            # 独立试验台采用单线程同步渲染，避免 Windows WGL /Draw 管线与动态 UI/FBO 并发引起视窗闪烁。
-            loadPrcFileData("vehicle-lab", "\n".join(("window-title CoastalDrive · Vehicle Dynamics Lab",
-            f"win-size {render_size[0]} {render_size[1]}", "sync-video 1",
-            "window-type offscreen" if offscreen else "window-type onscreen", "audio-library-name null")))
-        self.engine = _LabShowBase() if engine is None else engine
-        if self.owns_window:
-            self.engine.finalizeExit = self.engine.taskMgr.stop
+        # 独立试验台采用单线程同步渲染，避免 Windows WGL /Draw 管线与动态 UI/FBO 并发引起视窗闪烁。
+        loadPrcFileData("vehicle-lab", "\n".join(("window-title CoastalDrive · Vehicle Dynamics Lab",
+        f"win-size {render_size[0]} {render_size[1]}", "sync-video 1",
+        "window-type offscreen" if offscreen else "window-type onscreen", "audio-library-name null")))
+        self.engine = _LabShowBase()
+        self.engine.finalizeExit = self.engine.taskMgr.stop
         self.engine.disableMouse()
         self.engine.setBackgroundColor(*LAB_BG)
-        self.pipeline = (ScenePipeline(enable_shadows=True, max_lights=1, msaa_samples=4, shadow_bias=.0007)
-                         if self.owns_window else engine.pipeline)
+        self.pipeline = ScenePipeline(enable_shadows=True, max_lights=1, msaa_samples=4, shadow_bias=.0007)
         self.engine.camLens.setNearFar(.4, 1200)
         self.font = theme.load_font("fonts/SourceHanSansSC-Bold.otf")
         # 同步按 64 ppu 等比缩放图集与几何留边，保持与 160 ppu 标题一致的视觉基线，避免小字下沉。
@@ -129,15 +129,13 @@ class VehicleLab(DirectObject):
                                 frameSize=(-1.78, 1.78, -1, 1), state=DGG.DISABLED)
         self.output = Path(output) if output else user_data()/"experiments"
         self.scheme_root = Path(scheme_root) if scheme_root is not None else scheme_library_path()
-        self.next_workspace = None
-        self.next_drive = False
-        self.next_slalom = False
         self.workspace_vehicle = workspace_vehicle
         self.workspace_path = None if workspace_path is None else Path(workspace_path)
         self.run_state = None
         self.engineered_config = None
         self.engineered_vehicle_id = None
         self.parameter_metadata = None
+        self._config_source_label = "工程模型"
         self.record = None
         self.baseline = None
         self.playing = False
@@ -159,32 +157,102 @@ class VehicleLab(DirectObject):
         self.focused_parameter = "speed"
         self.scene = LabScene(self.engine)
         self.build_ui()
-        self.refresh_parameter_availability()
+        self.refresh_configuration_note()
         self.scene.set_vehicle(vehicle_design("reference-rwd"))
-        if lab_workspace is None and workspace_vehicle is not None:
-            config = workspace_vehicle.config
-            self.set_options(LabOptions(vehicle_id=workspace_vehicle.design_id, friction=config.road_friction,
-                                        abs_enabled=config.braking.abs_enabled, esc_enabled=config.stability.esc_enabled))
-            self.engineered_config = config
-            self.engineered_vehicle_id = workspace_vehicle.design_id
-            self.parameter_metadata = workspace_vehicle.parameter_metadata
-            self.refresh_configuration_note()
-            self.scene.set_vehicle(vehicle_design(workspace_vehicle.design_id), config)
-            self.model_note.setText(f"{vehicle_design(workspace_vehicle.design_id).name} · 当前驾驶车辆")
-            self.notice.setText("已带入当前驾驶车辆；完成试验后可对照游戏积分配置，或保存车辆并试驾。")
+        if workspace_vehicle is not None:
+            self._apply_workspace_vehicle(workspace_vehicle, initial=True)
         self.engine.camera.setPos(102, -10, 5)
         self.engine.camera.lookAt(95, 0, .45)
-        if lab_workspace is not None:
-            lab_workspace.restore(self)
-        elif workspace_vehicle is not None and workspace_vehicle.report_path is not None:
+        if workspace_vehicle is not None and workspace_vehicle.report_path is not None:
             folder = Path(workspace_vehicle.report_path).parent
-            self.import_record(folder)
-            self.last_report = Path(workspace_vehicle.report_path)
-            self.workshop.restore_saved(workspace_vehicle)
-        if activate:
-            self.activate()
+            if (folder / "experiment.json").is_file():
+                self.import_record(folder)
+                self.last_report = Path(workspace_vehicle.report_path)
+        self.activate()
+
+    def _uses_fast_cpp(self):
+        return getattr(self, "solver_backend", "auto") != "reference" and fast_backend_available()
+
+    def _selected_chassis_spec(self):
+        idx = self.esc_menu.selectedIndex
+        if idx >= 2 and idx - 2 < len(self._chassis_menu_specs):
+            return self._chassis_menu_specs[idx - 2]
+        return None
+
+    def refresh_chassis_menu(self, *, keep_mode=None):
+        """重新扫描内置与插件 L3 底盘控制器并刷新主面板下拉选项。"""
+        current_spec = self._selected_chassis_spec()
+        prev_idx = self.esc_menu.selectedIndex
+        target_mode = keep_mode if keep_mode is not None else (current_spec.id if current_spec is not None else None)
+        refresh_chassis_registry()
+        self._chassis_menu_specs = tuple(spec for spec in list_chassis_specs() if spec.external_takeover)
+        items = ["ESC 关闭", "ESC 开启", *(spec.menu_label for spec in self._chassis_menu_specs)]
+        new_idx = prev_idx if prev_idx < 2 else 0
+        if target_mode is not None:
+            for offset, spec in enumerate(self._chassis_menu_specs):
+                if spec.id == target_mode:
+                    new_idx = 2 + offset
+                    break
+        self.esc_menu.replace_items(items, index=new_idx)
+        self._sync_stability_controls()
+
+    def _esc_index_for_mode(self, mode, esc_enabled):
+        if mode and mode not in ("native", "stock_esc"):
+            for offset, spec in enumerate(self._chassis_menu_specs):
+                if spec.id == mode:
+                    return 2 + offset
+            self.refresh_chassis_menu(keep_mode=mode)
+            for offset, spec in enumerate(self._chassis_menu_specs):
+                if spec.id == mode:
+                    return 2 + offset
+        return int(bool(esc_enabled))
+
+    def _apply_workspace_vehicle(self, vehicle, *, initial=False):
+        design = vehicle_design(vehicle.design_id)
+        config = vehicle.config
+        profile = vehicle.controller_profile or {}
+        mode = profile.get("mode", "stock_esc")
+        self.refresh_chassis_menu(keep_mode=mode if is_external_chassis_mode(mode) else None)
+        external = is_external_chassis_mode(mode)
+        version = profile.get("version", "v4.0")
+        feedback = profile.get("feedback", "truth")
+        if initial:
+            self.set_options(LabOptions(
+                vehicle_id=design.id,
+                friction=config.road_friction,
+                duration=30.,
+                abs_enabled=False if external else config.braking.abs_enabled,
+                esc_enabled=False if external else config.stability.esc_enabled,
+                controller_mode=mode if external else "native",
+                controller_version=version if version in CONTROLLER_VERSIONS else "v4.0",
+                feedback_source=feedback if feedback in FEEDBACK_SOURCES else "truth",
+            ))
         else:
-            self.root.hide()
+            self.vehicle_menu.set(next(i for i, item in enumerate(DESIGN_VEHICLES) if item.id == design.id), fCommand=0)
+            self.entries["cg"].enterText("")
+            self.entries["tire_load"].enterText("")
+            self.abs_menu.set(0 if (not external and config.braking.abs_enabled) else 1)
+            self.esc_menu.set(self._esc_index_for_mode(mode, config.stability.esc_enabled))
+            if version in CONTROLLER_VERSIONS:
+                self.controller_version_menu.set(CONTROLLER_VERSIONS.index(version), fCommand=0)
+            if feedback in FEEDBACK_SOURCES:
+                self.feedback_menu.set(FEEDBACK_SOURCES.index(feedback), fCommand=0)
+        self.engineered_config = config
+        self.engineered_vehicle_id = design.id
+        self.parameter_metadata = vehicle.parameter_metadata
+        self._config_source_label = "游戏座驾"
+        self.refresh_configuration_note()
+        if self.record is None and self.run_state is None:
+            self.scene.set_vehicle(design, config)
+            self.scene.frame_vehicle()
+            self.model_note.setText(f"{design.name} · 游戏座驾")
+        elif not initial:
+            self.model_note.setText("显示旧试验 · 新座驾将在下次开始生效")
+        self.notice.setText(
+            "已同步游戏当前座驾与底盘设置。"
+            if initial else
+            "已同步游戏当前座驾，点击「开始试验」生效。"
+        )
 
     def activate(self):
         self.root.show()
@@ -197,8 +265,6 @@ class VehicleLab(DirectObject):
         self.accept("wheel_up", self.scroll_parameter_help, [-1])
         self.accept("wheel_down", self.scroll_parameter_help, [1])
         self.accept("mouse1-up", self.set_pointer, [False])
-        for key in ('arrow_up', 'arrow_down', 'arrow_left', 'arrow_right', 'enter', 'control-a'):
-            self.accept(key, self.workshop.key, [key])
         self.engine.taskMgr.add(self.update, "lab-update")
         self.resize()
 
@@ -226,6 +292,7 @@ class VehicleLab(DirectObject):
                              frameSize=(0, .32, -.032, .032), pos=(x, 0, z), state=DGG.NORMAL)
         self.field_targets[key] = target
         self.bind_parameter(target, key)
+        target.bind(DGG.B1PRESS, self.click_label, [key])
         scale = .034
         pad_x = .28
         span = width / scale
@@ -248,7 +315,22 @@ class VehicleLab(DirectObject):
             widget["focusOutExtraArgs"] = [widget, widget["frameColor"]]
             widget.bind(DGG.B1PRESS, self.click_parameter, [key, widget])
 
+    def click_label(self, key, event=None):
+        del event
+        entry = self.entries.get(key)
+        if entry is None or entry.isHidden() or entry["state"] == DGG.DISABLED:
+            return
+        self.blur_entries()
+        entry.guiItem.setFocus(True)
+        self.focus_parameter(key, entry)
+
     def click_parameter(self, key, entry, event=None):
+        del event
+        if entry["state"] == DGG.DISABLED:
+            entry["focus"] = 0
+            return
+        if not entry.guiItem.getFocus():
+            entry.guiItem.setFocus(True)
         # 已有焦点时再点击不会触发focusIn，仍需重启数值编辑的窗口状态。
         self.focus_parameter(key, entry)
 
@@ -267,20 +349,32 @@ class VehicleLab(DirectObject):
         # 数值框不需要中文组词；IME开启时窗口会过滤普通字符消息。
         if isinstance(self.engine.win, GraphicsWindow):
             self.engine.win.closeIme()
+            _set_win32_ime_enabled(self.engine.win, False)
         entry["frameColor"] = LAB_FIELD_FOCUS
+
+    def _any_numeric_entry_focused(self) -> bool:
+        if not hasattr(self, "entries") or not hasattr(self, "manual_entries"):
+            return False
+        return any(
+            entry.guiItem.getFocus() and not entry.isHidden()
+            for entry in (*self.entries.values(), *self.manual_entries.values())
+        )
 
     def blur_parameter(self, entry, color):
         entry["frameColor"] = DISABLED_FIELD if entry["state"] == DGG.DISABLED else color
+        if not self._any_numeric_entry_focused():
+            _set_win32_ime_enabled(self.engine.win, True)
 
     def blur_entries(self):
         for entry in (*self.entries.values(), *self.manual_entries.values()):
             entry["focus"] = 0
+        _set_win32_ime_enabled(self.engine.win, True)
 
     def cycle_entry(self, direction):
         if any(not panel.isHidden() for panel in (self.details_panel, self.record_menu,
                                                   self.parameter_help.root, self.engineering_panel.root,
-                                                  self.design_loop.root, self.workshop.root, self.schemes.root,
-                                                  self.road_retest.root)):
+                                                  self.design_loop.root, self.driving_studio.root,
+                                                  self.schemes.root)):
             return
         entries = [entry for entry in (*self.entries.values(), *self.manual_entries.values())
                    if not entry.isHidden() and entry.guiItem.getActive()]
@@ -292,7 +386,7 @@ class VehicleLab(DirectObject):
         entries[index]["focus"] = 1
 
     def show_parameter_help(self):
-        if any(not panel.isHidden() for panel in (self.workshop.root, self.schemes.root, self.road_retest.root)):
+        if any(not panel.isHidden() for panel in (self.schemes.root, self.driving_studio.root)):
             return
         key = self.hovered_parameter or self.focused_parameter
         self.blur_entries()
@@ -361,9 +455,19 @@ class VehicleLab(DirectObject):
         def read(key, default, **kwargs):
             return self.read_field(key, **kwargs) if key in available else default
 
-        coordinated = self.esc_menu.selectedIndex == 2
+        esc_idx = self.esc_menu.selectedIndex
+        spec = self._selected_chassis_spec()
+        external = spec is not None
+        ctrl_mode = spec.id if external else "native"
+        active_versions = spec.versions if (external and spec.versions) else CONTROLLER_VERSIONS
+        ver_idx = min(self.controller_version_menu.selectedIndex, len(active_versions) - 1)
+        duration = (
+            self.read_field("duration", optional=True) or 60.0
+            if mode in BRAKING_MANEUVERS
+            else self.read_field("duration")
+        )
         options = LabOptions(vehicle_id=defaults.vehicle_id, maneuver=mode,
-            speed_kph=self.read_field("speed"), friction=self.read_field("mu"), duration=self.read_field("duration"),
+            speed_kph=self.read_field("speed"), friction=self.read_field("mu"), duration=duration,
             steering_deg=read("steer", defaults.steering_deg,
                               bounds=(-config.steering_degrees, config.steering_degrees)),
             onset=read("onset", defaults.onset), radius_m=read("radius", defaults.radius_m),
@@ -373,9 +477,11 @@ class VehicleLab(DirectObject):
             bump_distance_m=read("bump_distance", defaults.bump_distance_m),
             cg_height=self.read_field("cg", optional=True),
             tire_reference_load=self.read_field("tire_load", optional=True),
-            abs_enabled=self.abs_menu.selectedIndex == 0 and not coordinated,
-            esc_enabled=self.esc_menu.selectedIndex == 1,
-            controller_mode="coord_abs_dyc" if coordinated else "native",
+            abs_enabled=self.abs_menu.selectedIndex == 0 and not external,
+            esc_enabled=esc_idx == 1,
+            controller_mode=ctrl_mode,
+            controller_version=active_versions[ver_idx],
+            brake_demand=read("brake_demand", defaults.brake_demand),
             sweep_end_kph=read("sweep_end", defaults.sweep_end_kph),
             sine_freq_hz=read("sine_freq", defaults.sine_freq_hz),
             chirp_end_hz=read("chirp_end", defaults.chirp_end_hz),
@@ -399,43 +505,77 @@ class VehicleLab(DirectObject):
             entry["state"] = DGG.NORMAL if enabled else DGG.DISABLED
             entry["frameColor"] = (LAB_FIELD_FOCUS if entry.guiItem.getFocus()
                                     else LAB_FIELD) if enabled else DISABLED_FIELD
-            entry["text_fg"] = LAB_TEXT if enabled else DISABLED_INK
-            # PGEntry持有各状态TextNode的副本，组件颜色更改后需同步到这些副本。
+            fg = LAB_TEXT if enabled else DISABLED_INK
+            entry["text_fg"] = fg
+            entry.guiItem.getTextNode().setTextColor(*fg)
             for state in range(entry["numStates"]):
                 entry.guiItem.setTextDef(state, entry.onscreenText.textNode)
+            entry.setTransparency(TransparencyAttrib.MAlpha)
+            entry.setAlphaScale(1.0 if enabled else 0.45)
             self.field_labels[key].setFg(MUTED if enabled else DISABLED_INK)
-        # 波形参数沿用原有网格中互斥的凸起参数位置。
-        waveform_fields = ("sine_freq", "chirp_end", "dwell")
-        for key in ("bump_height", "bump_length", "bump_distance", *waveform_fields):
-            visible = key in available if key in waveform_fields else mode not in ("sine_with_dwell", "chirp_steer")
+        # 互斥参数共用同一槽位：(.30, .06) 为 bump_height / sine_freq / brake_demand；
+        # (-.98, -.06) 为 bump_length / chirp_end / dwell。
+        right_slot_active = ("sine_freq" if "sine_freq" in available else
+                             "brake_demand" if "brake_demand" in available else "bump_height")
+        for key in ("bump_height", "sine_freq", "brake_demand"):
+            visible = key == right_slot_active
             for node in (self.entries[key], self.field_labels[key], self.field_targets[key]):
                 node.show() if visible else node.hide()
+        left_slot_active = ("chirp_end" if "chirp_end" in available else
+                            "dwell" if "dwell" in available else "bump_length")
+        for key in ("bump_length", "chirp_end", "dwell"):
+            visible = key == left_slot_active
+            for node in (self.entries[key], self.field_labels[key], self.field_targets[key]):
+                node.show() if visible else node.hide()
+        dist_visible = mode not in ("sine_with_dwell", "chirp_steer")
+        for node in (self.entries["bump_distance"], self.field_labels["bump_distance"],
+                     self.field_targets["bump_distance"]):
+            node.show() if dist_visible else node.hide()
         road_active = mode == "iso_rough_road"
         road_state = DGG.NORMAL if road_active else DGG.DISABLED
         self.road_class_menu["state"] = road_state
         self.road_class_menu["popupMarker_state"] = road_state
         self.road_class_menu["text_fg"] = INK if road_active else DISABLED_INK
+        self._sync_stability_controls()
         maintains_speed = ((mode in PATH_MANEUVERS and mode not in CIRCLE_BRAKING_MANEUVERS
                             and mode != "quasi_steady_circle") or mode in ("iso_rough_road", "chirp_steer"))
         self.field_labels["speed"].setText("目标车速 km/h" if maintains_speed else "初速 km/h")
+        self.field_labels["duration"].setText("停稳上限 s" if mode in BRAKING_MANEUVERS else "时长 s")
         self.field_labels["right_mu"].setText("突变后附着 μ" if mode == "mu_jump_cornering_braking"
                                              else "右侧附着 μ")
-        self.parameter_hint.setText(MANEUVER_HINTS[mode]+"\n灰色项不参与本工况；质心/轮胎基准留空采用模型值。")
-        ready = mode not in ("ride_bump", "ride_braking") or config.unsprung_enabled
+        braking_note = ("制动工况默认跑到车速归零自动结束，停稳上限仅作防超时保护（留空默认 60 s）。"
+                        if mode in BRAKING_MANEUVERS else "灰色项不参与本工况；质心/轮胎基准留空采用模型值。")
+        self.parameter_hint.setText(MANEUVER_HINTS[mode] + "\n" + braking_note)
+        ready = mode not in ("ride_bump", "ride_braking") or config.unsprung_enabled or self._uses_fast_cpp()
         self.start_button["state"] = DGG.NORMAL if ready else DGG.DISABLED
         self.start_button["text"] = "开始试验" if ready else "需导入独立轮心模型"
         self.manual_button.show() if mode == "manual" else self.manual_button.hide()
         if mode != "manual":
             self.manual_panel.hide()
 
+    def _sync_stability_controls(self):
+        spec = self._selected_chassis_spec()
+        external = spec is not None
+        abs_state = DGG.DISABLED if external else DGG.NORMAL
+        self.abs_menu["state"] = abs_state
+        self.abs_menu["popupMarker_state"] = abs_state
+        self.abs_menu["text"] = spec.lab_abs_label if external else self.abs_menu.get()
+        self.abs_menu["text_fg"] = DISABLED_INK if external else INK
+        has_versions = bool(external and len(spec.versions) > 1)
+        ver_state = DGG.NORMAL if has_versions else DGG.DISABLED
+        self.controller_version_menu["state"] = ver_state
+        self.controller_version_menu["popupMarker_state"] = ver_state
+        self.controller_version_menu["text_fg"] = INK if has_versions else DISABLED_INK
+        if not external:
+            adv_label = "高级参数 ›"
+        elif spec.id == "coord_abs_dyc":
+            adv_label = "高级/DYC ›"
+        else:
+            adv_label = f"高级/{spec.lab_tag[:6]} ›"
+        self.advanced_button["text"] = adv_label
+
     def select_stability_control(self, _selection):
-        coordinated = self.esc_menu.selectedIndex == 2
-        state = DGG.DISABLED if coordinated else DGG.NORMAL
-        self.abs_menu["state"] = state
-        self.abs_menu["popupMarker_state"] = state
-        self.abs_menu["text"] = "ABS 由协调控制" if coordinated else self.abs_menu.get()
-        self.abs_menu["text_fg"] = DISABLED_INK if coordinated else INK
-        self.advanced_button["text"] = "高级/DYC ›" if coordinated else "高级参数 ›"
+        self._sync_stability_controls()
 
     def read_field(self, key, **options):
         return read_number(self.entries[key].get(), key, **options)
@@ -468,50 +608,44 @@ class VehicleLab(DirectObject):
         self.engineered_config = None
         self.engineered_vehicle_id = None
         self.parameter_metadata = None
+        self._config_source_label = "工程模型"
         self.refresh_configuration_note()
         if self.record is None and self.run_state is None:
             self.scene.set_vehicle(design, design.config)
             self.scene.frame_vehicle()
             self.model_note.setText(f"{design.name} · 车型默认")
-        self.notice.setText("车型已切换，原导入工程配置已解除；凸起试验需重新导入独立轮心工程模型"
-                            if imported else "已选择车型；凸起试验需导入独立轮心工程模型")
+        self.notice.setText("车型已切换，原导入工程配置已解除。" if imported else f"已选择 {design.name}。")
 
     def refresh_configuration_note(self):
         config = self.engineered_config or DESIGN_VEHICLES[self.vehicle_menu.selectedIndex].config
-        source = "工程模型" if self.engineered_config is not None else "车型默认"
-        self.configuration_note.setText(f"{source} · 独立轮心" if config.unsprung_enabled
-                                       else f"{source} · 无独立轮心")
+        source = self._config_source_label if self.engineered_config is not None else "车型默认"
+        if config.unsprung_enabled or self._uses_fast_cpp():
+            note = f"{source} · 独立轮心"
+        else:
+            note = f"{source} · 无独立轮心"
+        self.configuration_note.setText(note)
         self.refresh_parameter_availability()
 
-    def stage_driving_vehicle(self):
-        """载入下一次试验的驾驶车；当前曲线与可见回放仍属于旧试验。"""
-        vehicle = self.workspace_vehicle
-        if vehicle is None:
-            self.show_error('当前没有驾驶车辆，请先从游戏携带车辆进入实验台。')
+    def sync_ue5_vehicle(self):
+        """从磁盘热同步 UE5 海岸车库当前座驾（含硬件调校与 L3 底盘控制）。"""
+        self.record_menu.hide()
+        try:
+            loaded = WorkspaceVehicle.load(self.workspace_path)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.show_error("读取游戏座驾失败，原配置保留", error)
             return
-        design = vehicle_design(vehicle.design_id)
+        vehicle = loaded if loaded is not None else self.workspace_vehicle
+        if vehicle is None:
+            self.show_error("尚未找到游戏座驾，请先在车库选车或在此保存。")
+            return
+        self.workspace_vehicle = vehicle
         if self.run_state is not None:
             self.run_state.paused = True
         self.playing = False
         self.sync_transport_buttons()
         self.blur_entries()
-        self.vehicle_menu.set(next(i for i, item in enumerate(DESIGN_VEHICLES) if item.id == design.id), fCommand=0)
-        self.engineered_config = vehicle.config
-        self.engineered_vehicle_id = design.id
-        self.parameter_metadata = vehicle.parameter_metadata
-        self.entries['cg'].enterText('')
-        self.entries['tire_load'].enterText('')
-        self.abs_menu.set(0 if vehicle.config.braking.abs_enabled else 1)
-        self.esc_menu.set(1 if vehicle.config.stability.esc_enabled else 0)
-        self.refresh_configuration_note()
-        self.record_menu.hide()
-        if self.record is None and self.run_state is None:
-            self.scene.set_vehicle(design, vehicle.config)
-            self.model_note.setText(f'{design.name} · 当前驾驶车，待开始试验')
-        else:
-            self.model_note.setText('显示旧试验 · 驾驶车将在下次开始生效')
         self.notice.dismiss()
-        self.notice.setText('已准备驾驶车硬件；工况/路面保持，ABS/ESC取驾驶车，质心/载荷覆盖清空。旧A/B保留；按需固定A，再开始新试验。')
+        self._apply_workspace_vehicle(vehicle, initial=False)
 
     def import_engineering(self, path):
         try:
@@ -529,6 +663,7 @@ class VehicleLab(DirectObject):
         self.notice.dismiss()
         self.engineered_config, self.parameter_metadata = config, metadata
         self.engineered_vehicle_id = design.id
+        self._config_source_label = "工程模型"
         self.refresh_configuration_note()
         self.entries["mu"].enterText(str(config.road_friction))
         self.entries["cg"].enterText("")
@@ -605,10 +740,12 @@ class VehicleLab(DirectObject):
                            ("bump_height", options.bump_height_m), ("bump_length", options.bump_length_m),
                            ("bump_distance", options.bump_distance_m), ("sweep_end", options.sweep_end_kph),
                            ("sine_freq", options.sine_freq_hz), ("chirp_end", options.chirp_end_hz),
-                           ("dwell", options.dwell_s)):
+                           ("dwell", options.dwell_s), ("brake_demand", options.brake_demand)):
             self.entries[key].enterText(str(value))
         self.abs_menu.set(0 if options.abs_enabled else 1)
-        self.esc_menu.set(2 if options.controller_mode == "coord_abs_dyc" else int(options.esc_enabled))
+        self.esc_menu.set(self._esc_index_for_mode(options.controller_mode, options.esc_enabled))
+        ver = options.controller_version if options.controller_version in CONTROLLER_VERSIONS else "v4.0"
+        self.controller_version_menu.set(CONTROLLER_VERSIONS.index(ver), fCommand=0)
         self.road_class_menu.set(ROAD_CLASSES.index(options.road_class), fCommand=0)
         fb = options.feedback_source if options.feedback_source in FEEDBACK_SOURCES else "truth"
         self.feedback_menu.set(FEEDBACK_SOURCES.index(fb), fCommand=0)
@@ -619,11 +756,13 @@ class VehicleLab(DirectObject):
         self.refresh_parameter_availability()
 
     def start_experiment(self, *, backend=None):
+        resolved_backend = getattr(self, "solver_backend", "auto") if backend is None else backend
+        uses_fast_cpp = resolved_backend != "reference" and fast_backend_available()
         try:
             options = self.read_options()
             config = self.engineered_config or vehicle_design(options.vehicle_id).config
-            if options.maneuver in ("ride_bump", "ride_braking") and not config.unsprung_enabled:
-                self.show_error("新试验未开始：当前车型没有独立轮心模型，请从“记录 → 导入工程模型”载入；已有结果保留。")
+            if options.maneuver in ("ride_bump", "ride_braking") and not config.unsprung_enabled and not uses_fast_cpp:
+                self.show_error("新试验未开始：当前车型缺少独立轮心模型，请从「记录 → 导入车辆模型」载入。")
                 return
             manual_command = self.read_manual_command(config) if options.maneuver == "manual" else None
         except ValueError as error:
@@ -644,27 +783,23 @@ class VehicleLab(DirectObject):
         self.details_panel.hide()
         self.record_menu.hide()
         self.clear_current_result()
-        resolved_backend = getattr(self, "solver_backend", "auto") if backend is None else backend
         try:
             self.run_state = LabExperiment(options, config=self.engineered_config,
                                            parameter_metadata=self.parameter_metadata,
                                            backend=resolved_backend)
         except (ArithmeticError, ValueError, RuntimeError, OSError) as error:
             self.status.setText("初始化失败")
-            self.show_error("试验初始化失败；工程模型入口：记录 → 导入工程模型"
-                                if options.maneuver in ("ride_bump", "ride_braking")
-                                and not (self.engineered_config or vehicle_design(options.vehicle_id).config).unsprung_enabled
-                                else "试验初始化失败", error)
+            self.show_error("试验初始化失败", error)
             return
         self.run_state.paused = self.run_state.done
         self.scene.set_vehicle(self.run_state.design, self.run_state.config)
         self.scene.set_trial(options, self.run_state.snapshots[0].player)
-        basis = "工程先验" if options.vehicle_id.startswith("gr86") else "设计模型"
+        basis = "原厂参数" if options.vehicle_id.startswith("gr86") else "设计模型"
         if self.engineered_config is not None:
-            basis = "导入工程模型"
-        backend_label = "C++20 高速" if self.run_state.backend == "fast_cpp" else "Python 参照"
+            basis = "自定义模型"
+        backend_label = "高速求解" if self.run_state.backend == "fast_cpp" else "参照求解"
         self.model_note.setText(f"{self.run_state.design.name} · {basis} · {backend_label}")
-        self.notice.setText("离线固定步长仿真中；暂停后可拖动时间轴逐帧分析")
+        self.notice.setText("仿真计算中，暂停后可拖动时间轴逐帧查看。")
         self.manual_panel.show() if options.maneuver == "manual" else self.manual_panel.hide()
         self.manual_button.show() if options.maneuver == "manual" else self.manual_button.hide()
         if options.maneuver == "manual":
@@ -679,12 +814,13 @@ class VehicleLab(DirectObject):
         for key, value in (("speed", options.speed_kph), ("duration", options.duration),
                            ("onset", options.onset)):
             self.entries[key].enterText(str(value))
-        if mode in (*NEW_BRAKING_MANEUVERS, "quasi_steady_circle", "iso_rough_road", *ENGINEERING_PRESETS):
+        if mode in (*NEW_BRAKING_MANEUVERS, "quasi_steady_circle", "iso_rough_road", "sine_steer", *ENGINEERING_PRESETS):
             available = active_fields(mode)
             for key, value in (("mu", options.friction), ("radius", options.radius_m),
                                ("right_mu", options.right_friction), ("steer", options.steering_deg),
                                ("sweep_end", options.sweep_end_kph), ("sine_freq", options.sine_freq_hz),
-                               ("chirp_end", options.chirp_end_hz), ("dwell", options.dwell_s)):
+                               ("chirp_end", options.chirp_end_hz), ("dwell", options.dwell_s),
+                               ("brake_demand", options.brake_demand)):
                 if key in available:
                     self.entries[key].enterText(str(value))
         if mode == "iso_rough_road":
@@ -698,6 +834,8 @@ class VehicleLab(DirectObject):
         options = LabOptions(vehicle_id=design.id, maneuver=mode, friction=config.road_friction)
         if mode in ENGINEERING_PRESETS:
             return replace(options, **ENGINEERING_PRESETS[mode])
+        if mode in ("braking", "split_braking"):
+            return replace(options, duration=30.)
         if mode in ("constant_radius", "double_lane_change"):
             return replace(options, speed_kph=60.)
         if mode == "quasi_steady_circle":
@@ -707,16 +845,16 @@ class VehicleLab(DirectObject):
         if mode == "ride_bump":
             return replace(options, speed_kph=18., duration=3.)
         if mode == "ride_braking":
-            return replace(options, speed_kph=30., duration=3., onset=.6)
+            return replace(options, speed_kph=30., duration=10., onset=.6)
         if mode == "cornering_braking":
-            return replace(options, speed_kph=85., friction=.85, radius_m=80., onset=2., duration=10.)
+            return replace(options, speed_kph=85., friction=.85, radius_m=80., onset=2., duration=30.)
         if mode == "steady_cornering_braking":
-            return replace(options, speed_kph=75., friction=.85, radius_m=80., duration=14.)
+            return replace(options, speed_kph=75., friction=.85, radius_m=80., duration=30.)
         if mode == "mu_jump_cornering_braking":
             return replace(options, speed_kph=80., friction=.85, right_friction=.35,
-                           radius_m=80., onset=2., duration=12.)
+                           radius_m=80., onset=2., duration=30.)
         if mode == "step_steer_braking":
-            return replace(options, speed_kph=90., friction=.70, duration=8., steering_deg=3.5)
+            return replace(options, speed_kph=90., friction=.70, duration=30., steering_deg=3.5)
         return options
 
     def reset_parameters(self):
@@ -725,7 +863,7 @@ class VehicleLab(DirectObject):
         for key, value in (("throttle", "0"), ("brake", "0"), ("gear", "1"), ("clutch", "100")):
             self.manual_entries[key].enterText(value)
         self.notice.dismiss()
-        self.notice.setText("已重置当前工况参数；工程模型、已有结果和A保留，重新开始试验后生效。")
+        self.notice.setText("已重置当前工况参数，重新开始试验生效。")
 
     def select_maneuver_plot(self, mode):
         if mode == "quasi_steady_circle":
@@ -882,7 +1020,8 @@ class VehicleLab(DirectObject):
         # DirectEntry的focus选项不随鼠标聚焦同步，必须读取PGEntry实际状态。
         if any(not panel.isHidden() for panel in (self.advanced_panel, self.manual_panel,
                 self.details_panel, self.record_menu, self.parameter_help.root, self.engineering_panel.root,
-                self.design_loop.root, self.workshop.root, self.schemes.root, self.road_retest.root, self.notice.root)):
+                self.design_loop.root, self.driving_studio.root, self.schemes.root,
+                self.notice.root)):
             return
         if not any(entry.guiItem.getFocus() and not entry.isHidden()
                    for entry in (*self.entries.values(), *self.manual_entries.values())):
@@ -896,14 +1035,11 @@ class VehicleLab(DirectObject):
             self.notice.dismiss()
             return
         self.blur_entries()
-        if not self.road_retest.root.isHidden():
-            self.road_retest.hide()
-            return
         if not self.schemes.root.isHidden():
             self.schemes.escape()
             return
-        if not self.workshop.root.isHidden():
-            self.workshop.escape()
+        if not self.driving_studio.root.isHidden():
+            self.driving_studio.escape()
             return
         if not self.design_loop.root.isHidden():
             self.design_loop.hide()
@@ -919,7 +1055,7 @@ class VehicleLab(DirectObject):
                 self.hovered_parameter = None
                 panel.hide()
                 return
-        self.back_to_game()
+        self.exit_lab()
 
     @staticmethod
     def published_strategies(published_dir: Path | None = None) -> list[dict]:
@@ -927,7 +1063,7 @@ class VehicleLab(DirectObject):
         catalog = StrategyCatalog(published_dir=published_dir)
         return [entry.to_dict() for entry in catalog.strategies.values() if entry.source == "published"]
 
-    def save_test_drive_vehicle(self, vehicle, controller_profile, report):
+    def save_test_drive_vehicle(self, vehicle, controller_profile, report, *, scheme_id=None):
         """按车型保留游戏装配，底盘更新为本次试验的配置。"""
         default_path = workspace_vehicle_path()
         path = default_path if self.workspace_path is None else self.workspace_path
@@ -939,7 +1075,8 @@ class VehicleLab(DirectObject):
             saved = WorkspaceVehicle.load(garage_dir / f"{vehicle.design_id}.json")
             profile = vehicle.driving_profile if saved is None else saved.driving_profile
         chassis = VehicleDrivingSystemProfile.from_legacy(vehicle.config, controller_profile).chassis
-        updated = replace(vehicle, report_path=str(report)).with_driving_system(
+        target_scheme = vehicle.scheme_id if scheme_id is None else scheme_id
+        updated = replace(vehicle, report_path=str(report), scheme_id=target_scheme).with_driving_system(
             replace(profile, preset_name="lab_custom" if chassis != profile.chassis else profile.preset_name,
                     chassis=chassis)
         )
@@ -959,21 +1096,21 @@ class VehicleLab(DirectObject):
             self.show_error("尚无试验结果，请先开始试验。")
             return
         if self.run_state is not None and not self.run_state.paused:
-            self.show_error("先暂停或完成实验，再固定基线 A。")
+            self.show_error("请先暂停或完成试验，再设为对照 A。")
             return
         self.notice.dismiss()
         self.baseline = record
         opts = record.metadata["summary"]["options"]
         tag = control_mode_label(opts)
         prefix = f"{tag} · " if tag else ""
-        self.notice.setText(f"A 已固定（{prefix}μ={opts['friction']:.2f}）；修改配置后开始 B")
+        self.notice.setText(f"已设为对照 A（{prefix}μ={opts['friction']:.2f}）")
         self.refresh_plots()
         self.present_summary(record.metadata["summary"])
 
     def clear_baseline(self):
         self.baseline = None
         self.notice.dismiss()
-        self.notice.setText("已清除基线 A；当前 B 结果保留。")
+        self.notice.setText("已清除对照 A。")
         self.refresh_plots()
         active = self.record if self.record is not None else self.run_state
         if active is not None:
@@ -1208,9 +1345,13 @@ class VehicleLab(DirectObject):
         self.record_menu.hide()
         latest = self.latest_live_telemetry_folder()
         if latest is None:
-            self.show_error("尚无 UE5 实驾遥测记录；请在 UE5 驾驶中按 F9 录制并导出。")
+            self.show_error("尚无实驾记录，请在驾驶中按 F9 录制。")
             return
         self.import_record(latest)
+
+    def open_telemetry_as_driving_dataset(self):
+        self.record_menu.hide()
+        self.driving_studio.show(tab="datasets", telemetry_folder=self.latest_live_telemetry_folder())
 
     def import_record(self, folder):
         try:
@@ -1245,6 +1386,7 @@ class VehicleLab(DirectObject):
         self.engineered_config = config
         self.engineered_vehicle_id = design.id
         self.parameter_metadata = record.metadata.get("parameter_metadata")
+        self._config_source_label = "已保存模型"
         self.refresh_configuration_note()
         self.scene.set_vehicle(design, config)
         self.scene.set_trial(options, record.snapshots[0].player)
@@ -1259,13 +1401,13 @@ class VehicleLab(DirectObject):
             self.model_note.setText(f"{record.metadata['vehicle_name']} · 已保存试验模型")
             self.status.setText("记录分析")
         if baseline_path.is_dir() and baseline_error is None and self.baseline is not None:
-            a_tag = control_mode_label(self.baseline.metadata["summary"]["options"]) or "基线"
+            a_tag = control_mode_label(self.baseline.metadata["summary"]["options"]) or "对照"
             b_tag = control_mode_label(record.metadata["summary"]["options"]) or "当前"
-            self.notice.setText(f"已载入保存的试验与同包 A 基线（A {a_tag} / B {b_tag}）；点击“开始试验”可重跑。")
+            self.notice.setText(f"已载入保存的试验与对照 A（A {a_tag} / B {b_tag}）。")
         elif is_live:
-            self.notice.setText("已载入 UE5 120 Hz 实驾遥测；可直接在曲线、3D 视窗与 A/B 对比中复盘分析。")
+            self.notice.setText("已载入游戏实驾记录，可在图表与视窗中回看分析。")
         else:
-            self.notice.setText("已载入保存的试验记录；点击“开始试验”可按现行配置重新运行。")
+            self.notice.setText("已载入保存的试验记录。")
         self.present_summary(record.metadata["summary"])
         self.refresh_plots()
         self.show_sample(0)
@@ -1357,9 +1499,8 @@ class VehicleLab(DirectObject):
         viewport_size = (win.getXSize(), win.getYSize()) if win is not None else self.engine.getAspectRatio()
         if self._last_viewport_size != viewport_size:
             self.resize()
-        self.road_retest.update()
         self.design_loop.update()
-        self.schemes.virtual_driver.update()
+        self.driving_studio.update()
         run = self.run_state
         if run is not None:
             if not run.paused and not run.done:
@@ -1414,20 +1555,10 @@ class VehicleLab(DirectObject):
                 if self.playhead >= active.samples[-1]["time"]:
                     self.playing = False
                     self.sync_transport_buttons()
-        self.workshop.update()
         return task.cont
 
-    def back_to_game(self):
-        self.next_workspace = "game"
-        if self.on_back is None:
-            self.userExit()
-        else:
-            self.on_back()
-
-    def capture_workspace(self):
-        from ui.lab_workspace import LabWorkspace
-
-        return LabWorkspace.capture(self)
+    def exit_lab(self):
+        self.userExit()
 
     def run(self):
         self.engine.run()
@@ -1442,17 +1573,14 @@ class VehicleLab(DirectObject):
         if self._closed:
             return
         self.engine.taskMgr.remove("lab-update")
-        if self.owns_window:
-            self.engine.taskMgr.remove("simplepbr update")
+        self.engine.taskMgr.remove("simplepbr update")
         self.ignoreAll()
         self.design_loop.close()
-        self.road_retest.close()
-        self.workshop.close()
+        self.driving_studio.close()
         self.schemes.hide()
         if self.run_state is not None:
             self.run_state.close()
         self.scene.close()
         self.root.destroy()
-        if self.owns_window:
-            self.engine.destroy()
+        self.engine.destroy()
         self._closed = True

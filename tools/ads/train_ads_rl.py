@@ -906,6 +906,18 @@ def _train_imitation(cfg, exp_id, root, dataset_id, parent):
     )
 
 
+def _newest_valid_checkpoint(exp_id: str, *, root: Path) -> Path | None:
+    """按步数倒序查找最新完好检查点，避免单个损坏新档阻断对完好旧检查点的显式恢复。"""
+    candidates = lab_registry.list_checkpoints(exp_id, root=root)
+    for _, folder in reversed(candidates):
+        try:
+            lab_registry.load_checkpoint_meta(folder)
+            return folder.resolve()
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+    return None
+
+
 def run_experiment(*, algo: str | None = None, exp_id: str | None = None, preset: str | None = None,
                    root: Path = lab_registry.LAB_ROOT, overrides: dict | None = None,
                    resume: Path | None = None, fork_from: Path | None = None,
@@ -914,6 +926,7 @@ def run_experiment(*, algo: str | None = None, exp_id: str | None = None, preset
     root = Path(root)
     overrides = dict(overrides or {})
     parent = checkpoint = None
+    explicit_checkpoint = False
     if resume is not None:
         if fork_from is not None or dataset_id is not None:
             raise ValueError("续训须沿用原实验血缘")
@@ -922,10 +935,16 @@ def run_experiment(*, algo: str | None = None, exp_id: str | None = None, preset
             checkpoint = lab_registry.latest_checkpoint(resume)
         else:
             checkpoint = resume
+            explicit_checkpoint = True
         saved = lab_registry.load_checkpoint_meta(checkpoint)
         root = checkpoint.parents[2]
         exp = lab_registry.load_experiment(saved["exp_id"], root=root)
-        if checkpoint != lab_registry.latest_checkpoint(saved["exp_id"], root=root):
+        newest_valid = (
+            _newest_valid_checkpoint(saved["exp_id"], root=root)
+            if explicit_checkpoint
+            else lab_registry.latest_checkpoint(saved["exp_id"], root=root)
+        )
+        if newest_valid is not None and checkpoint != newest_valid:
             raise ValueError("续训须使用最新检查点，历史检查点可通过 fork 派生")
         cfg = exp["hyperparams"] | overrides
         if (saved["backend"] != "sb3" or (algo is not None and algo != cfg["algo"])
@@ -987,8 +1006,14 @@ def run_experiment(*, algo: str | None = None, exp_id: str | None = None, preset
     print(json.dumps(cfg, ensure_ascii=False, indent=2), flush=True)
     output = folder if output is None else Path(output)
     with lab_registry.training_lock(folder):
-        if checkpoint is not None and checkpoint != lab_registry.latest_checkpoint(exp_id, root=root):
-            raise ValueError("实验已有更新的检查点")
+        if checkpoint is not None:
+            newest_valid = (
+                _newest_valid_checkpoint(exp_id, root=root)
+                if explicit_checkpoint
+                else lab_registry.latest_checkpoint(exp_id, root=root)
+            )
+            if newest_valid is not None and checkpoint != newest_valid:
+                raise ValueError("实验已有更新的检查点")
         lab_registry.update_experiment(exp_id, root=root, status="training")
         try:
             if cfg["algo"] in SB3_ALGOS:

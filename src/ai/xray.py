@@ -11,7 +11,7 @@ from ai.highway_env import action_to_control, instantaneous_reward_terms
 from ai.observation import (
     FRONT_RANGE_M,
     REAR_RANGE_M,
-    extract_observation_from_raw,
+    extract_sim_observation_44d,
     lane_centers_for_width,
 )
 from ai.policy_runtime import MLPPolicyRuntime
@@ -263,7 +263,7 @@ def record_reference_ghost_with_meta(
                 float(raw.steering),
                 float(raw.speed),
             )
-            obs = extract_observation_from_raw(raw, sim.road, asphalt_mu=asphalt_mu)
+            obs = extract_sim_observation_44d(sim)
             action, _ = policy.predict(obs, dt=0.05)
             sim.step_fast_control(action_to_control(action), substeps=6, dt=FIXED_DT)
             if int(sim._raw.collisions) > 0:

@@ -30,7 +30,7 @@ from ads.stack import (
 )
 from ads.types import AgentOutput, PerceptionFrame, PlannedTrajectory, TrajectoryPoint
 from ads.world_map import RoadSemantics
-from ai.observation import OBS_DIM, extract_observation_from_raw
+from ai.observation import OBS_DIM, extract_sim_observation_44d
 from driving_systems.runtime import action_to_control
 from vehicle_state import Control
 
@@ -116,8 +116,7 @@ class ADSUniversalGymEnv(gym.Env):
     def _encode_obs(self, frame: PerceptionFrame) -> np.ndarray | dict[str, np.ndarray]:
         assert self.world is not None and self.world.semantics is not None
         if self.obs_mode == "highway44":
-            sim = self.world.sim
-            return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.asphalt_mu)
+            return extract_sim_observation_44d(self.world.sim)
         if self.obs_mode == "vector":
             return encode_vector_obs(frame, self._active_spec, self.world.semantics)
         ego_vec = encode_ego_compact(frame, self._active_spec, self.world.semantics)
@@ -368,8 +367,7 @@ class LearnedPolicyADAgent:
             eff_frame, kin_map = self._tracker.update(frame, semantics, dt_fallback=dt)
 
         if self.obs_mode == "highway44":
-            sim = self.world.sim
-            return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.asphalt_mu)
+            return extract_sim_observation_44d(self.world.sim)
         if self.obs_mode == "vector":
             obs = encode_vector_obs(eff_frame, self._scenario, semantics)
         elif self.obs_mode == "lidar":

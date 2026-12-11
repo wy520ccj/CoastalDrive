@@ -41,6 +41,7 @@ class WeatherAudio:
         self._duck_hold_s = 0.0
         self._duck_depth = 0.0
         self._duck_current = 1.0
+        self._last_thunder_key: tuple[int, int] | None = None
 
     @staticmethod
     def _load(base, path, *, loop: bool):
@@ -83,11 +84,19 @@ class WeatherAudio:
                 self.wind.setPlayRate(0.86 + 0.30 * float(weather.wind_strength))
 
         if getattr(weather, "thunder_trigger", False):
-            tier = max(0, min(2, int(getattr(weather, "thunder_tier", 1))))
-            pool = self.thunder_tiers.get(tier) or self.thunders
-            if pool:
+            thunder_seq = int(getattr(weather, "thunder_seq", 0))
+            weather_epoch = int(getattr(weather, "weather_epoch", 0))
+            thunder_key = (weather_epoch, thunder_seq) if thunder_seq > 0 else None
+            if thunder_key is not None and thunder_key == self._last_thunder_key:
+                thunder_pool = None
+            else:
+                if thunder_key is not None:
+                    self._last_thunder_key = thunder_key
+                tier = max(0, min(2, int(getattr(weather, "thunder_tier", 1))))
+                thunder_pool = self.thunder_tiers.get(tier) or self.thunders
+            if thunder_pool:
                 cursor = self._tier_cursors.get(tier, 0)
-                clip = pool[cursor % len(pool)]
+                clip = thunder_pool[cursor % len(thunder_pool)]
                 self._tier_cursors[tier] = cursor + 1
 
                 strength = max(0.28, min(1.0, float(getattr(weather, "thunder_strength", 0.85))))

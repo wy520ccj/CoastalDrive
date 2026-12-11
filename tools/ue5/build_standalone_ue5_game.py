@@ -85,7 +85,7 @@ SRC_SKIP_DIRS = {"__pycache__", "ui", "environment"}
 SRC_SKIP_FILES = {
     "scene.py", "application.py", "lab_application.py", "lab_scene.py", "main.py",
     "ai/ppo_training.py", "ai/live_evolution.py", "ai/highway_env.py", "ai/evolution_scenarios.py", "ai/xray.py",
-    "ads/gym_env.py", "ads/lab_registry.py", "ads/vision_e2e.py",
+    "ads/gym_env.py", "ads/lab_registry.py", "ads/lab_service.py", "ads/vision_e2e.py",
 }
 
 
@@ -335,6 +335,15 @@ def verify_sim_bundle_isolated(target_dir: Path) -> None:
     print(" ", proc.stdout.strip())
 
 
+def resolve_packaged_output_dir(packaged_dir: Path = PACKAGED_DIR) -> Path:
+    """统一解析 UE5 打包输出目录（优先 Windows，兼容 WindowsNoEditor），并校验主程序存在。"""
+    for name in ("Windows", "WindowsNoEditor"):
+        candidate = packaged_dir / name
+        if (candidate / "CoastalCareerUE.exe").is_file():
+            return candidate
+    raise FileNotFoundError(f"未在 {packaged_dir} 中找到包含 CoastalCareerUE.exe 的打包输出目录")
+
+
 def package_ue5(config: str, ue5_root: Path) -> Path:
     """调用 UE 5.8 RunUAT 打包独立 Win64 游戏（不含编辑器依赖）。"""
     print(f"[3/3] Packaging UE5 standalone Win64 game ({config}) using {ue5_root} -> {PACKAGED_DIR}")
@@ -366,12 +375,7 @@ def package_ue5(config: str, ue5_root: Path) -> Path:
     if proc.returncode != 0:
         raise RuntimeError(f"RunUAT BuildCookRun 失败，退出码 {proc.returncode}")
 
-    win_dir = PACKAGED_DIR / "Windows"
-    if not win_dir.is_dir():
-        win_dir = PACKAGED_DIR / "WindowsNoEditor"
-    if not win_dir.is_dir():
-        raise FileNotFoundError(f"未在 {PACKAGED_DIR} 中找到打包输出目录")
-    return win_dir
+    return resolve_packaged_output_dir(PACKAGED_DIR)
 
 
 def embed_sim_into_packaged(win_dir: Path, sim_staging: Path) -> Path:
@@ -413,7 +417,7 @@ def main() -> None:
         return
 
     if args.embed_only:
-        win_dir = PACKAGED_DIR / "Windows"
+        win_dir = resolve_packaged_output_dir(PACKAGED_DIR)
     else:
         ue5_root = resolve_ue5_root(args.ue_root)
         win_dir = package_ue5(args.config, ue5_root)

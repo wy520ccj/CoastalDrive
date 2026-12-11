@@ -20,18 +20,19 @@ import math
 from dataclasses import dataclass, replace
 
 import numpy as np
+from mechanical_kernels import soft_qp_coordinates
 
 from course_coordinates import cd_steer_deg_to_iso
-from mechanical_kernels import soft_qp_coordinates
 from tire_properties import tire_grip, tire_grip_xy, tire_stiffness
 from vehicle_state import VehicleCommand
 from vehicle_steering import wheel_angles
 
 G = 9.81
 WHEELS = ("fl", "fr", "rl", "rr")
-VALID_STRATEGIES = ("A", "B", "C", "D", "C_cap", "D_no_ellipse", "D_mu_only")
+VALID_STRATEGIES = ("A", "B", "C", "D", "C_cap", "D_no_ellipse", "D_mu_only", "ISMC")
 CONTROLLER_VERSION = "course-ctrl-v3.0"
 CONTROLLER_VERSION_V4 = "course-ctrl-v4.0"
+CONTROLLER_VERSION_ISMC = "ismc-phase-plane-v1.0"
 
 
 @dataclass(frozen=True)
@@ -1156,6 +1157,386 @@ def make_course_controller(strategy: str, *, params: ControllerParams | None = N
         strategy=strategy,
         params=resolved,
         feedback_source=feedback_source,
+        fixed_mu_override=fixed_mu_override,
+        fixed_mu_wheels_override=fixed_mu_wheels_override,
+    )
+
+
+@dataclass(frozen=True)
+class ISMCParams:
+    """积分滑模相平面协调底盘控制参数（ISMC-DYC）。"""
+
+    # β-β̇ 附着自适应相平面稳定包络：eta = (|β| + T_pp * max(0, |β̇| - bdot_db)) / B_lim(μ)
+    phase_beta_base_deg: float = 7.5
+    phase_beta_dot_time_s: float = 0.22
+    phase_beta_dot_deadband_radps: float = 0.05
+    phase_eta_start: float = 0.65
+    phase_eta_full: float = 1.25
+    beta_dot_filter_tau_s: float = 0.06
+    r_ref_dot_filter_tau_s: float = 0.05
+
+    # 复合积分滑模面 s = (r - r_ref) - k_beta*(β_ex) - k_bdot*β̇_f + λ_I*∫(r - r_ref)dt
+    beta_deadband_deg: float = 2.2
+    surface_beta_base: float = 1.25
+    surface_beta_risk_gain: float = 2.80
+    surface_bdot_risk_gain: float = 0.45
+    surface_int_gain: float = 1.10
+    surface_int_limit: float = 0.22
+
+    # 边界层连续滑模切换律 Mz_sw = -K_sw(rho) * tanh(s / phi)
+    # 小误差斜率 K0 / phi ≈ 4700 N·m/(rad/s)，兼顾 EKF 抗噪与失稳区强收敛（最高 6600 N·m）
+    boundary_layer_phi: float = 0.38
+    switching_gain_base_nm: float = 1800.0
+    switching_gain_risk_nm: float = 4800.0
+    eq_control_weight: float = 0.22
+    eq_control_max_nm: float = 1200.0
+    max_yaw_moment_nm: float = 6800.0
+
+    # 无踏板过弯主动制动矢量（Brake Torque Vectoring）门限，避免直行或微转向误制动
+    coasting_min_speed_mps: float = 6.0
+    coasting_surface_deadband: float = 0.08
+    coasting_eta_trigger: float = 0.55
+    coasting_max_yaw_moment_nm: float = 4800.0
+    coasting_max_brake_pressure: float = 0.72
+    min_speed_mps: float = 2.0
+
+
+DEFAULT_ISMC_PARAMS = ISMCParams()
+
+
+def compute_phase_plane_risk(beta_rad: float, beta_dot_radps: float, mu_est: float,
+                             params: ISMCParams = DEFAULT_ISMC_PARAMS) -> tuple[float, float]:
+    """计算 β-β̇ 附着自适应相平面越界比 eta 与平滑稳定权重 rho ∈ [0, 1]。"""
+    mu_scale = max(0.55, min(1.15, max(0.1, mu_est) / 0.85))
+    b_lim = math.radians(params.phase_beta_base_deg) * mu_scale
+    bdot_eff = max(0.0, abs(beta_dot_radps) - params.phase_beta_dot_deadband_radps)
+    eta = (abs(beta_rad) + params.phase_beta_dot_time_s * bdot_eff) / max(b_lim, 1e-4)
+    span = max(params.phase_eta_full - params.phase_eta_start, 1e-4)
+    t = max(0.0, min(1.0, (eta - params.phase_eta_start) / span))
+    rho = t * t * (3.0 - 2.0 * t)
+    return eta, rho
+
+
+def compute_ismc_desired_moment(
+    inp: ControllerInput,
+    r_ref: float,
+    r_ref_dot: float,
+    beta_dot_filt: float,
+    yaw_err_int: float,
+    nominal_config,
+    dt: float,
+    params: ISMCParams = DEFAULT_ISMC_PARAMS,
+    *,
+    coasting: bool = False,
+) -> dict[str, float]:
+    """2-DOF 等效控制 + β-β̇ 相平面自适应积分滑模横摆力矩求算（ISO 8855：+Mz 逆时针左转）。"""
+    eta, rho = compute_phase_plane_risk(inp.beta_rad, beta_dot_filt, inp.mu_est, params)
+    yaw_err = r_ref - inp.r_radps
+    if inp.speed_mps < params.min_speed_mps:
+        return {
+            "mz_des_nm": 0.0, "mz_eq_nm": 0.0, "mz_sw_nm": 0.0,
+            "sliding_surface_s": 0.0, "phase_plane_eta": eta, "phase_plane_rho": rho,
+            "yaw_err_radps": yaw_err, "yaw_err_int": 0.0,
+        }
+
+    m = float(nominal_config.mass)
+    L = float(nominal_config.wheelbase)
+    b = L * float(nominal_config.front_weight_share)
+    a = L - b
+    iz = float(nominal_config.body_inertia[2]) if nominal_config.body_inertia is not None else 0.25 * m * L * L
+    fz_f0 = 0.5 * m * G * (b / L)
+    fz_r0 = 0.5 * m * G * (a / L)
+    _, cy_f = tire_stiffness(fz_f0, nominal_config)
+    _, cy_r = tire_stiffness(fz_r0, nominal_config, rear=True)
+    cf = max(1.0, 2.0 * cy_f)
+    cr = max(1.0, 2.0 * cy_r)
+    u = max(inp.u_mps, 3.0)
+
+    # 2-DOF 稳态参考侧偏角（按附着安全边界限幅，避免追随过大侧偏）
+    beta_ref_raw = (b / u - m * a * u / (L * cr)) * r_ref
+    beta_ref_lim = min(0.035, 0.04 * max(0.2, inp.mu_est))
+    beta_ref = max(-beta_ref_lim, min(beta_ref_lim, beta_ref_raw))
+
+    # 滑模面 s = (r - r_ref) - k_beta(rho)*beta_ex - k_bdot(rho)*β̇_f + λ_I * ∫(r - r_ref)dt
+    e_r = inp.r_radps - r_ref
+    beta_db = math.radians(params.beta_deadband_deg)
+    raw_eb = inp.beta_rad - beta_ref
+    e_beta = math.copysign(max(0.0, abs(raw_eb) - beta_db), raw_eb)
+    bdot_term = beta_dot_filt if abs(raw_eb) > beta_db else 0.0
+    # 轻微死区避免直行带噪微小抖动触发积分漂移
+    int_drive = 0.0 if (abs(e_r) < 0.025 and rho < 0.05) else e_r
+    cand_int = max(-params.surface_int_limit, min(params.surface_int_limit, yaw_err_int + int_drive * dt))
+    if rho < 0.05 and abs(e_r) < 0.04:
+        cand_int *= math.exp(-dt / 0.25)
+
+    k_beta = params.surface_beta_base + params.surface_beta_risk_gain * rho
+    k_bdot = params.surface_bdot_risk_gain * rho
+    s = e_r - k_beta * e_beta - k_bdot * bdot_term + params.surface_int_gain * cand_int
+
+    # 无踏板过弯防误介入死区：未接近相平面边界且滑模面在死区内时保持零制动
+    if coasting and inp.speed_mps < params.coasting_min_speed_mps:
+        return {
+            "mz_des_nm": 0.0, "mz_eq_nm": 0.0, "mz_sw_nm": 0.0,
+            "sliding_surface_s": s, "phase_plane_eta": eta, "phase_plane_rho": rho,
+            "yaw_err_radps": yaw_err, "yaw_err_int": 0.0,
+        }
+    if coasting and eta < params.coasting_eta_trigger and abs(s) <= params.coasting_surface_deadband:
+        return {
+            "mz_des_nm": 0.0, "mz_eq_nm": 0.0, "mz_sw_nm": 0.0,
+            "sliding_surface_s": s, "phase_plane_eta": eta, "phase_plane_rho": rho,
+            "yaw_err_radps": yaw_err, "yaw_err_int": cand_int * 0.9,
+        }
+
+    # 等效控制项：抵消 2-DOF 标称横摆动力学偏差，在深非线性失稳区平滑退让给滑模切换项
+    natural_mz = a * cf * inp.delta_rad - (a * cf - b * cr) * inp.beta_rad - ((a * a * cf + b * b * cr) / u) * inp.r_radps
+    eq_conf = params.eq_control_weight * (1.0 - 0.70 * rho) * (0.35 if coasting else 1.0)
+    mz_eq = max(-params.eq_control_max_nm, min(params.eq_control_max_nm, eq_conf * (iz * r_ref_dot - natural_mz)))
+
+    # 边界层连续滑模切换项（tanh 光滑过渡消除高频抖振）
+    s_eff = s
+    if coasting and eta < params.coasting_eta_trigger:
+        s_eff = math.copysign(max(0.0, abs(s) - params.coasting_surface_deadband), s)
+    k_sw = params.switching_gain_base_nm + params.switching_gain_risk_nm * rho
+    mz_sw = -k_sw * math.tanh(s_eff / max(params.boundary_layer_phi, 1e-3))
+
+    mz_limit = params.coasting_max_yaw_moment_nm if coasting else params.max_yaw_moment_nm
+    raw_mz = mz_eq + mz_sw
+    mz_des = max(-mz_limit, min(mz_limit, raw_mz))
+    # 抗积分饱和
+    if abs(raw_mz) > mz_limit and e_r * s > 0.0:
+        new_int = yaw_err_int
+    else:
+        new_int = cand_int
+    return {
+        "mz_des_nm": mz_des,
+        "mz_eq_nm": mz_eq,
+        "mz_sw_nm": mz_sw,
+        "sliding_surface_s": s,
+        "phase_plane_eta": eta,
+        "phase_plane_rho": rho,
+        "yaw_err_radps": yaw_err,
+        "yaw_err_int": new_int,
+    }
+
+
+class ISMCChassisController:
+    """积分滑模相平面底盘控制器（ISMC-DYC）：制动与无踏板过弯统一四轮摩擦椭圆 QP 分配。"""
+
+    def __init__(
+        self,
+        *,
+        ismc_params: ISMCParams = DEFAULT_ISMC_PARAMS,
+        alloc_params: ControllerParams = V4_CONTROLLER_PARAMS,
+        feedback_source: str | None = None,
+        allow_coasting_tv: bool = True,
+        fixed_mu_override: float | None = None,
+        fixed_mu_wheels_override: tuple[float, float, float, float] | None = None,
+    ):
+        self.strategy = "ISMC"
+        self.ismc_params = ismc_params
+        self.params = alloc_params
+        self.controller_version = CONTROLLER_VERSION_ISMC
+        self.allow_coasting_tv = bool(allow_coasting_tv)
+        self._explicit_feedback_source = feedback_source
+        self.feedback_source = feedback_source or "truth"
+        self.fixed_mu_override = fixed_mu_override
+        self.fixed_mu_wheels_override = fixed_mu_wheels_override
+        self.nominal_config = None
+        self.options = None
+        self.abs_limiter = ABSSlipLimiter(alloc_params)
+        self._latest_estimate = None
+        self._yaw_err_int = 0.0
+        self._prev_beta_rad = 0.0
+        self._beta_dot_filt = 0.0
+        self._prev_r_ref = 0.0
+        self._r_ref_dot_filt = 0.0
+        self._step_counter = 0
+        self._held_pressures: tuple[float, float, float, float] | None = None
+        self._last_telemetry: dict = {}
+
+    def set_estimate(self, estimate) -> None:
+        self._latest_estimate = estimate
+
+    def reset(self, nominal_config, options, initial_snapshot) -> None:
+        self.nominal_config = nominal_config
+        self.options = options
+        if self._explicit_feedback_source is not None:
+            self.feedback_source = self._explicit_feedback_source
+        else:
+            self.feedback_source = getattr(options, "feedback_source", "truth")
+        self.abs_limiter.reset()
+        self._yaw_err_int = 0.0
+        self._beta_dot_filt = 0.0
+        self._r_ref_dot_filt = 0.0
+        self._step_counter = 0
+        self._held_pressures = None
+        if initial_snapshot is not None:
+            inp = extract_controller_input(
+                initial_snapshot, nominal_config,
+                feedback_source=self.feedback_source, estimate=self._latest_estimate,
+                fixed_mu_override=self.fixed_mu_override,
+                fixed_mu_wheels_override=self.fixed_mu_wheels_override,
+            )
+            self._prev_beta_rad = inp.beta_rad
+            r_ref, _, _ = compute_2dof_reference(inp, nominal_config, self.params)
+            self._prev_r_ref = r_ref
+        else:
+            self._prev_beta_rad = 0.0
+            self._prev_r_ref = 0.0
+        self._last_telemetry = {}
+
+    def compute(self, snapshot, command: VehicleCommand, elapsed: float, dt: float) -> VehicleCommand:
+        if self.nominal_config is None:
+            raise RuntimeError("ISMC 控制器尚未 reset")
+        eff_dt = max(float(dt), 1e-4)
+        self._step_counter += 1
+        inp = extract_controller_input(
+            snapshot, self.nominal_config,
+            feedback_source=self.feedback_source, estimate=self._latest_estimate,
+            fixed_mu_override=self.fixed_mu_override,
+            fixed_mu_wheels_override=self.fixed_mu_wheels_override,
+        )
+        r_ref, r_lin, r_max = compute_2dof_reference(inp, self.nominal_config, self.params)
+
+        # 一阶低通滤波计算 β̇ 与 ṙ_ref，抑制 EKF/观测器微分噪声
+        alpha_b = eff_dt / (self.ismc_params.beta_dot_filter_tau_s + eff_dt)
+        raw_bdot = (inp.beta_rad - self._prev_beta_rad) / eff_dt
+        self._beta_dot_filt += alpha_b * (raw_bdot - self._beta_dot_filt)
+        self._prev_beta_rad = inp.beta_rad
+
+        alpha_r = eff_dt / (self.ismc_params.r_ref_dot_filter_tau_s + eff_dt)
+        raw_rdot = (r_ref - self._prev_r_ref) / eff_dt
+        self._r_ref_dot_filt += alpha_r * (raw_rdot - self._r_ref_dot_filt)
+        self._prev_r_ref = r_ref
+
+        brake_demand = max(0.0, min(1.0, float(command.brake)))
+        coasting = brake_demand <= 1e-6
+
+        if coasting and not self.allow_coasting_tv:
+            self._held_pressures = (0.0, 0.0, 0.0, 0.0)
+            self.abs_limiter.reset()
+            self._yaw_err_int = 0.0
+            eta, rho = compute_phase_plane_risk(inp.beta_rad, self._beta_dot_filt, inp.mu_est, self.ismc_params)
+            self._last_telemetry = {
+                "controller_version": self.controller_version,
+                "strategy": self.strategy,
+                "feedback_source": inp.feedback_source,
+                "r_ref_radps": r_ref,
+                "yaw_err_radps": r_ref - inp.r_radps,
+                "beta_iso_deg": math.degrees(inp.beta_rad),
+                "sliding_surface_s": 0.0,
+                "phase_plane_eta": eta,
+                "phase_plane_rho": rho,
+                "mz_des_nm": 0.0,
+                "mz_alloc_delta_nm": 0.0,
+                "coasting_tv_active": False,
+                "updated_this_tick": True,
+            }
+            return replace(command, wheel_brakes=self._held_pressures)
+
+        ismc = compute_ismc_desired_moment(
+            inp, r_ref, self._r_ref_dot_filt, self._beta_dot_filt, self._yaw_err_int,
+            self.nominal_config, eff_dt, self.ismc_params, coasting=coasting,
+        )
+        self._yaw_err_int = ismc["yaw_err_int"]
+        mz_des = ismc["mz_des_nm"]
+        yaw_err = ismc["yaw_err_radps"]
+
+        if coasting and abs(mz_des) < 1e-3:
+            self._held_pressures = (0.0, 0.0, 0.0, 0.0)
+            if any(self.abs_limiter.active):
+                self.abs_limiter.reset()
+            self._last_telemetry = {
+                "controller_version": self.controller_version,
+                "strategy": self.strategy,
+                "feedback_source": inp.feedback_source,
+                "r_ref_radps": r_ref,
+                "r_lin_radps": r_lin,
+                "r_max_radps": r_max,
+                "yaw_err_radps": yaw_err,
+                "beta_iso_deg": math.degrees(inp.beta_rad),
+                "sliding_surface_s": ismc["sliding_surface_s"],
+                "phase_plane_eta": ismc["phase_plane_eta"],
+                "phase_plane_rho": ismc["phase_plane_rho"],
+                "mz_eq_nm": 0.0,
+                "mz_sw_nm": 0.0,
+                "mz_des_nm": 0.0,
+                "mz_alloc_nm": 0.0,
+                "mz_alloc_delta_nm": 0.0,
+                "coasting_tv_active": False,
+                "abs_act_fl": False, "abs_act_fr": False, "abs_act_rl": False, "abs_act_rr": False,
+                "updated_this_tick": True,
+            }
+            return replace(command, wheel_brakes=self._held_pressures)
+
+        f_cap = wheel_brake_capacities(self.nominal_config)
+        lever_arms = wheel_yaw_lever_arms_iso(self.nominal_config, inp.wheel_steer_rad)
+        abs_mu_arg = inp.wheel_mu if inp.wheel_mu is not None else inp.mu_est
+        u_abs_max, abs_act, lam_ref = self.abs_limiter.step(inp.wheel_kappa, inp.speed_mps, abs_mu_arg, eff_dt)
+        if coasting:
+            cap_p = self.ismc_params.coasting_max_brake_pressure
+            u_abs_max = tuple(min(cap_p, float(u)) for u in u_abs_max)
+
+        alloc = allocate_coordinated_d(
+            brake_demand, mz_des, inp, self.nominal_config, f_cap, lever_arms, u_abs_max,
+            self.params, constraint_mode="ellipse", yaw_err_radps=yaw_err,
+        )
+        pressures = alloc["pressures"]
+        self._held_pressures = pressures
+        f_cmd = alloc["f_cmd"]
+        mz_alloc = sum(lever_arms[i] * f_cmd[i] for i in range(4))
+        mz_alloc_delta = float(alloc.get("mz_alloc_delta_nm", mz_alloc))
+
+        telem = {
+            "controller_version": self.controller_version,
+            "strategy": self.strategy,
+            "feedback_source": inp.feedback_source,
+            "uses_ideal_tire_force_truth": inp.uses_ideal_tire_force_truth,
+            "r_ref_radps": r_ref,
+            "r_lin_radps": r_lin,
+            "r_max_radps": r_max,
+            "yaw_err_radps": yaw_err,
+            "beta_iso_deg": math.degrees(inp.beta_rad),
+            "sliding_surface_s": ismc["sliding_surface_s"],
+            "phase_plane_eta": ismc["phase_plane_eta"],
+            "phase_plane_rho": ismc["phase_plane_rho"],
+            "mz_eq_nm": ismc["mz_eq_nm"],
+            "mz_sw_nm": ismc["mz_sw_nm"],
+            "mz_des_nm": mz_des,
+            "mz_alloc_nm": mz_alloc,
+            "mz_alloc_delta_nm": mz_alloc_delta,
+            "abs_target_slip": lam_ref,
+            "abs_dyc_conflict_wheels": alloc["conflict_wheels"],
+            "qp_kkt_residual": alloc["kkt_residual"],
+            "coasting_tv_active": coasting and (abs(mz_alloc_delta) > 60.0 or max(pressures) > 0.03),
+            "updated_this_tick": True,
+        }
+        for idx, w in enumerate(WHEELS):
+            telem[f"u_abs_{w}"] = u_abs_max[idx]
+            telem[f"abs_act_{w}"] = abs_act[idx]
+            telem[f"p_cmd_{w}"] = pressures[idx]
+            telem[f"f_cmd_{w}_N"] = f_cmd[idx]
+        self._last_telemetry = telem
+        return replace(command, wheel_brakes=pressures)
+
+    def telemetry(self) -> dict:
+        return self._last_telemetry
+
+
+def make_ismc_controller(
+    *,
+    feedback_source: str | None = None,
+    allow_coasting_tv: bool = True,
+    ismc_params: ISMCParams = DEFAULT_ISMC_PARAMS,
+    fixed_mu_override: float | None = None,
+    fixed_mu_wheels_override: tuple[float, float, float, float] | None = None,
+) -> ISMCChassisController:
+    """构造积分滑模相平面协调底盘控制器（ISMC-DYC）。"""
+    return ISMCChassisController(
+        ismc_params=ismc_params,
+        alloc_params=V4_CONTROLLER_PARAMS,
+        feedback_source=feedback_source,
+        allow_coasting_tv=allow_coasting_tv,
         fixed_mu_override=fixed_mu_override,
         fixed_mu_wheels_override=fixed_mu_wheels_override,
     )

@@ -87,3 +87,30 @@ def get_track(track):
     if isinstance(track, TrackId):
         track = track.value
     return TRACKS[track]
+
+
+def flagship_circuit(road_id: str) -> Circuit:
+    """按闭合旗舰 3D 样条构造计时赛道（保留高程消歧，避免跨层误吸附与错绑旧滨海环岛）。"""
+    from flagship_roads import get_flagship_road
+
+    road = get_flagship_road(road_id)
+    if not road.closed:
+        raise ValueError(f"旗舰道路不是闭合计时赛道：{road_id}")
+
+    def _point_at(distance: float):
+        return road.sample(distance, 0.0)
+
+    def _project(x: float, y: float, z: float | None = None):
+        pos = (x, y) if z is None else (x, y, z)
+        s, signed_lat = road.project(pos)
+        return road.sample(s, signed_lat), abs(signed_lat), s
+
+    return Circuit(
+        f"{road.road_id}-v1",
+        road.total_length,
+        road.asphalt_half_width,
+        road.shoulder_half_width,
+        _point_at,
+        _project,
+        tuple(road.total_length * fraction for fraction in (0.2, 0.4, 0.6, 0.8)),
+    )

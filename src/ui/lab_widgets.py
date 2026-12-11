@@ -4,6 +4,8 @@ import math
 from functools import lru_cache
 
 from direct.gui import DirectGuiGlobals as DGG
+from direct.gui.DirectButton import DirectButton
+from direct.gui.DirectFrame import DirectFrame
 from direct.gui.DirectOptionMenu import DirectOptionMenu
 from direct.showbase import ShowBaseGlobal
 from panda3d.core import (
@@ -15,6 +17,7 @@ from panda3d.core import (
     GeomVertexWriter,
     PNMImage,
     SamplerState,
+    TextNode,
     Texture,
     TransparencyAttrib,
 )
@@ -30,9 +33,9 @@ LAB_CARD = (0.996, 0.997, 0.999, 1)
 LAB_SURFACE = (0.948, 0.956, 0.968, 1)
 LAB_FIELD = (0.938, 0.948, 0.964, 1)
 LAB_FIELD_FOCUS = (0.855, 0.922, 0.975, 1)
-LAB_FIELD_DISABLED = (0.920, 0.928, 0.940, 1)
+LAB_FIELD_DISABLED = (0.885, 0.896, 0.914, 1)
 LAB_TEXT = (0.082, 0.105, 0.145, 1)
-LAB_DISABLED_TEXT = (0.580, 0.615, 0.670, 1)
+LAB_DISABLED_TEXT = (0.560, 0.595, 0.650, 1)
 LAB_GRID = (0.875, 0.895, 0.925, 1)
 LAB_TRACK = (0.820, 0.850, 0.890, 1)
 LAB_ACCENT_A = (0.090, 0.420, 0.640, 1)
@@ -52,6 +55,8 @@ class LabOptionMenu(DirectOptionMenu):
         self.before_popup = before_popup
         self._fixed_frame_size = options.get("frameSize")
         self._fixed_item_frame_size = options.get("item_frameSize")
+        self._item_options = {k[5:]: v for k, v in options.items() if k.startswith("item_")}
+        self._popup_options = {k[10:]: v for k, v in options.items() if k.startswith("popupMenu_")}
         super().__init__(parent, **options)
         self.initialiseoptions(LabOptionMenu)
         self._apply_fixed_frame()
@@ -87,6 +92,42 @@ class LabOptionMenu(DirectOptionMenu):
 
     def set(self, index, fCommand=1):
         super().set(index, fCommand=fCommand)
+        self._apply_fixed_frame()
+
+    def replace_items(self, items, index=0):
+        """动态更新下拉条目并完整保留 item_*/popupMenu_* 样式与隐藏初始态。"""
+        new_items = list(items)
+        clamped = max(0, min(int(index), len(new_items) - 1)) if new_items else 0
+        if list(self["items"]) == new_items:
+            if new_items:
+                self.set(clamped, fCommand=0)
+            return
+        old_count = len(self["items"])
+        for i in range(old_count):
+            if self.component(f"item{i}") is not None:
+                self.destroycomponent(f"item{i}")
+        if self.popupMenu is not None:
+            self.destroycomponent("popupMenu")
+        self._optionInfo["items"][DGG._OPT_VALUE] = new_items
+        self.popupMenu = self.createcomponent(
+            "popupMenu", (), None, DirectFrame, (self,), **self._popup_options,
+        )
+        self.popupMenu.setBin("gui-popup", 0)
+        self.highlightedIndex = None
+        for i, label in enumerate(new_items):
+            item = self.createcomponent(
+                f"item{i}", (), "item", DirectButton, (self.popupMenu,),
+                text=label, text_align=TextNode.ALeft,
+                command=self._select_item, extraArgs=[i],
+                **self._item_options,
+            )
+            item.bind(DGG.WITHIN, lambda _e, idx=i, btn=item: self._highlightItem(btn, idx))
+            fc = item["frameColor"]
+            item.bind(DGG.WITHOUT, lambda _e, btn=item, color=fc: self._unhighlightItem(btn, color))
+        self._configure_popup_items()
+        self.hidePopupMenu()
+        if new_items:
+            self.set(clamped, fCommand=0)
         self._apply_fixed_frame()
 
     def _select_item(self, index):

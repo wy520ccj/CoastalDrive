@@ -411,7 +411,7 @@ public:
 
     int recover_player(const GameWorldConfig& pose, bool check_traffic) {
         if (check_traffic && !traffic_.is_recovery_clear(
-                pose.spawn_x, pose.spawn_y, pose.spawn_heading_deg,
+                pose.spawn_x, pose.spawn_y, pose.spawn_z, pose.spawn_heading_deg,
                 cfg_.body_half_width, cfg_.body_half_length)) {
             return 1;
         }
@@ -1333,8 +1333,12 @@ private:
                     matvec<3, 3>(&k.rotation[0][0], local_pt, off);
                     double wp[3] = {ref_pos[0] + off[0], ref_pos[1] + off[1], ref_pos[2] + off[2]};
                     const double lat = cs.lateral + off[0] * cs.right[0] + off[1] * cs.right[1];
+                    const double ds_fwd = off[0] * fwd_x + off[1] * fwd_y;
+                    const double z_local = cs.z + ds_fwd * slope_tan + (lat - cs.lateral) * cs.right[2];
                     const double over = std::fabs(lat) - rail_limit;
-                    if (over > worst_pen) {
+                    // 仅在车身角点位于护栏真实垂向包络内时触发护栏接触，避免高空悬空或立交上层被误横推
+                    const bool in_rail_z = (wp[2] <= z_local + 1.65) && (wp[2] >= z_local - 1.50);
+                    if (in_rail_z && over > worst_pen) {
                         worst_pen = over;
                         best_side = lat >= 0. ? 1 : -1;
                         const double sign = lat >= 0. ? -1. : 1.;
@@ -1344,8 +1348,6 @@ private:
                         for (int j = 0; j < 3; ++j) best_pt[j] = wp[j];
                     }
                     if (lz == z_lo) {
-                        const double ds_fwd = off[0] * fwd_x + off[1] * fwd_y;
-                        const double z_local = cs.z + ds_fwd * slope_tan + (lat - cs.lateral) * cs.right[2];
                         const double gpen = (z_local + 0.05) - wp[2];
                         if (gpen > worst_ground_pen) {
                             worst_ground_pen = gpen;

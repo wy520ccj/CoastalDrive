@@ -18,7 +18,7 @@ from ai.evolution_scenarios import RewardConfig
 from ai.observation import (
     DEFAULT_ASPHALT_HALF_WIDTH,
     OBS_DIM,
-    extract_observation_from_raw,
+    extract_sim_observation_44d,
     lane_centers_for_width,
 )
 from driver_assist import GAME_INPUT
@@ -264,11 +264,7 @@ class CoastalHighwayEnv(_EnvBase):
             "overtake": 0.0,
         }
 
-        obs = (
-            native_obs
-            if native_obs is not None
-            else extract_observation_from_raw(raw, self.sim.road, asphalt_mu=self.asphalt_mu)
-        )
+        obs = native_obs if native_obs is not None else extract_sim_observation_44d(self.sim)
         return obs, self._build_info(finished=False, reason="")
 
     def _update_overtakes_and_ttc(self, raw, cur_s: float, lat: float, speed: float) -> tuple[int, float]:
@@ -282,7 +278,7 @@ class CoastalHighwayEnv(_EnvBase):
             if not int(car.active):
                 continue
             key = (i, int(car.generation))
-            ds = float(car.s) - cur_s
+            ds = float(self.sim.road.delta(float(car.s), cur_s)) if self.track == "coastal" else float(car.s) - cur_s
             if 0.0 < ds <= 95.0:
                 self._ahead_npcs.add(key)
                 if abs(float(car.lateral) - lat) < 2.2:
@@ -304,11 +300,7 @@ class CoastalHighwayEnv(_EnvBase):
 
         raw = self.sim._raw
         self._steps += 1
-        obs = (
-            native_obs
-            if native_obs is not None
-            else extract_observation_from_raw(raw, self.sim.road, asphalt_mu=self.asphalt_mu)
-        )
+        obs = native_obs if native_obs is not None else extract_sim_observation_44d(self.sim)
 
         cur_s = float(raw.road_s)
         if self.track == "coastal":
@@ -361,7 +353,7 @@ class CoastalHighwayEnv(_EnvBase):
         safety_term, lane_term, smooth_term = instantaneous_reward_terms(
             rc, speed=speed, lat=lat, lane_offset=lane_offset, heading_err_rad=heading_err_rad,
             ay=ay, steer_delta=steer_delta, on_asphalt=on_asphalt, min_ttc=min_ttc,
-            asphalt_mu=self.asphalt_mu, ahead_curv=ahead_curv, asphalt_half_width=half_w,
+            asphalt_mu=self.sim.effective_asphalt_mu(), ahead_curv=ahead_curv, asphalt_half_width=half_w,
         )
 
         overtake_term = 1.6 * gained_overtakes * rc.overtake_weight

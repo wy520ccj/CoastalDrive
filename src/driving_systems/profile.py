@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
 
+from chassis_registry import (
+    DEFAULT_FEEDBACKS,
+    get_chassis_spec,
+    is_external_chassis_mode,
+)
+
 
 @dataclass(frozen=True)
 class ChassisConfig:
@@ -15,19 +21,27 @@ class ChassisConfig:
     esc_enabled: bool = True
 
     def __post_init__(self) -> None:
-        if self.mode not in ("stock_esc", "coord_abs_dyc"):
+        spec = get_chassis_spec(self.mode, include_incompatible=True)
+        if spec is None:
             raise ValueError(f"未知底盘模式：{self.mode!r}")
-        if self.version not in ("v3.0", "v4.0"):
+        if spec.versions:
+            if self.version not in spec.versions:
+                raise ValueError(f"未知底盘版本：{self.version!r}")
+        elif not isinstance(self.version, str):
             raise ValueError(f"未知底盘版本：{self.version!r}")
-        if self.feedback not in ("truth", "sensor_ekf", "observer"):
+        allowed_fbs = spec.feedbacks or DEFAULT_FEEDBACKS
+        if self.feedback not in allowed_fbs:
             raise ValueError(f"未知底盘反馈：{self.feedback!r}")
         if any(type(flag) is not bool for flag in (self.abs_enabled, self.tcs_enabled, self.esc_enabled)):
             raise ValueError("底盘开关须为布尔值")
 
     def controller_profile(self) -> dict:
-        if self.mode == "stock_esc":
+        spec = get_chassis_spec(self.mode, include_incompatible=True)
+        if spec is None or not spec.external_takeover:
             return {"mode": self.mode}
-        return {"mode": self.mode, "version": self.version, "feedback": self.feedback}
+        if spec.versions:
+            return {"mode": self.mode, "version": self.version, "feedback": self.feedback}
+        return {"mode": self.mode, "feedback": self.feedback}
 
 
 @dataclass(frozen=True)
@@ -72,7 +86,7 @@ class VehicleDrivingSystemProfile:
             tcs_enabled=config.traction.tcs_enabled,
             esc_enabled=config.stability.esc_enabled,
         )
-        return cls(preset_name="lab_custom" if chassis.mode == "coord_abs_dyc" else "stock", chassis=chassis)
+        return cls(preset_name="lab_custom" if is_external_chassis_mode(chassis.mode) else "stock", chassis=chassis)
 
 
 PRESETS = {
@@ -88,7 +102,7 @@ def apply_preset(preset_name: str, current: VehicleDrivingSystemProfile) -> Vehi
         raise ValueError(f"未知驾驶系统预设：{preset_name!r}")
     if preset_name == "lab_custom":
         chassis = current.chassis
-        if chassis.mode != "coord_abs_dyc":
+        if not is_external_chassis_mode(chassis.mode):
             chassis = replace(chassis, mode="coord_abs_dyc", version="v4.0", feedback="sensor_ekf")
         return replace(current, preset_name=preset_name, chassis=chassis)
     return PRESETS[preset_name]

@@ -1,11 +1,17 @@
-"""方案命名、同条件比较、恢复分析与同车试驾。"""
+"""方案命名、同条件比较、恢复分析与 UE5 试驾。"""
 
-from dataclasses import replace
+import json
 
 from direct.gui import DirectGuiGlobals as DGG
 from direct.gui.DirectGui import DirectEntry, DirectFrame
 from panda3d.core import TextNode
 
+from lab_experiment import MANEUVERS
+from ui.lab_design_loop import (
+    controller_profile_from_record,
+    controller_profile_summary,
+    launch_ue5_standalone,
+)
 from ui.lab_diagrams import car, lengths
 from ui.lab_widgets import (
     BORDER,
@@ -18,9 +24,8 @@ from ui.lab_widgets import (
     MUTED,
     rounded_panel,
 )
-from ui.virtual_driver import VirtualDriverPanel
 from vehicle_designs import vehicle_design
-from vehicle_schemes import compare_schemes, list_schemes, save_scheme, sync_road_progress
+from vehicle_schemes import compare_schemes, list_schemes, save_scheme
 
 
 class SchemesPanel:
@@ -35,12 +40,12 @@ class SchemesPanel:
         rounded_panel(self.root, "schemes-card", (-1.70, 1.70, -.93, .81), LAB_CARD, .024)
         glyphs = TextNode('scheme-button-glyphs')
         glyphs.setFont(app.font)
-        glyphs.setText('关闭保存当前试验为新方案载回B方案比较AB曲线驾驶虚拟试车员‹›')
+        glyphs.setText('关闭保存当前试验为新方案载回B方案比较AB曲线试驾方案二‹›')
         self.button_geometry = glyphs.generate()
         DirectFrame(parent=self.root, frameColor=LAB_ACCENT_B, frameSize=(-1.55, -1.54, .690, .754))
         app.text("我的方案", -1.50, .704, .060, parent=self.root, font=app.heading_font)
         app.button("关闭", 1.47, .722, .28, self.hide, parent=self.root)
-        app.text("选择两套方案进行对比。", -1.50, .575, .036,
+        app.text("并列对比两套方案", -1.50, .575, .036,
                  MUTED, parent=self.root)
         self.save_panel = DirectFrame(parent=self.root, frameColor=LAB_CARD,
             frameSize=(-1.66, 1.66, -.90, .45), sortOrder=100, state=DGG.NORMAL)
@@ -99,8 +104,6 @@ class SchemesPanel:
             app.text('方案一' if side == 0 else '方案二', x, .42, .036, MUTED, parent=self.root)
             app.button("‹", x+.065, .32, .11, lambda s=side: self.move(s, -1), parent=self.root)
             app.button("›", x+1.365, .32, .11, lambda s=side: self.move(s, 1), parent=self.root)
-        self.virtual_driver = VirtualDriverPanel(app, self)
-        app.button("试车对比", .83, .722, .82, self.virtual_driver.show, parent=self.root)
         self.root.hide()
 
     def close_save(self):
@@ -142,18 +145,12 @@ class SchemesPanel:
         app.blur_entries()
         app.close_option_menus()
         app.design_loop.hide()
-        app.workshop.hide()
-        app.road_retest.hide()
+        app.driving_studio.hide()
         for panel in (app.advanced_panel, app.manual_panel, app.details_panel, app.record_menu,
                       app.parameter_help.root, app.engineering_panel.root):
             panel.hide()
         if app.run_state is not None:
             app.run_state.paused = True
-        try:
-            if app.workspace_vehicle is not None:
-                sync_road_progress(app.scheme_root, app.workspace_vehicle)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            app.show_error("方案道路进度未同步，仍可查看其他方案", error)
         try:
             self.refresh()
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -164,7 +161,6 @@ class SchemesPanel:
     def hide(self):
         self.details.hide()
         self.save_panel.hide()
-        self.virtual_driver.hide()
         self.name_entry["focus"] = 0
         for menu in self.menus:
             if menu is not None:
@@ -172,9 +168,7 @@ class SchemesPanel:
         self.root.hide()
 
     def escape(self):
-        if not self.virtual_driver.root.isHidden():
-            self.virtual_driver.escape()
-        elif not self.details.isHidden():
+        if not self.details.isHidden():
             self.details.hide()
         elif not self.save_panel.isHidden():
             self.name_entry["focus"] = 0
@@ -251,15 +245,24 @@ class SchemesPanel:
             return
         for side, target in enumerate((self.left_text, self.right_text)):
             item = self.selected(side)
-            receipt = item.vehicle.workshop_result
-            award = (f"{receipt['medal']}牌 · "+("道路已完成" if receipt["road_validated"] else "待道路验证")) if receipt else "试验方案 · 未获工坊通过奖牌"
             config = item.vehicle.config
-            hardware = (f"前胎 {config.lateral_stiffness/1000:g}k · 防倾 "
-                        f"{config.suspension_antiroll_rates[0]/1000:g}/{config.suspension_antiroll_rates[1]/1000:g}k · 重心{config.center_of_mass_height:g}m"
-                        if item.challenge is not None and ("tire_index" in item.challenge
-                            or item.challenge['challenge_id'] == 'reference-cornering-budget-v1') else
-                        f"前制动 {config.front_brake_share:.0%} · 质心 {config.center_of_mass_height:g}m")
-            target.setText(f"{vehicle_design(item.vehicle.design_id).name}\n{hardware}\n{award}")
+            ctrl_desc = controller_profile_summary(item.vehicle.controller_profile)
+            hardware = (
+                f"质量 {config.mass:g} kg · 质心 {config.center_of_mass_height:g} m · "
+                f"前制动 {config.front_brake_share:.0%}"
+            )
+            maneuver_note = ""
+            try:
+                manifest = json.loads((item.folder / "trial" / "experiment.json").read_text(encoding="utf-8"))
+                opts = manifest.get("summary", {}).get("options", {})
+                m_key = opts.get("maneuver", "")
+                maneuver_note = MANEUVERS.get(m_key, m_key)
+                ctrl_desc = controller_profile_summary(
+                    controller_profile_from_record(type("_R", (), {"metadata": manifest})())
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                maneuver_note = "试验记录待核验"
+            target.setText(f"{vehicle_design(item.vehicle.design_id).name}\n{maneuver_note} · {ctrl_desc}\n{hardware}")
         try:
             result = compare_schemes(self.selected(0), self.selected(1))
             self.draw_summary(result)
@@ -288,28 +291,23 @@ class SchemesPanel:
         if record is None:
             app.show_error("暂无试验，请先完成一次参考试验")
             return
-        challenge = app.workshop.result if record is app.workshop.candidate else None
-        baseline = app.workshop.baseline if challenge is not None else app.baseline
         try:
-            item = save_scheme(app.scheme_root, self.name_entry.get(), record, baseline, challenge)
+            item = save_scheme(app.scheme_root, self.name_entry.get(), record, app.baseline, None)
             self.refresh(item.id)
             self.close_save()
         except (OSError, ValueError, KeyError, TypeError) as error:
             app.show_error("方案未保存，当前试验与其他方案保留", error)
             return
-        self.status.setText(f"已独立保存「{item.name}」及完整试验；可载入方案二，或试驾方案二。")
+        self.status.setText(f"已保存「{item.name}」。")
 
     def restore_right(self):
         item = self.selected(1)
-        baseline, record, challenge = item.records()
+        baseline, record, _ = item.records()
         if not self.app.import_record(item.folder/"trial"):
             return None
         app = self.app
         app.baseline = baseline
         app.last_report = item.folder/"trial"/"report.html"
-        app.workshop.set_topic(0)
-        if challenge is not None:
-            app.workshop.restore_saved(replace(item.vehicle, workshop_result=challenge))
         app.present_summary(record.metadata["summary"])
         app.refresh_plots()
         return item
@@ -322,7 +320,7 @@ class SchemesPanel:
             return
         if item is not None:
             self.hide()
-            self.app.notice.setText(f"已载回「{item.name}」的配置与完整试验；重新开始试验后编辑生效。")
+            self.app.notice.setText(f"已载入「{item.name}」，重新开始试验后编辑生效。")
 
     def show_curves(self):
         try:
@@ -339,19 +337,34 @@ class SchemesPanel:
             self.app.show_error("未建立方案曲线对比，当前试验保留", error)
             return
         self.hide()
-        self.app.notice.setText("方案对比：A为左侧方案，B为右侧方案；工坊原始A基线另行保留。")
+        self.app.notice.setText("方案对比：A 为左侧方案，B 为右侧方案。")
 
     def drive_right(self):
         try:
             item = self.restore_right()
             if item is None:
                 return
-            item.vehicle.save(self.app.workspace_path)
+            profile = controller_profile_from_record(self.app.record)
+            report = item.folder / "trial" / "report.html"
+            vehicle = self.app.save_test_drive_vehicle(
+                item.vehicle, profile, report, scheme_id=item.id
+            )
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.app.show_error("方案未应用，当前试验与车辆保留", error)
             return
         self.hide()
-        self.app.workspace_vehicle = item.vehicle
-        self.app.driving_car_button["state"] = DGG.NORMAL
-        self.app.next_drive = True
-        self.app.back_to_game()
+        self.app.workspace_vehicle = vehicle
+        if self.app.offscreen:
+            self.app.notice.setText(f"已保存方案「{item.name}」至游戏车库。")
+            return
+        try:
+            launched = launch_ue5_standalone()
+        except OSError as error:
+            self.app.show_error("方案已保存，但游戏启动失败", error)
+            return
+        if launched == "already_running":
+            self.app.notice.setText(f"方案「{item.name}」已保存，请在游戏车库点击「同步座驾」加载。")
+        elif launched is not None:
+            self.app.notice.setText(f"方案「{item.name}」已保存，正在启动试驾。")
+        else:
+            self.app.notice.setText(f"方案「{item.name}」已保存，未检测到游戏客户端。")

@@ -21,5 +21,5 @@
   ],
   "weights_file": "weights.npz",
   "weights_sha256": "e0a2a0cb01204cb24ae6aef64573bd8b484c7901f2e91de74a5b0d1f4bf26578",
-  "eval_summary": "三旗舰图实测 0 碰撞 · 纯 NumPy 端到端高速巡航与自动变道"
+  "eval_summary": "全路况自适应巡航与自动变道"
 }

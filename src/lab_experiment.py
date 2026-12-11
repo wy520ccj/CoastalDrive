@@ -3,17 +3,18 @@
 import hashlib
 import json
 import math
-import sys
 from dataclasses import asdict, dataclass, replace
-from importlib import import_module
 from itertools import pairwise
-from pathlib import Path
 from time import perf_counter
 
 from panda3d.bullet import BulletBoxShape, BulletRigidBodyNode
 from panda3d.core import BitMask32, TransformState, Vec3
 
-from chassis_controllers import CourseBrakingController, make_course_controller
+from chassis_controllers import (
+    CourseBrakingController,
+    ISMCChassisController,
+    make_course_controller,
+)
 from chassis_observer import ChassisObserver, EstimatedNativeStabilityController
 from driving_experiment import DrivingExperiment, ExperimentOptions
 from driving_modes import DrivingMode
@@ -186,23 +187,8 @@ LAB_DEFAULT_TIRE_MODEL = "pacejka52"
 
 
 def load_coordinated_controller():
-    """显式调用时兼容旧课程控制器，独立仓库使用内置 D。"""
-    homework = Path(__file__).resolve().parents[2] / "汽车理论" / "作业"
-    source = homework / "cornering_braking_control" / "src" / "abs_dyc_controller.py"
-    if not source.is_file():
-        return make_course_controller("D", version="v4.0", feedback_source="truth")
-    import_root = str(homework)
-    added = import_root not in sys.path
-    if added:
-        sys.path.insert(0, import_root)
-    try:
-        module = import_module("cornering_braking_control.src.abs_dyc_controller")
-    except ModuleNotFoundError as error:
-        raise ValueError(f"无法加载 ABS–DYC 协调控制器，缺少模块：{error.name}") from error
-    finally:
-        if added:
-            sys.path.remove(import_root)
-    return module.CoordinatedABSDYCController()
+    """返回内置 D 策略协调 ABS–DYC 控制器（保留历史函数名以兼容旧调用）。"""
+    return make_course_controller("D", version="v4.0", feedback_source="truth")
 
 
 class LabExperiment:
@@ -221,12 +207,21 @@ class LabExperiment:
         if iso_road_entry not in ("continuous", "reference"):
             raise ValueError(f"未知 ISO 路面引入模式：{iso_road_entry!r}")
         if controller is None and options.controller_mode in (
-            "coord_abs_dyc", "course_A", "course_B", "course_C", "course_D"
+            "course_A", "course_B", "course_C", "course_D"
         ):
             controller = make_course_controller(
-                "D" if options.controller_mode == "coord_abs_dyc" else options.controller_mode[-1],
+                options.controller_mode[-1],
                 version=options.controller_version,
                 feedback_source=options.feedback_source,
+            )
+        elif controller is None and options.controller_mode not in ("native", "stock_esc"):
+            from chassis_registry import build_chassis_controller
+
+            controller = build_chassis_controller(
+                options.controller_mode,
+                version=options.controller_version,
+                feedback_source=options.feedback_source,
+                allow_coasting_tv=True,
             )
         elif (controller is None and options.feedback_source == "sensor_ekf"
               and options.controller_mode == "native"
@@ -283,7 +278,7 @@ class LabExperiment:
         self.latest_lab_estimate = None
         if (
             options.feedback_source == "blind"
-            and isinstance(controller, CourseBrakingController)
+            and isinstance(controller, (CourseBrakingController, ISMCChassisController))
             and controller.fixed_mu_override is None
         ):
             controller.fixed_mu_override = float(self.nominal_config.road_friction)
@@ -291,12 +286,10 @@ class LabExperiment:
         self.precheck_feasibility = bool(precheck_feasibility)
         if "steer" in active_fields(options.maneuver) and abs(options.steering_deg) > config.steering_degrees:
             raise LabInputError("steer", f"目标转角须在当前模型的±{config.steering_degrees:g}°范围内。")
-        if options.maneuver in ("ride_bump","ride_braking") and not config.unsprung_enabled:
-            raise ValueError("轮跳/颠簸制动需要独立轮心模型，请先导入对应工程配置")
         if backend == "fast_cpp":
             if not fast_backend_available():
                 raise RuntimeError("C++20 高速求解后端 fast_engine.dll 不可用，请先编译 native/fast_solver/build.py")
-            if not config.unsprung_enabled:
+            if not config.unsprung_enabled and config.angular_damping == 0.:
                 config = replace(config, unsprung_enabled=True)
                 self.config = config
                 if nominal_config is None:
@@ -304,7 +297,7 @@ class LabExperiment:
             self.backend = "fast_cpp"
         elif backend == "auto":
             if fast_backend_available() and runtime_profile == "reference":
-                if not config.unsprung_enabled:
+                if not config.unsprung_enabled and config.angular_damping == 0.:
                     config = replace(config, unsprung_enabled=True)
                     self.config = config
                     if nominal_config is None:
@@ -314,6 +307,8 @@ class LabExperiment:
                 self.backend = "reference"
         else:
             self.backend = "reference"
+        if options.maneuver in ("ride_bump", "ride_braking") and self.backend != "fast_cpp" and not config.unsprung_enabled:
+            raise ValueError("轮跳/颠簸制动在参照后端下需要独立轮心模型，请先导入对应工程配置")
         self._native_gr86_protocol = (
             self.backend == "fast_cpp" and options.vehicle_id == "gr86-2022-premium-6mt"
             and options.maneuver in ENGINEERING_PRESETS

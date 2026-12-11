@@ -59,6 +59,11 @@ from career_garage import (
 from career_run import GATE_HALF_WIDTH
 from career_tuning import install as install_career_part
 from career_tuning import is_installed as is_part_installed
+from chassis_registry import (
+    format_chassis_hud_label,
+    get_chassis_spec,
+    is_external_chassis_mode,
+)
 from coastal_map import MAP_POINTS as COASTAL_MAP_POINTS
 from coastal_map import map_length as coastal_map_length
 from coastal_map import project as coastal_project
@@ -456,8 +461,13 @@ class UE5GameHost:
         self._last_music_rev = 0
         self._last_gate_passed = 0
         self.last_cmd_seq = 0
+        self._seen_cmd_seqs: set[int] = set()
+        self._last_driving_cfg_seq = 0
+        self._host_instance_id = f"{os.getpid()}-{time.time_ns()}"
+        self._client_instance_id = ""
         self.last_action_seq = 0
         self.last_ctrl_time = time.perf_counter()
+        self._control_link_timed_out = False
         self.ue_connected = False
         self.muted = False
         self.status_notice = ""
@@ -502,6 +512,7 @@ class UE5GameHost:
         self._last_drvsys_t = 0.0
         self._keyboard_override = False
         self._hard_override_pending = False
+        self._control_link_timed_out = False
 
         self.session = self._create_menu_session()
         self._human_controller = self.session.keyboard
@@ -524,6 +535,7 @@ class UE5GameHost:
         self._last_hello_t = 0.0
         self._last_state_t = 0.0
         self._state_packet_revision = 0
+        self._last_state_body_bytes = b""
         self._last_snap_t = 0.0
         self._last_traf_send_t = 0.0
         self._last_traf_sig: tuple[int, int] = (-1, -1)
@@ -581,6 +593,7 @@ class UE5GameHost:
         self._human_controller = self.session.keyboard
         self._keyboard_override = False
         self._hard_override_pending = False
+        self._control_link_timed_out = False
 
     def _apply_vehicle_settings(self) -> None:
         profile = self.vehicle.driving_profile
@@ -592,8 +605,8 @@ class UE5GameHost:
         self.session.set_esc_enabled(profile.chassis.esc_enabled)
 
     def _save_driving_profile(self, profile: VehicleDrivingSystemProfile, *, validate: bool = True) -> None:
-        if profile.chassis.mode == "coord_abs_dyc" and self.session.physics_backend != "fast_cpp":
-            raise ValueError("协调 ABS-DYC 需要 C++20 游戏物理")
+        if is_external_chassis_mode(profile.chassis.mode) and self.session.physics_backend != "fast_cpp":
+            raise ValueError("当前模式暂不支持自定义底盘控制")
         if validate:
             self.driving_catalog.refresh()
             result = validate_profile_compatibility(
@@ -665,7 +678,12 @@ class UE5GameHost:
             self._hard_override_pending = False
             return self.driving.takeover.step(human, Control(), dt)
         before = self.driving.takeover.state
-        control = self.driving.step(human, dt, keyboard_override=self._keyboard_override)
+        control = self.driving.step(
+            human,
+            dt,
+            keyboard_override=self._keyboard_override,
+            control_link_alive=not self._control_link_timed_out,
+        )
         if self.driving.assist_active and not self._ai_assisted_run:
             self._mark_ai_assisted()
         if self.driving.takeover.state != before:
@@ -719,9 +737,9 @@ class UE5GameHost:
             physics_backend=self.physics_backend,
             controller_profile=self.vehicle.controller_profile,
         )
-        if profile.chassis.mode == "coord_abs_dyc" and session.physics_backend != "fast_cpp":
+        if is_external_chassis_mode(profile.chassis.mode) and session.physics_backend != "fast_cpp":
             session.close()
-            raise ValueError("协调 ABS-DYC 需要 C++20 游戏物理")
+            raise ValueError("外部底盘控制需要 C++20 游戏物理")
         session.traffic_density = self.traffic_density
         session.phase = Phase.MENU
         return session
@@ -819,7 +837,7 @@ class UE5GameHost:
         return True
 
     def _send_hello(self) -> None:
-        self._send_bytes(f"HELLO {self.sim_port}\n".encode("ascii"))
+        self._send_bytes(f"HELLO {self.sim_port} {self._host_instance_id}\n".encode("ascii"))
 
     @staticmethod
     @lru_cache(maxsize=len(UE5_MAPS))
@@ -1123,13 +1141,20 @@ class UE5GameHost:
         }
 
     def _send_state(self) -> None:
-        payload = json.dumps(self._build_state_payload(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        state_payload = self._build_state_payload()
+        body_bytes = json.dumps(state_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if body_bytes != self._last_state_body_bytes or self._state_packet_revision == 0:
+            self._state_packet_revision += 1
+            self._last_state_body_bytes = body_bytes
+        state_payload["state_rev"] = self._state_packet_revision
+        payload = json.dumps(state_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(payload) + 7 <= 48000:
             sent = self._send_bytes(b"STATE " + payload + b"\n")
         else:
             size = 32000
             count = (len(payload) + size - 1) // size
-            self._state_packet_revision += 1
+            if count > 256:
+                raise ValueError(f"STATE 分片数超限：{count} > 256")
             sent = all(
                 self._send_bytes(
                     f"STATEPART {self._state_packet_revision} {index} {count}|".encode("ascii")
@@ -1227,7 +1252,7 @@ class UE5GameHost:
         phase_code = self._phase_code()
         countdown_num = math.ceil(self.session.countdown_ticks / 120.0) if phase_code == 1 else 0
         use_mph = 1 if self.settings_store.speed_unit == "mph" else 0
-        coord_chassis = self.vehicle.driving_profile.chassis.mode == "coord_abs_dyc"
+        coord_chassis = is_external_chassis_mode(self.vehicle.driving_profile.chassis.mode)
         abs_active = any(brake.abs_active for brake in p.brake_states)
         tcs_active = bool(p.traction_state.active)
         esc_active = bool(p.stability_state.active)
@@ -1382,10 +1407,7 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _controller_mode_label(self) -> str:
-        profile = self.vehicle.controller_profile
-        if profile and profile.get("mode") == "coord_abs_dyc":
-            return f"ABS-DYC {profile.get('version', 'v4.0')}"
-        return "原厂 ESC"
+        return format_chassis_hud_label(self.vehicle.controller_profile)
 
     def _start_telemetry_recording(self, *, control_source: str = "human", emit_toast: bool = True) -> None:
         if self._telemetry_recorder is not None and self._stop_and_export_telemetry() is None:
@@ -1409,7 +1431,7 @@ class UE5GameHost:
         )
         self._telemetry_recording = True
         if emit_toast:
-            self._emit_toast("已开始录制 120 Hz 实驾遥测（按 F9 停止并导出）")
+            self._emit_toast("开始录制遥测（按 F9 停止）")
 
     def _stop_and_export_telemetry(self, *, emit_toast: bool = True) -> Path | None:
         recorder = self._telemetry_recorder
@@ -1418,12 +1440,12 @@ class UE5GameHost:
         if recorder is None or recorder.frames < 2:
             self._telemetry_recorder = None
             if emit_toast:
-                self._emit_toast("已停止遥测录制（有效帧数不足，未导出）")
+                self._emit_toast("录制时间过短，未保存")
             return None
         try:
             folder = recorder.export(live_telemetry_root(self.data_root))
         except (OSError, ValueError) as exc:
-            message = f"遥测导出失败，数据已保留，按 F9 重试：{exc}"
+            message = f"遥测导出失败，按 F9 重试：{exc}"
             if emit_toast:
                 self._emit_toast(message)
             else:
@@ -1432,7 +1454,7 @@ class UE5GameHost:
         self._telemetry_recorder = None
         self._last_telemetry_dir = str(folder)
         if emit_toast:
-            self._emit_toast("实驾遥测已导出，可在试验台载入复盘")
+            self._emit_toast("遥测已保存，可在试验台回看")
         return folder
 
     def _ghost_physics_version(self) -> str:
@@ -1926,11 +1948,32 @@ class UE5GameHost:
         }
         self._state_dirty = True
 
+    def _is_career_weather_locked(self) -> bool:
+        return (
+            self.run_mode == "career"
+            and self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED)
+        )
+
     def _apply_command(self, seq: int, cmd: dict) -> None:
-        if seq <= self.last_cmd_seq:
+        client_id = str(cmd.get("client_id", "")).strip()
+        if client_id and client_id != self._client_instance_id:
+            self._client_instance_id = client_id
+            self.last_cmd_seq = 0
+            self._seen_cmd_seqs.clear()
+            self._last_driving_cfg_seq = 0
+            self.last_action_seq = 0
+        if seq > 0:
+            ack_suffix = f" {self._host_instance_id}"
+            self._send_bytes(f"CMDACK {seq}{ack_suffix}\n".encode("ascii"))
+        if seq <= 0 or seq in self._seen_cmd_seqs or seq <= self.last_cmd_seq - 256:
             self._send_state()
             return
-        self.last_cmd_seq = seq
+        self._seen_cmd_seqs.add(seq)
+        if seq > self.last_cmd_seq:
+            self.last_cmd_seq = seq
+            cutoff = self.last_cmd_seq - 256
+            if len(self._seen_cmd_seqs) > 256:
+                self._seen_cmd_seqs = {item for item in self._seen_cmd_seqs if item > cutoff}
         op = cmd.get("op", "")
         self.status_notice = ""
         try:
@@ -2010,11 +2053,47 @@ class UE5GameHost:
                 if self.session.phase == Phase.DRIVING:
                     self._recover()
             elif op == "set_driving_system":
-                profile = VehicleDrivingSystemProfile.from_dict(cmd["driving_system"])
-                self._save_driving_profile(profile)
+                req_vid = cmd.get("vehicle_id")
+                if seq < self._last_driving_cfg_seq or (req_vid is not None and str(req_vid) != self.vehicle.design_id):
+                    self._state_dirty = True
+                else:
+                    profile = VehicleDrivingSystemProfile.from_dict(cmd["driving_system"])
+                    self._save_driving_profile(profile)
+                    self._last_driving_cfg_seq = seq
+            elif op == "patch_driving_system":
+                req_vid = cmd.get("vehicle_id")
+                if seq < self._last_driving_cfg_seq or (req_vid is not None and str(req_vid) != self.vehicle.design_id):
+                    self._state_dirty = True
+                else:
+                    patch = cmd.get("patch")
+                    if not isinstance(patch, dict):
+                        raise InvalidCommandValue("驾驶系统补丁必须是对象")
+                    merged = dict(self.vehicle.driving_system)
+                    merged_chassis = dict(merged.get("chassis", {}))
+                    for k, v in patch.items():
+                        if k == "chassis":
+                            if not isinstance(v, dict):
+                                raise InvalidCommandValue("底盘补丁必须是对象")
+                            merged_chassis.update(v)
+                            spec = get_chassis_spec(merged_chassis.get("mode", "stock_esc"), include_incompatible=True)
+                            if spec is not None:
+                                if spec.versions and merged_chassis.get("version") not in spec.versions:
+                                    merged_chassis["version"] = spec.default_version
+                                if spec.feedbacks and merged_chassis.get("feedback") not in spec.feedbacks:
+                                    merged_chassis["feedback"] = spec.default_feedback
+                        else:
+                            merged[k] = v
+                    merged["chassis"] = merged_chassis
+                    profile = VehicleDrivingSystemProfile.from_dict(merged)
+                    self._save_driving_profile(profile)
+                    self._last_driving_cfg_seq = seq
             elif op == "apply_driving_preset":
-                profile = apply_preset(cmd["preset"], self.vehicle.driving_profile)
-                self._save_driving_profile(profile)
+                if seq < self._last_driving_cfg_seq:
+                    self._state_dirty = True
+                else:
+                    profile = apply_preset(cmd["preset"], self.vehicle.driving_profile)
+                    self._save_driving_profile(profile)
+                    self._last_driving_cfg_seq = seq
             elif op == "refresh_driving_catalog":
                 previous = self.driving
                 key = previous.profile.driver_policy_id
@@ -2041,11 +2120,7 @@ class UE5GameHost:
             elif op == "toggle_ai_shadow":
                 self._toggle_ai(shadow=True)
             elif op == "cycle_weather":
-                if (
-                    self.run_mode == "career"
-                    and self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED)
-                    and getattr(self.event, "weather_chapter", None) is not None
-                ):
+                if self._is_career_weather_locked():
                     self._emit_toast("本场生涯赛事已锁定专属天时")
                 else:
                     w_snap = self._weather_director.cycle_next_chapter()
@@ -2055,11 +2130,7 @@ class UE5GameHost:
                         self.settings_store.save()
                     self._send_weather()
             elif op == "toggle_weather_lock":
-                if (
-                    self.run_mode == "career"
-                    and self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED)
-                    and getattr(self.event, "weather_chapter", None) is not None
-                ):
+                if self._is_career_weather_locked():
                     self._emit_toast("本场生涯赛事已锁定专属天时")
                 else:
                     w_snap = self._weather_director.toggle_locked()
@@ -2069,44 +2140,55 @@ class UE5GameHost:
                         self.settings_store.weather_chapter = int(w_snap.chapter_index)
                         self.settings_store.save()
                     self._send_weather()
-                    mode_lbl = f"已锁定天时：{w_snap.label}" if w_snap.locked else "已恢复自动四季天时流转"
+                    mode_lbl = f"已锁定天时：{w_snap.label}" if w_snap.locked else "已恢复自动天时"
                     self._emit_toast(mode_lbl)
             elif op == "set_weather_mode":
-                req_mode = str(cmd.get("mode", "auto")).strip().lower()
-                req_ch = cmd.get("chapter")
-                ch_val = _command_int(req_ch) if req_ch is not None else None
-                instant = bool(cmd.get("instant", True))
-                w_snap = self._weather_director.set_mode(req_mode, ch_val, instant=instant)
-                self._weather_snapshot = w_snap
-                self._weather_event_override = False
-                self.settings_store.weather_mode = self._weather_director.mode
-                self.settings_store.weather_chapter = int(w_snap.chapter_index)
-                self.settings_store.save()
-                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
-                    self._apply_weather_surface_friction(w_snap.asphalt_mu)
-                self._send_weather()
-                self._state_dirty = True
-                if bool(cmd.get("toast", True)):
-                    mode_lbl = f"锁定天时 · {w_snap.label}" if w_snap.locked else f"自动四季流转 · {w_snap.label}"
-                    self._emit_toast(mode_lbl)
+                if self._is_career_weather_locked():
+                    self._emit_toast("本场生涯赛事已锁定专属天时")
+                    self._state_dirty = True
+                else:
+                    req_mode = str(cmd.get("mode", "auto")).strip().lower()
+                    req_ch = cmd.get("chapter")
+                    ch_val = _command_int(req_ch) if req_ch is not None else None
+                    instant = bool(cmd.get("instant", True))
+                    persist = bool(cmd.get("persist", True))
+                    w_snap = self._weather_director.set_mode(req_mode, ch_val, instant=instant)
+                    self._weather_snapshot = w_snap
+                    if persist and not self._weather_event_override:
+                        self.settings_store.weather_mode = self._weather_director.mode
+                        self.settings_store.weather_chapter = int(w_snap.chapter_index)
+                        self.settings_store.save()
+                    if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
+                        self._apply_weather_surface_friction(w_snap.asphalt_mu)
+                    self._send_weather()
+                    self._state_dirty = True
+                    if bool(cmd.get("toast", True)):
+                        mode_lbl = f"锁定天时 · {w_snap.label}" if w_snap.locked else f"自动天时 · {w_snap.label}"
+                        self._emit_toast(mode_lbl)
             elif op == "set_weather_chapter":
-                ch_idx = _command_int(cmd.get("chapter", 0))
-                instant = bool(cmd.get("instant", True))
-                if "locked" in cmd:
-                    self._weather_director.set_locked(bool(cmd.get("locked")))
-                w_snap = self._weather_director.set_chapter(ch_idx, instant=instant)
-                if bool(cmd.get("trigger_lightning", False)):
-                    w_snap = self._weather_director.trigger_lightning_now(
-                        azimuth_deg=float(cmd.get("lightning_azimuth", 4.0))
-                    )
-                self._weather_snapshot = w_snap
-                self.settings_store.weather_chapter = int(w_snap.chapter_index)
-                self.settings_store.save()
-                if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
-                    self._apply_weather_surface_friction(w_snap.asphalt_mu)
-                self._send_weather()
-                if bool(cmd.get("toast", False)):
-                    self._emit_toast(f"天时章节：{w_snap.label}")
+                if self._is_career_weather_locked():
+                    self._emit_toast("本场生涯赛事已锁定专属天时")
+                    self._state_dirty = True
+                else:
+                    ch_idx = _command_int(cmd.get("chapter", 0))
+                    instant = bool(cmd.get("instant", True))
+                    persist = bool(cmd.get("persist", True))
+                    if "locked" in cmd:
+                        self._weather_director.set_locked(bool(cmd.get("locked")))
+                    w_snap = self._weather_director.set_chapter(ch_idx, instant=instant)
+                    if bool(cmd.get("trigger_lightning", False)):
+                        w_snap = self._weather_director.trigger_lightning_now(
+                            azimuth_deg=float(cmd.get("lightning_azimuth", 4.0))
+                        )
+                    self._weather_snapshot = w_snap
+                    if persist and not self._weather_event_override:
+                        self.settings_store.weather_chapter = int(w_snap.chapter_index)
+                        self.settings_store.save()
+                    if self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING):
+                        self._apply_weather_surface_friction(w_snap.asphalt_mu)
+                    self._send_weather()
+                    if bool(cmd.get("toast", False)):
+                        self._emit_toast(f"天时章节：{w_snap.label}")
             elif op == "toggle_ai":
                 self._toggle_ai()
             elif op == "toggle_telemetry":
@@ -2115,7 +2197,7 @@ class UE5GameHost:
                 elif self.session.phase in (Phase.COUNTDOWN, Phase.DRIVING, Phase.PAUSED):
                     self._start_telemetry_recording()
                 else:
-                    self._emit_toast("请先发车进入驾驶后再录制实驾遥测")
+                    self._emit_toast("请先发车后再录制遥测")
             elif op == "set_telemetry":
                 want = bool(cmd.get("enabled", False))
                 if want and not self._telemetry_recording:
@@ -2125,21 +2207,21 @@ class UE5GameHost:
                     self._stop_and_export_telemetry(emit_toast=True)
             elif op == "reload_workspace_vehicle":
                 if self.session.phase != Phase.MENU:
-                    self.status_notice = "请先返回车库，再重载工程车"
+                    self.status_notice = "请先返回车库，再同步座驾"
                 else:
                     try:
                         reloaded = WorkspaceVehicle.load(self.workspace_path)
                     except (OSError, ValueError, KeyError, TypeError):
-                        self.status_notice = "工程车读取失败，当前车辆已保留"
+                        self.status_notice = "座驾读取失败，已保留当前车辆"
                     else:
                         if reloaded is None:
-                            self.status_notice = "请先在试验台保存工程车"
+                            self.status_notice = "请先在试验台保存座驾"
                         else:
                             paint_index = saved_paint(self.garage_dir, reloaded.design_id)
                             self.vehicle = reloaded
                             self._switch_menu_world(self.active_map)
                             self.paint_index = paint_index
-                            self.status_notice = f"已重载工程车 · {self._controller_mode_label()}"
+                            self.status_notice = f"已同步座驾 · {self._controller_mode_label()}"
                             self._send_snapshot()
                 self._emit_toast(self.status_notice)
             elif op == "menu":
@@ -2280,8 +2362,14 @@ class UE5GameHost:
                 if which not in ("abs", "tcs", "esc"):
                     raise InvalidCommandValue
                 profile = self.vehicle.driving_profile
-                if profile.chassis.mode == "coord_abs_dyc" and which in ("abs", "esc"):
-                    self._emit_toast("当前已装配协调 ABS-DYC，ABS/ESC 由协调底盘接管")
+                if is_external_chassis_mode(profile.chassis.mode) and which in ("abs", "esc"):
+                    spec = get_chassis_spec(profile.chassis.mode, include_incompatible=True)
+                    toast = (
+                        spec.takeover_toast
+                        if spec is not None and spec.takeover_toast
+                        else "当前已装配外部底盘控制器，ABS/ESC 由外置底盘接管"
+                    )
+                    self._emit_toast(toast)
                     self._send_state()
                     return
                 field = f"{which}_enabled"
@@ -2435,8 +2523,8 @@ class UE5GameHost:
         self._state_dirty = True
 
     def _handle_action_flag(self, action_flag: int, action_seq: int) -> bool:
-        """处理暂停/重开/原地安全复位；若执行了原地复位则返回 True 以便立即返回。"""
-        if action_flag != 0 and action_seq != self.last_action_seq:
+        """处理暂停/重开/原地安全复位；单调序号防乱序回放，若执行了原地复位则返回 True。"""
+        if action_flag != 0 and action_seq > self.last_action_seq:
             self.last_action_seq = action_seq
             if action_flag == 1:
                 if self.session.phase in (Phase.DRIVING, Phase.COUNTDOWN):
@@ -2454,6 +2542,7 @@ class UE5GameHost:
 
     def _apply_control(self, keys_mask: int, action_flag: int, action_seq: int) -> None:
         self.last_ctrl_time = time.perf_counter()
+        self._control_link_timed_out = False
         self.ue_connected = True
 
         if keys_mask & 64:
@@ -2491,6 +2580,7 @@ class UE5GameHost:
         keys_mask: int = 0,
     ) -> None:
         self.last_ctrl_time = time.perf_counter()
+        self._control_link_timed_out = False
         self.ue_connected = True
 
         if keys_mask & 64:
@@ -2573,7 +2663,8 @@ class UE5GameHost:
 
     def _step_driving_ticks(self, dt: float) -> tuple[int, float, tuple[ImpactEvent, ...]]:
         if time.perf_counter() - self.last_ctrl_time >= CONTROL_TIMEOUT_S:
-            if self.driving.takeover.ai_enabled:
+            self._control_link_timed_out = True
+            if self.driving.takeover.ai_enabled or self.driving.takeover.state != "MANUAL":
                 self.driving.cancel("控制连接中断，已退出 AI 驾驶")
                 self._emit_toast(self.driving.takeover.notice)
             self.session.keyboard.clear()

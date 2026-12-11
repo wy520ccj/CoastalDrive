@@ -1094,6 +1094,18 @@ const FDrivingPolicyOption* ACareerBridgeGameMode::FindDrivingPolicyById(const F
     return nullptr;
 }
 
+const FDrivingChassisControllerOption* ACareerBridgeGameMode::FindDrivingChassisById(const FString& ModeId) const
+{
+    for (const FDrivingChassisControllerOption& Opt : DrivingChassisControllers)
+    {
+        if (Opt.Id == ModeId)
+        {
+            return &Opt;
+        }
+    }
+    return nullptr;
+}
+
 void ACareerBridgeGameMode::SendDrivingSystemConfig(const FVehicleDrivingSystemConfig& Cfg)
 {
     const auto Esc = [](const FString& In) -> FString
@@ -1104,7 +1116,8 @@ void ACareerBridgeGameMode::SendDrivingSystemConfig(const FVehicleDrivingSystemC
         return Out;
     };
     const FString Json = FString::Printf(
-        TEXT("{\"op\":\"set_driving_system\",\"driving_system\":{\"preset_name\":\"%s\",\"handling_mode\":\"%s\",\"driver_policy_id\":\"%s\",\"planner_id\":\"%s\",\"tracker_id\":\"%s\",\"assist_mode\":\"%s\",\"shadow_mode_default\":%s,\"chassis\":{\"mode\":\"%s\",\"version\":\"%s\",\"feedback\":\"%s\",\"abs_enabled\":%s,\"tcs_enabled\":%s,\"esc_enabled\":%s}}}"),
+        TEXT("{\"op\":\"set_driving_system\",\"vehicle_id\":\"%s\",\"driving_system\":{\"preset_name\":\"%s\",\"handling_mode\":\"%s\",\"driver_policy_id\":\"%s\",\"planner_id\":\"%s\",\"tracker_id\":\"%s\",\"assist_mode\":\"%s\",\"shadow_mode_default\":%s,\"chassis\":{\"mode\":\"%s\",\"version\":\"%s\",\"feedback\":\"%s\",\"abs_enabled\":%s,\"tcs_enabled\":%s,\"esc_enabled\":%s}}}"),
+        *Esc(ActiveCarId),
         *Esc(Cfg.PresetName),
         *Esc(Cfg.HandlingMode),
         *Esc(Cfg.DriverPolicyId),
@@ -1118,6 +1131,18 @@ void ACareerBridgeGameMode::SendDrivingSystemConfig(const FVehicleDrivingSystemC
         Cfg.bAbsEnabled ? TEXT("true") : TEXT("false"),
         Cfg.bTcsEnabled ? TEXT("true") : TEXT("false"),
         Cfg.bEscEnabled ? TEXT("true") : TEXT("false"));
+    SendJsonCommand(Json);
+}
+
+void ACareerBridgeGameMode::SendDrivingSystemPatch(const FString& PatchJson)
+{
+    FString EscCar = ActiveCarId;
+    EscCar.ReplaceInline(TEXT("\\"), TEXT("\\\\"));
+    EscCar.ReplaceInline(TEXT("\""), TEXT("\\\""));
+    const FString Json = FString::Printf(
+        TEXT("{\"op\":\"patch_driving_system\",\"vehicle_id\":\"%s\",\"patch\":%s}"),
+        *EscCar,
+        *PatchJson);
     SendJsonCommand(Json);
 }
 
@@ -1933,8 +1958,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 26.0;
         SilverTargetS = 36.0;
         CareerStartProgressM = 8.0;
-        EventGoal = TEXT("在樱风初晴的海滨长廊冲过 600 m 终点");
-        EventTip = TEXT("平稳给油提速，沿三车道海滨长廊顺着弯势保持流畅走线。");
+        EventGoal = TEXT("在樱风初晴的滨海长廊冲过 600 m 终点");
+        EventTip = TEXT("平稳给油提速，顺着海滨弯势保持流畅走线。");
     }
     else if (CanonicalId == TEXT("coast-slalom"))
     {
@@ -1944,8 +1969,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 38.0;
         SilverTargetS = 0.0;
         CareerStartProgressM = 8.0;
-        EventGoal = TEXT("在烈日艳阳下连续穿过 5 道海滨绕桩门");
-        EventTip = TEXT("提前看清下一道门左右偏置，入桩前轻收油门控稳车头指向。");
+        EventGoal = TEXT("在烈日艳阳下连续穿过 5 道绕桩门");
+        EventTip = TEXT("提前看清下一道门位置，入桩前轻收油门稳住车头。");
         ActiveEventGates = {
             FVector2D(150.0, -3.4),
             FVector2D(235.0,  3.4),
@@ -1962,8 +1987,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 78.0;
         SilverTargetS = 96.0;
         CareerStartProgressM = 8.0;
-        EventGoal = TEXT("在熔金夕阳 12 车流中完成 2.5 km 高速穿梭");
-        EventTip = TEXT("夕阳低角强光下留意前车刹车灯，利用三车道提前预判变道超车。");
+        EventGoal = TEXT("在落日车流中完成 2.5 km 滨海高速冲刺");
+        EventTip = TEXT("低角夕阳下留意前车刹车灯，利用三车道提前变道超车。");
     }
     else if (CanonicalId == TEXT("touge-climb"))
     {
@@ -1973,8 +1998,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 84.0;
         SilverTargetS = 104.0;
         CareerStartProgressM = 0.0;
-        EventGoal = TEXT("从溪谷起跑，征服 10% 陡坡与双明洞冲上 150 m 云海山脊");
-        EventTip = TEXT("持续上坡保持充沛转速，借助弯道超高稳稳切入明洞出口弯心。");
+        EventGoal = TEXT("从溪谷发车，穿越双明洞直冲云海山脊");
+        EventTip = TEXT("持续上坡保持充沛转速，出明洞后顺势切入弯心。");
     }
     else if (CanonicalId == TEXT("touge-hairpin"))
     {
@@ -1984,8 +2009,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 74.0;
         SilverTargetS = 92.0;
         CareerStartProgressM = 2150.0;
-        EventGoal = TEXT("自云海山脊发车，精准攻克五连发卡弯极限下山段");
-        EventTip = TEXT("下坡重心前移显著，务必在直道末端完成重刹，切勿带重刹硬掰发卡弯。");
+        EventGoal = TEXT("自云海山脊发车，精准攻克五连发卡弯下山段");
+        EventTip = TEXT("下坡务必在直道末端完成重刹，切勿带重刹硬掰入弯。");
     }
     else if (CanonicalId == TEXT("touge-storm-lap"))
     {
@@ -1995,8 +2020,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 175.0;
         SilverTargetS = 205.0;
         CareerStartProgressM = 0.0;
-        EventGoal = TEXT("在电闪雷鸣暴雨湿路（μ 0.74）完成 4.14 km 盘山绝壁整圈");
-        EventTip = TEXT("湿滑山道制动距离拉长约 30%，按 L 确认远近光灯照明，柔和给油防后轮打滑。");
+        EventGoal = TEXT("在暴雨湿滑山道完成 4.14 km 盘山绝壁整圈");
+        EventTip = TEXT("雨夜山道制动距离变长，提前减速并柔和给油出弯。");
     }
     else if (CanonicalId == TEXT("metro-rush"))
     {
@@ -2006,8 +2031,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 88.0;
         SilverTargetS = 108.0;
         CareerStartProgressM = 1350.0;
-        EventGoal = TEXT("穿梭 12 车流征服双层螺旋立体立交与港湾斜拉大桥");
-        EventTip = TEXT("高架螺旋匝道带有超高坡度，切忌盲目贴护栏外线，留意汇流慢车。");
+        EventGoal = TEXT("穿梭车流征服双层螺旋立交与港湾跨海大桥");
+        EventTip = TEXT("螺旋匝道切忌贴死外侧护栏，留意前方汇流慢车。");
     }
     else if (CanonicalId == TEXT("metro-night-rain"))
     {
@@ -2017,8 +2042,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 195.0;
         SilverTargetS = 235.0;
         CareerStartProgressM = 0.0;
-        EventGoal = TEXT("在璀璨夜幕下完成 5.9 km 商业街 + 隧道 + 立体立交 + 跨海桥整圈");
-        EventTip = TEXT("进出隧道与高架立交时善用三车道视野，保持高速节拍一气呵成。");
+        EventGoal = TEXT("在璀璨夜幕下征服 5.9 km 繁华都会整圈");
+        EventTip = TEXT("进出隧道与高架立交善用三车道视野，保持高速节奏。");
     }
     else if (CanonicalId == TEXT("trilogy-final-cup"))
     {
@@ -2028,8 +2053,8 @@ void ACareerBridgeGameMode::ApplyDefaultEventSpec(const FString& EventId)
         GoldTargetS = 202.0;
         SilverTargetS = 240.0;
         CareerStartProgressM = 0.0;
-        EventGoal = TEXT("在四季天时流转与 18 车繁忙车流中夺取都会终极杯冠军");
-        EventTip = TEXT("高密度车流叠加实时天时变幻，遇降雨及时微调刹车点，稳中求快冲线。");
+        EventGoal = TEXT("迎战高峰车流与风云变幻，夺取三境巅峰杯");
+        EventTip = TEXT("密集车流叠加实时天气变化，遇雨提前刹车稳中求快。");
     }
     else if (CanonicalId == TEXT("parking"))
     {
@@ -2806,11 +2831,38 @@ void ACareerBridgeGameMode::SendJsonCommand(const FString& JsonBody)
     {
         return;
     }
+    if (ClientInstanceId.IsEmpty())
+    {
+        ClientInstanceId = FString::Printf(TEXT("%u-%llu"),
+            FPlatformProcess::GetCurrentProcessId(),
+            static_cast<unsigned long long>(FPlatformTime::Cycles64()));
+    }
+    FString WireBody = JsonBody;
+    if (WireBody.StartsWith(TEXT("{")) && !WireBody.Contains(TEXT("\"client_id\"")))
+    {
+        WireBody = FString::Printf(TEXT("{\"client_id\":\"%s\",%s"), *ClientInstanceId, *WireBody.Mid(1));
+    }
     ++CmdSeq;
-    const FString Msg = FString::Printf(TEXT("CMD %d %s\n"), CmdSeq, *JsonBody);
+    const FString Msg = FString::Printf(TEXT("CMD %d %s\n"), CmdSeq, *WireBody);
     FTCHARToUTF8 Utf8(*Msg);
     int32 Sent = 0;
     UdpSocket->SendTo(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length(), Sent, *PythonAddr);
+    const bool bSkipRetry = JsonBody.Contains(TEXT("\"op\":\"quit\""))
+        || JsonBody.Contains(TEXT("\"op\":\"sync_state\""))
+        || JsonBody.Contains(TEXT("\"op\":\"ui_cue\""));
+    if (!bSkipRetry)
+    {
+        if (PendingCommands.Num() >= 32)
+        {
+            PendingCommands.RemoveAt(0);
+        }
+        FPendingCommand Item;
+        Item.Seq = CmdSeq;
+        Item.Packet = Msg;
+        Item.NextRetrySec = FPlatformTime::Seconds() + 0.08;
+        Item.RetriesLeft = 3;
+        PendingCommands.Add(MoveTemp(Item));
+    }
 }
 
 void ACareerBridgeGameMode::RequestQuitGame()
@@ -2827,7 +2879,8 @@ void ACareerBridgeGameMode::SendControlPacket(int32 KeysMask, int32 ActionFlag)
     }
     const double NowSec = FPlatformTime::Seconds();
     const double HeartbeatInterval = (RacePhaseCode == 1 || RacePhaseCode == 2) ? (1.0 / 60.0) : (1.0 / 15.0);
-    const bool bChanged = (KeysMask != LastSentKeysMask) || (ActionFlag != 0) || bLastSentAnalog;
+    const bool bActionBurst = (ActionFlag == 0) && (PendingActionBurstLeft > 0) && ((NowSec - LastSentCtrlTimeSec) >= 0.015);
+    const bool bChanged = (KeysMask != LastSentKeysMask) || (ActionFlag != 0) || bLastSentAnalog || bActionBurst;
     if (!bChanged && (NowSec - LastSentCtrlTimeSec) < HeartbeatInterval)
     {
         return;
@@ -2835,12 +2888,25 @@ void ACareerBridgeGameMode::SendControlPacket(int32 KeysMask, int32 ActionFlag)
     LastSentKeysMask = KeysMask;
     bLastSentAnalog = false;
     LastSentCtrlTimeSec = NowSec;
+    int32 OutActionFlag = ActionFlag;
+    int32 OutActionSeq = ActionSeq;
     if (ActionFlag != 0)
     {
         ++ActionSeq;
+        PendingActionFlag = ActionFlag;
+        PendingActionSeq = ActionSeq;
+        PendingActionBurstLeft = 2;
+        OutActionFlag = PendingActionFlag;
+        OutActionSeq = PendingActionSeq;
+    }
+    else if (PendingActionBurstLeft > 0)
+    {
+        OutActionFlag = PendingActionFlag;
+        OutActionSeq = PendingActionSeq;
+        --PendingActionBurstLeft;
     }
     ANSICHAR Msg[64];
-    const int32 Length = FCStringAnsi::Snprintf(Msg, UE_ARRAY_COUNT(Msg), "CTRL %d %d %d\n", KeysMask, ActionFlag, ActionSeq);
+    const int32 Length = FCStringAnsi::Snprintf(Msg, UE_ARRAY_COUNT(Msg), "CTRL %d %d %d\n", KeysMask, OutActionFlag, OutActionSeq);
     int32 Sent = 0;
     UdpSocket->SendTo(reinterpret_cast<const uint8*>(Msg), Length, Sent, *PythonAddr);
 }
@@ -2856,9 +2922,11 @@ void ACareerBridgeGameMode::SendAnalogControlPacket(double Throttle, double Brak
     const double ClampedSteer = FMath::Clamp(Steer, -1.0, 1.0);
     const double NowSec = FPlatformTime::Seconds();
     const double HeartbeatInterval = (RacePhaseCode == 1 || RacePhaseCode == 2) ? (1.0 / 60.0) : (1.0 / 15.0);
+    const bool bActionBurst = (ActionFlag == 0) && (PendingActionBurstLeft > 0) && ((NowSec - LastSentCtrlTimeSec) >= 0.015);
     const bool bChanged = !bLastSentAnalog
         || (KeysMask != LastSentKeysMask)
         || (ActionFlag != 0)
+        || bActionBurst
         || (FMath::Abs(ClampedThrottle - LastSentAnalogThrottle) > 0.002)
         || (FMath::Abs(ClampedBrake - LastSentAnalogBrake) > 0.002)
         || (FMath::Abs(ClampedSteer - LastSentAnalogSteer) > 0.002);
@@ -2872,15 +2940,28 @@ void ACareerBridgeGameMode::SendAnalogControlPacket(double Throttle, double Brak
     LastSentAnalogBrake = ClampedBrake;
     LastSentAnalogSteer = ClampedSteer;
     LastSentCtrlTimeSec = NowSec;
+    int32 OutActionFlag = ActionFlag;
+    int32 OutActionSeq = ActionSeq;
     if (ActionFlag != 0)
     {
         ++ActionSeq;
+        PendingActionFlag = ActionFlag;
+        PendingActionSeq = ActionSeq;
+        PendingActionBurstLeft = 2;
+        OutActionFlag = PendingActionFlag;
+        OutActionSeq = PendingActionSeq;
+    }
+    else if (PendingActionBurstLeft > 0)
+    {
+        OutActionFlag = PendingActionFlag;
+        OutActionSeq = PendingActionSeq;
+        --PendingActionBurstLeft;
     }
     ANSICHAR Msg[96];
     const int32 Length = FCStringAnsi::Snprintf(
         Msg, UE_ARRAY_COUNT(Msg),
         "CTRLA %.4f %.4f %.4f %d %d %d\n",
-        ClampedThrottle, ClampedBrake, ClampedSteer, ActionFlag, ActionSeq, KeysMask);
+        ClampedThrottle, ClampedBrake, ClampedSteer, OutActionFlag, OutActionSeq, KeysMask);
     int32 Sent = 0;
     UdpSocket->SendTo(reinterpret_cast<const uint8*>(Msg), Length, Sent, *PythonAddr);
 }
@@ -2915,20 +2996,42 @@ void ACareerBridgeGameMode::HandleWindowCommand(const FString& Cmd)
     }
 }
 
-void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
+bool ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
 {
     if (JsonText == LastStateJson)
     {
-        return;
+        return false;
     }
-    LastStateJson = JsonText;
 
     TSharedPtr<FJsonObject> Root;
     const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonText);
     if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
     {
-        return;
+        return false;
     }
+
+    int64 IncomingStateRev = 0;
+    if (Root->TryGetNumberField(TEXT("state_rev"), IncomingStateRev) && IncomingStateRev > 0)
+    {
+        if (IncomingStateRev <= AppliedStateRevision)
+        {
+            return false;
+        }
+        AppliedStateRevision = IncomingStateRev;
+        if (StatePartRevision <= AppliedStateRevision)
+        {
+            StateParts.Reset();
+            StatePartReceivedFlags.Reset();
+            StatePartsReceived = 0;
+            StatePartsRetryCount = 0;
+            bAwaitingStateSync = false;
+        }
+    }
+    else
+    {
+        bAwaitingStateSync = false;
+    }
+    LastStateJson = JsonText;
 
     Root->TryGetStringField(TEXT("run_mode"), RunMode);
     Root->TryGetStringField(TEXT("notice"), StatusNotice);
@@ -3038,6 +3141,49 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
         ReadNamedList(TEXT("assist_modes"), DrivingAssistModes);
         ReadNamedList(TEXT("chassis_modes"), DrivingChassisModes);
         ReadNamedList(TEXT("presets"), DrivingPresets);
+        DrivingChassisControllers.Reset();
+        if (const TArray<TSharedPtr<FJsonValue>>* CtrlArr = nullptr;
+            C.TryGetArrayField(TEXT("chassis_controllers"), CtrlArr) && CtrlArr)
+        {
+            for (const TSharedPtr<FJsonValue>& V : *CtrlArr)
+            {
+                const TSharedPtr<FJsonObject>* Obj = nullptr;
+                if (!V.IsValid() || !V->TryGetObject(Obj) || !Obj || !Obj->IsValid()) continue;
+                FDrivingChassisControllerOption Opt;
+                (*Obj)->TryGetStringField(TEXT("id"), Opt.Id);
+                (*Obj)->TryGetStringField(TEXT("display_name"), Opt.DisplayName);
+                (*Obj)->TryGetStringField(TEXT("short_name"), Opt.ShortName);
+                (*Obj)->TryGetStringField(TEXT("subtitle"), Opt.Subtitle);
+                (*Obj)->TryGetStringField(TEXT("hud_tag"), Opt.HudTag);
+                (*Obj)->TryGetStringField(TEXT("takeover_tag"), Opt.TakeoverTag);
+                (*Obj)->TryGetBoolField(TEXT("external_takeover"), Opt.bExternalTakeover);
+                (*Obj)->TryGetStringField(TEXT("default_version"), Opt.DefaultVersion);
+                (*Obj)->TryGetStringField(TEXT("default_feedback"), Opt.DefaultFeedback);
+                (*Obj)->TryGetStringField(TEXT("source"), Opt.Source);
+                (*Obj)->TryGetBoolField(TEXT("compatible"), Opt.bCompatible);
+                (*Obj)->TryGetStringField(TEXT("incompatible_reason"), Opt.IncompatibleReason);
+                (*Obj)->TryGetStringField(TEXT("eval_summary"), Opt.EvalSummary);
+                const auto ReadSubList = [&Obj](const TCHAR* SubKey, TArray<FDrivingNamedOption>& OutList)
+                {
+                    if (const TArray<TSharedPtr<FJsonValue>>* SubArr = nullptr;
+                        (*Obj)->TryGetArrayField(SubKey, SubArr) && SubArr)
+                    {
+                        for (const TSharedPtr<FJsonValue>& SV : *SubArr)
+                        {
+                            const TSharedPtr<FJsonObject>* SObj = nullptr;
+                            if (!SV.IsValid() || !SV->TryGetObject(SObj) || !SObj || !SObj->IsValid()) continue;
+                            FDrivingNamedOption Item;
+                            (*SObj)->TryGetStringField(TEXT("id"), Item.Id);
+                            (*SObj)->TryGetStringField(TEXT("display_name"), Item.DisplayName);
+                            OutList.Add(MoveTemp(Item));
+                        }
+                    }
+                };
+                ReadSubList(TEXT("versions"), Opt.Versions);
+                ReadSubList(TEXT("feedbacks"), Opt.Feedbacks);
+                DrivingChassisControllers.Add(MoveTemp(Opt));
+            }
+        }
         ++DrivingCatalogRevision;
     }
     Root->TryGetStringField(TEXT("active_map_id"), ActiveMapId);
@@ -3421,6 +3567,7 @@ void ACareerBridgeGameMode::ParseStateJson(const FString& JsonText)
             bLaunchingRun = false;
         }
     }
+    return true;
 }
 
 void ACareerBridgeGameMode::ReadStatePart(const ANSICHAR* Packet, int32 Length)
@@ -3439,24 +3586,36 @@ void ACareerBridgeGameMode::ReadStatePart(const ANSICHAR* Packet, int32 Length)
     int32 Count = 0;
     if (Fields.Num() != 4 || !LexTryParseString(Revision, *Fields[1])
         || !LexTryParseString(Index, *Fields[2]) || !LexTryParseString(Count, *Fields[3])
-        || Revision < StatePartRevision || Count < 2 || Count > 256 || Index < 0 || Index >= Count)
+        || Revision <= AppliedStateRevision || Revision < StatePartRevision
+        || Count < 2 || Count > 256 || Index < 0 || Index >= Count)
     {
         return;
     }
-    if (Revision > StatePartRevision)
+    const int32 PayloadLen = int32(Packet + Length - Delimiter - 2);
+    if (PayloadLen <= 0)
     {
+        return;
+    }
+    if (Revision > StatePartRevision || StateParts.IsEmpty())
+    {
+        const bool bNewerRevision = (Revision > StatePartRevision);
         StatePartRevision = Revision;
         StateParts.Reset();
         StateParts.SetNum(Count);
+        StatePartReceivedFlags.Init(false, Count);
         StatePartsReceived = 0;
+        if (bNewerRevision)
+        {
+            StatePartsRetryCount = 0;
+        }
         StatePartsDeadline = FPlatformTime::Seconds() + 0.5;
     }
-    if (StateParts.Num() != Count || !StateParts[Index].IsEmpty())
+    if (StateParts.Num() != Count || StatePartReceivedFlags.Num() != Count || StatePartReceivedFlags[Index])
     {
         return;
     }
-    StateParts[Index].Append(reinterpret_cast<const uint8*>(Delimiter + 1),
-        int32(Packet + Length - Delimiter - 2));
+    StatePartReceivedFlags[Index] = true;
+    StateParts[Index].Append(reinterpret_cast<const uint8*>(Delimiter + 1), PayloadLen);
     if (++StatePartsReceived == Count)
     {
         TArray<uint8> Json;
@@ -3466,6 +3625,9 @@ void ACareerBridgeGameMode::ReadStatePart(const ANSICHAR* Packet, int32 Length)
         }
         Json.Add(0);
         StateParts.Reset();
+        StatePartReceivedFlags.Reset();
+        StatePartsReceived = 0;
+        StatePartsRetryCount = 0;
         ParseStateJson(FString(UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Json.GetData()))));
     }
 }
@@ -3476,10 +3638,55 @@ bool ACareerBridgeGameMode::PollHostPackets()
     {
         return false;
     }
-    if (!StateParts.IsEmpty() && FPlatformTime::Seconds() >= StatePartsDeadline)
+    const double NowSec = FPlatformTime::Seconds();
+    if (PythonAddr.IsValid() && !PendingCommands.IsEmpty())
+    {
+        // 严格正序重传，确保较早发出的配置/操作命令先于较新命令到达宿主
+        for (FPendingCommand& Item : PendingCommands)
+        {
+            if (NowSec >= Item.NextRetrySec && Item.RetriesLeft > 0)
+            {
+                FTCHARToUTF8 Utf8(*Item.Packet);
+                int32 Sent = 0;
+                UdpSocket->SendTo(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length(), Sent, *PythonAddr);
+                --Item.RetriesLeft;
+                Item.NextRetrySec = NowSec + 0.08;
+            }
+        }
+        PendingCommands.RemoveAll([NowSec](const FPendingCommand& Item)
+        {
+            return Item.RetriesLeft <= 0 && NowSec >= Item.NextRetrySec;
+        });
+    }
+    if (!StateParts.IsEmpty() && NowSec >= StatePartsDeadline)
     {
         StateParts.Reset();
-        SendSimpleCommand(TEXT("sync_state"));
+        StatePartReceivedFlags.Reset();
+        StatePartsReceived = 0;
+        if (StatePartsRetryCount < 3)
+        {
+            ++StatePartsRetryCount;
+            bAwaitingStateSync = true;
+            StateSyncRetryDeadline = NowSec + 0.5;
+            SendSimpleCommand(TEXT("sync_state"));
+        }
+        else
+        {
+            bAwaitingStateSync = false;
+        }
+    }
+    else if (bAwaitingStateSync && StateParts.IsEmpty() && NowSec >= StateSyncRetryDeadline)
+    {
+        if (StatePartsRetryCount < 3)
+        {
+            ++StatePartsRetryCount;
+            StateSyncRetryDeadline = NowSec + 0.5;
+            SendSimpleCommand(TEXT("sync_state"));
+        }
+        else
+        {
+            bAwaitingStateSync = false;
+        }
     }
     bool bGotAny = false;
     int32 BytesRead = 0;
@@ -3512,20 +3719,49 @@ bool ACareerBridgeGameMode::PollHostPackets()
             const FString Line = FString(UTF8_TO_TCHAR(Packet)).TrimStartAndEnd();
             if (Line.StartsWith(TEXT("HELLO ")))
             {
-                const int32 Port = FCString::Atoi(*Line + 6);
+                TArray<FString> HelloFields;
+                Line.ParseIntoArrayWS(HelloFields);
+                const int32 Port = HelloFields.Num() >= 2 ? FCString::Atoi(*HelloFields[1]) : 0;
+                const FString NewHostId = HelloFields.Num() >= 3 ? HelloFields[2] : FString();
                 if (Port > 0 && PythonAddr.IsValid())
                 {
+                    if (!NewHostId.IsEmpty() && NewHostId != HostInstanceId)
+                    {
+                        HostInstanceId = NewHostId;
+                        AppliedStateRevision = 0;
+                        StatePartRevision = 0;
+                        StateParts.Reset();
+                        StatePartReceivedFlags.Reset();
+                        StatePartsReceived = 0;
+                        StatePartsRetryCount = 0;
+                        bAwaitingStateSync = false;
+                        LastStateJson.Empty();
+                        PendingCommands.Reset();
+                        CmdSeq = 0;
+                        ActionSeq = 0;
+                        PendingActionBurstLeft = 0;
+                    }
                     PythonAddr->SetPort(Port);
                     bBridgeConnected = true;
                     LastSnapshotTime = FPlatformTime::Seconds();
                     SendSimpleCommand(TEXT("sync_state"));
                 }
             }
+            else if (Line.StartsWith(TEXT("CMDACK ")))
+            {
+                TArray<FString> AckFields;
+                Line.ParseIntoArrayWS(AckFields);
+                const int32 AckSeq = AckFields.Num() >= 2 ? FCString::Atoi(*AckFields[1]) : 0;
+                const FString AckHostId = AckFields.Num() >= 3 ? AckFields[2] : FString();
+                if (AckSeq > 0 && (AckHostId.IsEmpty() || HostInstanceId.IsEmpty() || AckHostId == HostInstanceId))
+                {
+                    PendingCommands.RemoveAll([AckSeq](const FPendingCommand& Item) { return Item.Seq == AckSeq; });
+                }
+            }
             else if (Line.StartsWith(TEXT("STATE ")))
             {
                 bBridgeConnected = true;
                 LastSnapshotTime = FPlatformTime::Seconds();
-                StateParts.Reset();
                 ParseStateJson(Line.Mid(6));
             }
             else if (Line.StartsWith(TEXT("DRVSYS ")))
@@ -8557,8 +8793,14 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         }
         if (!bTextFocused)
         {
-            if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right)) KeysMask |= 64;
-            if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) KeysMask |= 128;
+            if (PC->WasInputKeyJustPressed(EKeys::N) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Right))
+            {
+                SendSimpleCommand(TEXT("cycle_radio"));
+            }
+            if (PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left))
+            {
+                SendSimpleCommand(TEXT("toggle_mute"));
+            }
             if (PC->WasInputKeyJustPressed(EKeys::B) || PC->WasInputKeyJustPressed(EKeys::RightBracket))
             {
                 SendJsonCommand(TEXT("{\"op\":\"next_track\",\"step\":1}"));
@@ -8588,7 +8830,7 @@ void ACareerBridgeGameMode::Tick(float DeltaSeconds)
         {
             bAppliedRequestedWeather = true;
             SendJsonCommand(FString::Printf(
-                TEXT("{\"op\":\"set_weather_chapter\",\"chapter\":%d,\"instant\":true,\"locked\":true,\"trigger_lightning\":%s}"),
+                TEXT("{\"op\":\"set_weather_chapter\",\"chapter\":%d,\"instant\":true,\"locked\":true,\"persist\":false,\"trigger_lightning\":%s}"),
                 RequestedWeatherChapter,
                 bRequestedWeatherLightning ? TEXT("true") : TEXT("false")));
         }

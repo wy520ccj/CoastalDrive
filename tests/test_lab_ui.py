@@ -60,26 +60,23 @@ def test_widget_press_release_reads_last_native_value_before_queued_adjust(workb
 
 def test_switch_requests_exit_and_cleanup_releases_world_once():
     calls = []
-    fake = SimpleNamespace(next_workspace=None, on_back=None, userExit=lambda: calls.append("exit"))
-    VehicleLab.back_to_game(fake)
-    assert fake.next_workspace == "game" and calls == ["exit"]
-    fake = SimpleNamespace(_closed=False, owns_window=True,
+    fake = SimpleNamespace(userExit=lambda: calls.append("exit"))
+    VehicleLab.exit_lab(fake)
+    assert calls == ["exit"]
+    fake = SimpleNamespace(_closed=False,
         engine=SimpleNamespace(taskMgr=SimpleNamespace(remove=lambda _: None),
                                destroy=lambda: calls.append("window-close")),
         ignoreAll=lambda: None, design_loop=SimpleNamespace(close=lambda: None),
-        road_retest=SimpleNamespace(close=lambda: calls.append("retest-stop")),
-        workshop=SimpleNamespace(close=lambda: calls.append("workshop-stop")),
+        driving_studio=SimpleNamespace(close=lambda: calls.append("studio-stop")),
         schemes=SimpleNamespace(hide=lambda: calls.append("schemes-stop")),
         run_state=SimpleNamespace(close=lambda: calls.append("world-close")),
         scene=SimpleNamespace(close=lambda: calls.append("scene-close")),
         root=SimpleNamespace(destroy=lambda: None))
     VehicleLab.close_game(fake)
     VehicleLab.close_game(fake)
-    assert calls.count("workshop-stop") == 1
-    assert calls.index("workshop-stop") < calls.index("world-close")
+    assert calls.count("studio-stop") == 1 and calls.index("studio-stop") < calls.index("world-close")
     assert calls.count("schemes-stop") == 1 and calls.index("schemes-stop") < calls.index("world-close")
     assert calls.count("world-close") == 1
-    assert calls.count("retest-stop") == 1 and calls.index("retest-stop") < calls.index("world-close")
     assert calls.index("world-close") < calls.index("window-close")
 
 
@@ -180,13 +177,23 @@ def test_engineering_configuration_status_changes_with_vehicle(workbench):
     assert app.engineered_config is config
     app.vehicle_menu.set(3)
     assert app.engineered_config is None and app.parameter_metadata is None
-    assert app.configuration_note.getText() == "车型默认 · 无独立轮心"
+    assert app.configuration_note.getText() == "车型默认 · 独立轮心"
     assert "已解除" in app.notice.getText()
 
 
 @pytest.mark.parametrize("maneuver", ("ride_bump", "ride_braking"))
-def test_missing_wheel_model_blocks_start_and_preserves_previous_result(workbench, maneuver):
+def test_ride_maneuvers_work_on_fast_cpp_and_block_on_reference_without_wheel_model(workbench, maneuver):
     app = workbench
+    # 默认 C++20 后端对全部车型原生启用独立轮心，不再锁死凸起试验
+    app.set_options(LabOptions(maneuver=maneuver, speed_kph=18, duration=.05, onset=.025))
+    assert app.start_button.guiItem.getActive()
+    app.start_experiment()
+    assert app.run_state is not None and app.run_state.backend == "fast_cpp"
+    app.run_state.step()
+    app.run_state.close()
+    app.run_state = None
+
+    # 切到参照后端且无独立轮心时仍应拦截并保留既有结果
     app.set_options(LabOptions(speed_kph=10, duration=1/120))
     app.start_experiment()
     app.toggle_pause()
@@ -197,16 +204,21 @@ def test_missing_wheel_model_blocks_start_and_preserves_previous_result(workbenc
     run = app.run_state
     value = app.metric.getText()
     assert app.candidate_value.getText() != "—"
-    app.set_options(LabOptions(maneuver=maneuver, speed_kph=18, duration=.1, onset=.025))
-    assert not app.start_button.guiItem.getActive()
-    app.start_experiment()
-    assert app.run_state is run and not run.closed
-    assert app.baseline is baseline
-    assert app.metric.getText() == app.candidate_value.getText() == value
-    assert "记录 → 导入工程模型" in app.notice.getText()
+    app.solver_backend = "reference"
+    try:
+        app.set_options(LabOptions(maneuver=maneuver, speed_kph=18, duration=.1, onset=.025))
+        assert not app.start_button.guiItem.getActive()
+        app.start_experiment()
+        assert app.run_state is run and not run.closed
+        assert app.baseline is baseline
+        assert app.metric.getText() == app.candidate_value.getText() == value
+        assert "记录 → 导入车辆模型" in app.notice.getText()
+    finally:
+        delattr(app, "solver_backend")
+        app.refresh_configuration_note()
     app.clear_baseline()
     assert app.baseline_value.getText() == "—"
-    assert "已清除基线" in app.notice.getText()
+    assert "已清除对照 A" in app.notice.getText()
 
 
 def test_focusing_entry_highlights_it_and_blur_restores_color(workbench):
@@ -401,8 +413,9 @@ def test_long_parameter_help_is_scrollable_and_preview_camera_works(workbench):
 @pytest.mark.parametrize("mode,extra", (
     ("braking", set()), ("split_braking", {"right_mu"}),
     ("step_steer", {"steer", "onset"}), ("circle", {"steer", "onset"}),
-    ("sine_steer", {"steer", "onset"}), ("constant_radius", {"radius"}),
+    ("sine_steer", {"steer", "onset", "sine_freq"}), ("constant_radius", {"radius"}),
     ("double_lane_change", set()),
+    ("steady_cornering_braking", {"radius", "brake_demand"}),
     ("manual", {"steer", "manual.throttle", "manual.brake", "manual.gear", "manual.clutch"}),
     ("ride_bump", {"bump_height", "bump_length", "bump_distance"}),
     ("ride_braking", {"bump_height", "bump_length", "bump_distance", "onset"}),
@@ -516,24 +529,34 @@ def test_ab_only_subtracts_matching_maneuver_and_distance_definition(workbench):
 
 
 def test_coordinated_abs_dyc_control_updates_main_indicator_and_ab_labels(workbench):
+    from direct.gui import DirectGuiGlobals as DGG
+
     app = workbench
-    app.set_options(LabOptions(controller_mode="coord_abs_dyc", abs_enabled=False, esc_enabled=False))
+    assert app.controller_version_menu["state"] == DGG.DISABLED
+    app.set_options(LabOptions(controller_mode="coord_abs_dyc", controller_version="v3.0",
+                               abs_enabled=False, esc_enabled=False))
     assert app.abs_menu["text"] == "ABS 由协调控制"
+    assert app.controller_version_menu["state"] == DGG.NORMAL
+    assert app.read_options().controller_version == "v3.0"
     assert app.advanced_button["text"] == "高级/DYC ›"
     summary_a = {"stopping_distance_m": 38.3, "distance_m": 38.3, "simulation_seconds": 6.5,
                  "compute_seconds": 3.5, "options": {"maneuver": "cornering_braking",
                  "controller_mode": "native", "abs_enabled": True, "esc_enabled": True}}
     summary_b = {**summary_a, "stopping_distance_m": 32.7, "options": {
                  "maneuver": "cornering_braking", "controller_mode": "coord_abs_dyc",
-                 "abs_enabled": False, "esc_enabled": False}}
+                 "controller_version": "v4.0", "abs_enabled": False, "esc_enabled": False}}
     baseline = app.baseline
     app.baseline = SimpleNamespace(metadata={"summary": summary_a})
     app.present_summary(summary_b)
     assert app.baseline_label.getText() == "A · ABS+ESC"
     assert app.candidate_label.getText() == "B · ABS–DYC"
     assert "\n" not in app.timing.getText()
+    summary_v3 = {**summary_b, "options": {**summary_b["options"], "controller_version": "v3.0"}}
+    app.present_summary(summary_v3)
+    assert app.candidate_label.getText() == "B · ABS–DYC v3"
     app.baseline = baseline
     app.set_options(LabOptions())
+    assert app.controller_version_menu["state"] == DGG.DISABLED
     assert app.advanced_button["text"] == "高级参数 ›"
 
 
@@ -807,58 +830,68 @@ def test_lab_plot_dual_channel_titles_readout_and_nan_safety(workbench):
     app.set_plot_group("制动响应")
 
 
-def test_lab_workspace_preserves_tire_model_and_play_speed_and_design_loop_drive(workbench, tmp_path, monkeypatch):
-    app = workbench
-    app.set_options(LabOptions(maneuver="braking", speed_kph=20, duration=0.05, tire_model="isotropic_circle"))
-    app.set_play_speed("2×")
-    ws = app.capture_workspace()
-    app.set_options(LabOptions(tire_model=None))
-    app.set_play_speed("1×")
-    ws.restore(app)
-    assert app.tire_model_menu.selectedIndex == 2
-    assert app.play_speed == 2.0 and app.play_speed_button["text"] == "2×"
+def test_sync_ue5_vehicle_live_reloads_chassis_and_design_loop_saves_cleanly(workbench, tmp_path):
+    from vehicle_designs import vehicle_design
+    from vehicle_workspace import WorkspaceVehicle
 
+    app = workbench
     # 无试验状态下切车应同步刷新车型提示
     app.record = None
     app.run_state = None
     app.vehicle_menu.set(4)
     assert "GR86" in app.model_note.getText()
 
-    # DesignLoopPanel.drive() 在离屏模式下不应触发 AttributeError: offscreen
-    app.set_options(LabOptions(maneuver="braking", speed_kph=20, duration=0.05))
+    # 写入带有协调 ABS-DYC v3.0 + EKF 反馈的 UE5 座驾并从试验台热同步
+    ws_path = tmp_path / "ws-vehicle.json"
+    gr86 = vehicle_design("gr86-2022-premium-6mt")
+    saved = WorkspaceVehicle(
+        gr86.id, gr86.config,
+        controller_profile={"mode": "coord_abs_dyc", "version": "v3.0", "feedback": "sensor_ekf"},
+    )
+    saved.save(ws_path)
+    app.workspace_path = ws_path
+    app.sync_ue5_vehicle()
+    opts = app.read_options()
+    assert opts.vehicle_id == gr86.id
+    assert opts.controller_mode == "coord_abs_dyc"
+    assert opts.controller_version == "v3.0"
+    assert opts.feedback_source == "sensor_ekf"
+
+    # F1 参数说明覆盖新增的 controller_version 与 brake_demand
+    app.parameter_help.show("controller_version")
+    assert "v3.0" in app.parameter_help.details.getText()
+    app.parameter_help.show("brake_demand")
+    assert "制动需求比例" in app.parameter_help.title.getText()
+    app.parameter_help.hide()
+
+    # 11 款车型中的默认游戏车 Subaru BRZ (angular_damping=0.2) 在默认 C++20 后端下可直接运行制动与凸起试验
+    for maneuver in ("braking", "ride_bump"):
+        app.set_options(LabOptions(vehicle_id="game-tuned", maneuver=maneuver, speed_kph=30, duration=0.05))
+        app.start_experiment()
+        assert app.run_state is not None and app.run_state.backend == "fast_cpp"
+        app.run_state.step()
+        app.run_state.close()
+        app.run_state = None
+
+    # DesignLoopPanel.drive() 离屏模式下直接保存工程车与底盘控制而不触发退窗
+    app.set_options(LabOptions(
+        maneuver="braking", speed_kph=20, duration=0.05,
+        controller_mode="coord_abs_dyc", controller_version="v3.0", feedback_source="observer",
+    ))
     app.start_experiment()
     while not app.run_state.done:
         app.run_state.step()
-    app.workspace_path = tmp_path / "ws-vehicle.json"
-    monkeypatch.setattr(app, "userExit", lambda: None)
     app.design_loop.show()
+    assert "ABS–DYC v3.0" in app.design_loop.info.getText()
     app.design_loop.drive()
-    assert app.next_drive is True and app.workspace_vehicle is not None
-    assert app.driving_car_button["state"] == "normal"
+    reloaded = WorkspaceVehicle.load(ws_path)
+    assert reloaded is not None
+    assert reloaded.controller_profile == {"mode": "coord_abs_dyc", "version": "v3.0", "feedback": "observer"}
     app.design_loop.hide()
     app.run_state.close()
     app.run_state = None
     app.record = None
-    app.set_play_speed("1×")
     app.set_options(LabOptions())
-
-
-def test_workshop_mouse_focus_entry_responds_to_keyboard_keys(workbench):
-    app = workbench
-    panel = app.workshop
-    panel.show()
-    panel.action("challenge-tab", 2)
-    entry = panel.editor.challenge_entries["brake_share"]
-    before = float(entry.get())
-    # 模拟鼠标点击聚焦：仅设置 PGEntry 实际焦点，不改 DirectEntry["focus"]
-    entry.guiItem.setFocus(True)
-    assert entry["focus"] == 0 and entry.guiItem.getFocus()
-    panel.key("arrow_up")
-    assert float(entry.get()) > before
-    panel.key("escape")
-    assert not entry.guiItem.getFocus()
-    assert not panel.root.isHidden()
-    panel.hide()
 
 
 def test_tall_option_menu_opens_beside_trigger_and_does_not_close_on_opening_release(workbench):
@@ -951,4 +984,29 @@ def test_post_experiment_idle_and_same_size_window_event_avoid_spurious_redraws(
     app.run_state.close()
     app.run_state = None
     app.record = None
+    app.set_options(LabOptions())
+
+
+def test_braking_defaults_to_stop_cap_and_allows_blank_duration(workbench):
+    app = workbench
+    for mode in ("braking", "split_braking", "cornering_braking", "step_steer_braking", "mu_jump_cornering_braking"):
+        opts = app.default_options(mode)
+        assert opts.duration == 30.0
+    app.maneuver_menu.set("定圆弯道制动")
+    assert app.field_labels["duration"].getText() == "停稳上限 s"
+    assert float(app.entries["duration"].get()) == 30.0
+    # 制动工况停稳上限留空表示不设短时长，自动持续到车速归零（60 s 防超时保护）
+    app.entries["duration"].enterText("")
+    assert app.read_options().duration == 60.0
+    # 点击参数标签也能聚焦到对应可用输入框，禁用项标签不夺取焦点
+    app.advanced_panel.show()
+    app.blur_entries()
+    app.click_label("radius")
+    assert app.entries["radius"].guiItem.getFocus()
+    app.click_label("steer")
+    assert not app.entries["steer"].guiItem.getFocus()
+    app.advanced_panel.hide()
+    # 非制动工况恢复常规“时长 s”标签
+    app.maneuver_menu.set("阶跃转向")
+    assert app.field_labels["duration"].getText() == "时长 s"
     app.set_options(LabOptions())

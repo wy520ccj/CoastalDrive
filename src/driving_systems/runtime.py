@@ -16,10 +16,11 @@ from ads.world_map import RoadSemantics, wrap_angle_deg
 from ai.observation import (
     FRONT_RANGE_M,
     REAR_RANGE_M,
-    extract_observation_from_raw,
+    extract_sim_observation_44d,
     road_asphalt_half_width,
 )
 from ai.rule_policy import RuleBaselinePolicy
+from chassis_registry import format_chassis_label
 from driver_assist import steering_limit
 from driving_systems.arbiter import (
     CAREER_LOCKOUT,
@@ -28,7 +29,6 @@ from driving_systems.arbiter import (
 )
 from driving_systems.catalog import (
     ASSIST_MODES,
-    CHASSIS_MODES,
     TRACKERS,
     VECTOR_CONTRACTS,
     WEIGHT_FORMATS,
@@ -143,7 +143,7 @@ class DrivingSystemRuntime:
         self._pending_failure = ""
         self._clear_decision()
         if not native:
-            self.blocked_reason = self.blocked_reason or "驾驶策略与局部辅助需要 C++20 游戏物理"
+            self.blocked_reason = self.blocked_reason or "当前模式暂不支持驾驶辅助"
             return
         if self.profile.assist_mode != "none" or self.profile.driver_policy_id != "none":
             self.semantics = FlagshipRoadSemanticsAdapter(sim.road, map_id)
@@ -229,8 +229,8 @@ class DrivingSystemRuntime:
         self._pending_failure = reason
 
     def _observe(self) -> np.ndarray:
-        sim = self._sim
-        return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=sim.effective_asphalt_mu())
+        assert self._sim is not None
+        return extract_sim_observation_44d(self._sim)
 
     def _decide(self) -> Control:
         frame = self.semantics.frame(self._sim) if self.planner is not None or self._manifest.get(
@@ -273,9 +273,21 @@ class DrivingSystemRuntime:
             self._label = self.policy_name
         return self.tracker.compute(frame.ego, trajectory, POLICY_DT)
 
-    def step(self, human: Control, dt: float, *, keyboard_override: bool = False) -> Control:
+    def step(
+        self,
+        human: Control,
+        dt: float,
+        *,
+        keyboard_override: bool = False,
+        control_link_alive: bool = True,
+    ) -> Control:
         machine = self.takeover
         self.assist_active = False
+        if not control_link_alive:
+            if machine.state != "MANUAL":
+                self.cancel("控制连接中断，已退出智驾")
+            safe = Control(direction=human.direction, allow_auto_reverse=False)
+            return machine.step(safe, Control(), dt)
         reversing = machine.ai_enabled and self._sim._raw.speed < -0.2
         if machine.hard_override(human, keyboard_override=keyboard_override or reversing):
             self._clear_decision()
@@ -355,7 +367,7 @@ class DrivingSystemRuntime:
         machine = self.takeover
         shadow = self.shadow_control
         chassis = self.profile.chassis
-        chassis_key = chassis.mode if chassis.mode == "stock_esc" else f"{chassis.mode}:{chassis.version}:{chassis.feedback}"
+        chassis_label = format_chassis_label(chassis.mode, chassis.version, chassis.feedback)
         if self.policy_name:
             if self.profile.tracker_id in _TRACKERS:
                 stack_label = f"{self.policy_name} ({TRACKERS[self.profile.tracker_id]})"
@@ -376,7 +388,7 @@ class DrivingSystemRuntime:
             "ai_blocked_reason": CAREER_LOCKOUT if not machine.ai_allowed else self.blocked_reason,
             "active_policy_name": self.policy_name,
             "active_stack_label": stack_label,
-            "chassis_label": CHASSIS_MODES.get(chassis_key, chassis_key),
+            "chassis_label": chassis_label,
             "shadow_active": machine.state == "SHADOW",
             "notice": machine.notice or "；".join(self.validation.warnings),
         }

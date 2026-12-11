@@ -7,6 +7,11 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import mkstemp
 
+from chassis_registry import (
+    DEFAULT_FEEDBACKS,
+    list_chassis_specs,
+    normalize_chassis_profile,
+)
 from driving_systems.profile import ChassisConfig, VehicleDrivingSystemProfile
 from paths import user_data
 from vehicle_config import VehicleConfig
@@ -14,29 +19,14 @@ from vehicle_designs import vehicle_design
 from vehicle_parameters import config_from_document
 from workshop import validate_receipt
 
-VALID_CONTROLLER_MODES = ("stock_esc", "coord_abs_dyc")
+VALID_CONTROLLER_MODES = tuple(spec.id for spec in list_chassis_specs())
 VALID_CONTROLLER_VERSIONS = ("v3.0", "v4.0")
-VALID_CONTROLLER_FEEDBACKS = ("truth", "sensor_ekf", "observer")
+VALID_CONTROLLER_FEEDBACKS = DEFAULT_FEEDBACKS
 
 
 def validate_controller_profile(profile):
     """校验底盘控制器方案；None 表示默认原厂 ESC，保持旧版 vehicle.json 向后兼容。"""
-    if profile is None:
-        return None
-    if not isinstance(profile, dict):
-        raise TypeError("底盘控制器方案须为对象")
-    mode = profile.get("mode", "stock_esc")
-    if mode not in VALID_CONTROLLER_MODES:
-        raise ValueError(f"未知底盘控制器模式：{mode!r}")
-    if mode == "stock_esc":
-        return {"mode": "stock_esc"}
-    version = profile.get("version", "v4.0")
-    feedback = profile.get("feedback", "truth")
-    if version not in VALID_CONTROLLER_VERSIONS:
-        raise ValueError(f"未知底盘控制器版本：{version!r}")
-    if feedback not in VALID_CONTROLLER_FEEDBACKS:
-        raise ValueError(f"未知底盘控制器反馈源：{feedback!r}")
-    return {"mode": "coord_abs_dyc", "version": version, "feedback": feedback}
+    return normalize_chassis_profile(profile)
 
 
 def workspace_vehicle_path():

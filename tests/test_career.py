@@ -140,3 +140,34 @@ def test_missed_slalom_gate_continues_and_reset_never_awards():
     assert first.passed == (False,) and not first.finished
     result = run.update(150., 15.1, lateral=0., heading=0., speed=0., collisions=0, reset=True)
     assert result.finished and not result.succeeded and result.stars == 0
+
+
+def test_ue5_career_sanitizes_nan_and_overflow_in_legacy_records(tmp_path):
+    from ue5_career import UE5CareerProgress
+
+    path = tmp_path / "career.json"
+    huge = "1" + "0" * 400
+    path.write_text(
+        '{"version": 2, "credits": 500, "owned": [], "records": {'
+        '"first-drive": {"stars": 2, "seconds": 25.0}, '
+        '"bad-nan": {"stars": 3, "seconds": NaN}, '
+        f'"bad-huge": {{"stars": 3, "seconds": {huge}}}}}}}'.replace("}}}}}", "}}}"),
+        encoding="utf-8",
+    )
+    store = UE5CareerProgress(path)
+    assert not store.blocked
+    assert store.credits == 500
+    assert store.records["coast-first-drive"]["stars"] == 2
+    assert store.save(store.records, store.owned, store.credits + 100) is True
+    reloaded = UE5CareerProgress(path)
+    assert not reloaded.blocked and reloaded.credits == 600
+
+    # R3-09: 超过 int32 范围的异常 credits 存档必须阻断写入并保留原文件
+    overflow_path = tmp_path / "career-overflow.json"
+    overflow_path.write_text(
+        f'{{"version": 3, "credits": {10**400}, "owned": [], "records": {{}}}}',
+        encoding="utf-8",
+    )
+    bad = UE5CareerProgress(overflow_path)
+    assert bad.blocked is True
+    assert bad.save({}, set(), 100) is False

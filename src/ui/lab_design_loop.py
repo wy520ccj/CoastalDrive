@@ -1,5 +1,6 @@
-"""已完成的参考试验：对照游戏积分配置，保存车辆并进入实际驾驶。"""
+"""已完成的参考试验：对比积分步长，保存工程车与底盘控制并启动 UE5 独立版试驾。"""
 
+import os
 import subprocess
 from datetime import UTC, datetime
 
@@ -7,6 +8,7 @@ from direct.gui import DirectGuiGlobals as DGG
 from direct.gui.DirectGui import DirectFrame
 from panda3d.core import TextNode, TransparencyAttrib
 
+from chassis_registry import format_chassis_label, get_chassis_spec
 from lab_game_comparison import (
     GameComparison,
     comparison_report,
@@ -30,6 +32,63 @@ from ui.lab_widgets import (
 )
 
 
+def controller_profile_from_record(record):
+    """从试验记录的 options 中提取 UE5 车库 L3 底盘控制器配置。"""
+    opts = record.metadata.get("summary", {}).get("options", {})
+    mode = opts.get("controller_mode", "native")
+    spec = get_chassis_spec(mode, include_incompatible=True)
+    if spec is None or not spec.external_takeover:
+        return {"mode": "stock_esc"}
+    fb = str(opts.get("feedback_source", spec.default_feedback or "truth"))
+    if spec.versions:
+        ver = str(opts.get("controller_version", spec.default_version))
+        return {"mode": spec.id, "version": ver, "feedback": fb}
+    return {"mode": spec.id, "feedback": fb}
+
+
+def controller_profile_summary(profile):
+    if not profile or profile.get("mode") == "stock_esc":
+        return "原厂 ABS / ESC"
+    return format_chassis_label(
+        profile.get("mode", "stock_esc"),
+        profile.get("version", ""),
+        profile.get("feedback", "truth"),
+        for_lab=True,
+    )
+
+
+def ue5_standalone_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", "IMAGENAME eq CoastalCareerUE-Win64-Shipping.exe"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "CoastalCareerUE-Win64-Shipping.exe" in out
+
+
+def launch_ue5_standalone():
+    """启动 UE5 独立版（兼容 Windows / WindowsNoEditor，已在运行时不重复多开）。"""
+    if ue5_standalone_running():
+        return "already_running"
+    root = resource_root()
+    for subdir in ("Windows", "WindowsNoEditor"):
+        exe = root / "ue5" / "Packaged" / subdir / "CoastalCareerUE.exe"
+        if exe.is_file():
+            subprocess.Popen([str(exe), "-ResX=1600", "-ResY=900", "-windowed"], cwd=str(exe.parent))
+            return exe
+    launcher = root / "launchers" / "game-ue5-standalone.cmd"
+    if launcher.is_file():
+        subprocess.Popen(["cmd", "/c", str(launcher)], cwd=str(root))
+        return launcher
+    return None
+
+
 class DesignLoopPanel:
     def __init__(self, app):
         self.app = app
@@ -51,13 +110,13 @@ class DesignLoopPanel:
         app.text("保存与试驾", -1.52, .637, .056, parent=self.root, font=app.heading_font)
         self.close_button = app.button("关闭", 1.48, .655, .28, self.hide, parent=self.root)
         self.info = app.text("", -1.52, .49, .036, MUTED, parent=self.root)
-        for x, title, note in ((-1.56, '游戏计算对照', '同一工况与直接命令\n游戏每拍1次机械求解'),
-                               (.04, '保存试验车辆', '保留本次完整硬件\n进入滨海公路辅助驾驶')):
+        for x, title, note in ((-1.56, '步长对照', '对比高精度参考与\n游戏实时步长的差异'),
+                               (.04, '保存并试驾', '保存车辆参数与底盘控制\n同步至游戏车库并试驾')):
             rounded_panel(self.root, 'link-action', (x, x+1.52, -.06, .32), LAB_SURFACE)
             app.text(title, x+.08, .23, .044, parent=self.root, font=app.heading_font)
             app.text(note, x+.08, .14, .035, MUTED, parent=self.root)
-        self.compare_button = app.button("运行游戏对照", -.80, .005, 1.10, self.start_comparison, parent=self.root)
-        self.drive_button = app.button("保存车辆并试驾", .80, .005, 1.24, self.drive, parent=self.root, accent=True)
+        self.compare_button = app.button("运行对照", -.80, .005, 1.10, self.start_comparison, parent=self.root)
+        self.drive_button = app.button("保存并试驾", .80, .005, 1.24, self.drive, parent=self.root, accent=True)
         self.values, self.metric_titles = [], []
         for x, color in ((-1.56, LAB_ACCENT_A), (-.50, LAB_ACCENT_B), (.56, LAB_TEXT)):
             rounded_panel(self.root, 'link-metric', (x, x+1., -.31, -.10), LAB_SURFACE)
@@ -69,7 +128,7 @@ class DesignLoopPanel:
         DirectFrame(parent=self.root, frameColor=LAB_TRACK, frameSize=(-1.52, 1.52, -.60, -.58))
         self.progress_bar = DirectFrame(parent=self.root, frameColor=LAB_ACCENT_A,
             frameSize=(0., 0., -.60, -.58), pos=(-1.52, 0, 0))
-        app.text('基于当前试验记录执行对照或装车；修改参数后需重新运行试验。', -1.52, -.66, .035,
+        app.text('基于当前试验记录操作；修改参数后需重新试验。', -1.52, -.66, .035,
                  MUTED, parent=self.root)
         self.report_button = app.button("打开报告", -.98, -.75, .90, self.open_report, parent=self.root)
         self.retry_button = app.button('重试导出', .08, -.75, .90, self.export_completed, parent=self.root)
@@ -83,9 +142,8 @@ class DesignLoopPanel:
         app = self.app
         app.blur_entries()
         app.close_option_menus()
-        app.workshop.hide()
+        app.driving_studio.hide()
         app.schemes.hide()
-        app.road_retest.hide()
         for panel in (app.advanced_panel, app.manual_panel, app.details_panel, app.record_menu,
                       app.parameter_help.root, app.engineering_panel.root):
             panel.hide()
@@ -93,7 +151,7 @@ class DesignLoopPanel:
             record = app.active_record()
             try:
                 if record is None:
-                    raise ValueError("请先完成一次参考试验，再打开游戏试驾与对照。")
+                    raise ValueError("请先完成一次参考试验，再打开保存与试驾。")
                 vehicle = reference_vehicle(record)
                 published = app.published_strategies()
             except (OSError, ValueError, KeyError, TypeError) as error:
@@ -105,15 +163,16 @@ class DesignLoopPanel:
                 self.completed_records = None
                 self.report_path = None
                 self.progress['fg'] = LAB_ACCENT_A
-                self.progress.setText('选择计算对照，或保存这次试验的车去实际驾驶。')
+                self.progress.setText('可运行步长对照，或直接保存并启动试驾。')
             self.record = record
             summary = self.record.metadata["summary"]
             compatible = sum(entry["compatible"] for entry in published)
+            ctrl_desc = controller_profile_summary(self.controller_profile_from_record(record))
             self.info.setText(f"{self.record.metadata['vehicle_name']} · 已完成 {summary['simulation_seconds']:.2f} s · "
-                              f"参考每拍{vehicle.config.tire_substeps}个机械子步\n"
+                              f"底盘 {ctrl_desc}\n"
                               f"质量 {vehicle.config.mass:g} kg · 质心高度 {vehicle.config.center_of_mass_height:g} m · "
                               f"轮胎参考载荷 {vehicle.config.tire_reference_load:g} N\n"
-                              f"已部署策略 {compatible}/{len(published)} 可用")
+                              f"已发布智驾策略 {compatible}/{len(published)} 可用")
             self.present_metrics()
             self.refresh_buttons()
         self.root.show()
@@ -146,7 +205,7 @@ class DesignLoopPanel:
         self.completed_records, self.report_path = None, None
         self.present_metrics()
         self.progress['fg'] = LAB_ACCENT_A
-        self.progress.setText("正在计算游戏积分配置；关闭面板会停止本次对照。")
+        self.progress.setText("正在运行对照计算…")
 
     def update(self):
         comparison = self.comparison
@@ -186,9 +245,9 @@ class DesignLoopPanel:
             return
         self.app.last_report = self.report_path = path
         self.app.notice.dismiss()
-        self.app.notice.setText('游戏对照报告已导出，可点击“打开报告”查看完整曲线与差异。')
+        self.app.notice.setText('对照报告已导出，可点击「打开报告」查看。')
         self.progress['fg'] = LAB_ACCENT_A
-        self.progress.setText('对照报告已保存 · 点击“打开报告”查看完整曲线与指标差异。')
+        self.progress.setText('对照报告已保存，可点击「打开报告」查看。')
         self.refresh_buttons()
 
     def refresh_buttons(self):
@@ -203,7 +262,7 @@ class DesignLoopPanel:
             for title, value, label in zip(self.metric_titles, self.values, ('参考记录', '游戏记录', '游戏 − 参考'), strict=True):
                 title.setText(label)
                 value.setText('—')
-            self.caption.setText('运行完成后显示参考求解与游戏步长配置的指标对比。')
+            self.caption.setText('运行完成后显示步长对照指标。')
             self.progress_bar['frameSize'] = (0., 0., -.60, -.58)
             return
         report = comparison_report(*self.completed_records)
@@ -221,30 +280,8 @@ class DesignLoopPanel:
         self.app.last_report = self.report_path
         self.app.open_report()
 
-    @staticmethod
-    def controller_profile_from_record(record):
-        opts = record.metadata.get("summary", {}).get("options", {})
-        mode = opts.get("controller_mode", "native")
-        if mode == "coord_abs_dyc":
-            return {
-                "mode": "coord_abs_dyc",
-                "version": str(opts.get("controller_version", "v4.0")),
-                "feedback": str(opts.get("feedback_source", "truth")),
-            }
-        return {"mode": "stock_esc"}
-
-    @staticmethod
-    def launch_ue5_standalone():
-        root = resource_root()
-        exe = root / "ue5" / "Packaged" / "Windows" / "CoastalCareerUE.exe"
-        if exe.is_file():
-            subprocess.Popen([str(exe)], cwd=str(exe.parent))
-            return exe
-        launcher = root / "launchers" / "game-ue5-standalone.cmd"
-        if launcher.is_file():
-            subprocess.Popen(["cmd", "/c", str(launcher)], cwd=str(root))
-            return launcher
-        return None
+    controller_profile_from_record = staticmethod(controller_profile_from_record)
+    launch_ue5_standalone = staticmethod(launch_ue5_standalone)
 
     def drive(self):
         try:
@@ -256,22 +293,26 @@ class DesignLoopPanel:
             self.app.show_error("车辆未应用，当前试验保留", error)
             return
         self.app.workspace_vehicle = vehicle
-        self.app.driving_car_button["state"] = DGG.NORMAL
-        self.app.next_drive = True
-        if not self.app.offscreen and self.app.on_back is None:
-            try:
-                launched = self.launch_ue5_standalone()
-            except OSError as error:
-                self.app.show_error("已保存工程车，但 UE5 独立版启动失败", error)
-                return
-            if launched is not None:
-                self.progress['fg'] = LAB_ACCENT_A
-                self.progress.setText("已保存工程车与底盘控制器配置，并启动 UE5 独立版试驾。")
-                self.app.notice.setText("已保存工程车并启动 UE5 独立版；若游戏已在运行，可在车库热重载。")
-                return
-            self.app.notice.setText("工程车已保存，但尚未检测到 UE5 独立版；请先运行打包脚本。")
+        if self.app.offscreen:
+            self.progress['fg'] = LAB_ACCENT_A
+            self.progress.setText("已保存座驾与底盘配置。")
+            self.app.notice.setText("已保存座驾配置，可在游戏车库同步。")
             return
-        self.app.back_to_game()
+        try:
+            launched = self.launch_ue5_standalone()
+        except OSError as error:
+            self.app.show_error("已保存座驾，但游戏启动失败", error)
+            return
+        self.progress['fg'] = LAB_ACCENT_A
+        if launched == "already_running":
+            self.progress.setText("已保存座驾；游戏已在运行，在车库点击「同步座驾」即可加载。")
+            self.app.notice.setText("已保存座驾，请在游戏车库点击「同步座驾」加载。")
+        elif launched is not None:
+            self.progress.setText("已保存座驾，正在启动游戏试驾。")
+            self.app.notice.setText("已保存座驾，正在启动游戏试驾。")
+        else:
+            self.progress.setText("已保存座驾，未检测到游戏客户端。")
+            self.app.notice.setText("已保存座驾，未检测到游戏客户端。")
 
     def close(self):
         if self.comparison is not None:

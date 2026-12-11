@@ -123,8 +123,9 @@ def point_at(distance):
     )
 
 
-def project(x, y):
+def project(x, y, z=None):
     """Nearest centreline point, lateral distance and distance along the loop."""
+    del z
     best_i, best_t, best = road_strip_project(_ROAD_STRIP, x, y)
     a, b, _ = segment(best_i)
     return blend(a, b, best_t), math.sqrt(best), DISTANCES[best_i] + LENGTHS[best_i] * best_t

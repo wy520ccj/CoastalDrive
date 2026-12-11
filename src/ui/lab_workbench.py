@@ -4,6 +4,7 @@ from direct.gui import DirectGuiGlobals as DGG
 from direct.gui.DirectGui import DirectEntry, DirectFrame, DirectSlider
 from panda3d.core import TextNode, TransparencyAttrib
 
+from chassis_registry import list_chassis_specs
 from lab_experiment import MANEUVERS
 from ui import theme
 from ui.lab_feedback import LabFeedback
@@ -29,7 +30,7 @@ from vehicle_designs import DESIGN_VEHICLES
 
 VIEWPORT = (-.90, .90, .06, .66)
 _VEHICLE_LABELS = {
-    "game-tuned": "游戏调校",
+    "game-tuned": "Subaru BRZ（游戏调校）",
     "reference-rwd": "参考后驱 RWD",
     "reference-fwd": "参考前驱 FWD",
     "reference-awd": "参考四驱 AWD",
@@ -65,15 +66,15 @@ def build_workbench(app):
     DirectFrame(parent=root, frameColor=LAB_ACCENT_A, frameSize=(.60, 1.78, .824, .831), sortOrder=-48)
     app.text("COASTAL DRIVE", -1.70, .900, .052, LAB_TEXT, font=app.display_font)
     DirectFrame(parent=root, frameColor=LAB_ACCENT_B, frameSize=(-1.125, -1.116, .880, .948))
-    app.text("专家试验台", -1.08, .900, .048, LAB_TEXT, font=app.heading_font)
-    app.text("配置 · 回看 · A/B 遥测", -.68, .905, .030, MUTED)
+    app.text("车辆试验台", -1.08, .900, .048, LAB_TEXT, font=app.heading_font)
 
     for text, x, w, action in (
-            ("保存与试驾", .18, .38, lambda: app.design_loop.show()),
-            ("参数说明 F1", .62, .39, app.show_parameter_help),
-            ("记录 ▼", 1.04, .34, app.toggle_record_menu),
-            ("返回驾驶", 1.48, .42, app.back_to_game)):
-        app.button(text, x, .914, w, action)
+            ("智驾研发", -.05, .34, lambda: app.driving_studio.show()),
+            ("保存与试驾", .33, .36, lambda: app.design_loop.show()),
+            ("参数说明 F1", .73, .36, app.show_parameter_help),
+            ("记录 ▼", 1.12, .34, app.toggle_record_menu),
+            ("退出试验台", 1.50, .36, app.exit_lab)):
+        app.button(text, x, .914, w, action, dark=(text == "智驾研发"))
 
     # 三大主卡片区：左通高配置卡、中视窗播放卡、右结果对比卡。
     _card(root, "trial-card", (-1.72, -.98, -.95, .79))
@@ -96,7 +97,7 @@ def build_workbench(app):
     app.vehicle_menu = app.option(vehicle_items, -1.64, .588, .60,
                                   command=app.choose_vehicle, parameter="vehicle")
     app.vehicle_menu.set(1, fCommand=0)
-    app.configuration_note = app.text("车型默认 · 无独立轮心", -1.64, .518, .028, MUTED)
+    app.configuration_note = app.text("车型默认 · 独立轮心", -1.64, .518, .028, MUTED)
 
     app.text("试验工况", -1.64, .460, .029, MUTED)
     app.maneuver_menu = app.option(list(MANEUVERS.values()), -1.64, .402, .60,
@@ -104,28 +105,30 @@ def build_workbench(app):
     app.field("speed", "初速 km/h", 100, .306, x=-1.64, width=.26)
     app.field("mu", "路面附着 μ", 1.1, .218, x=-1.64, width=.26)
 
-    # 将 ABS 与 ESC/ABS-DYC 控制策略并列直达主面板，无需再钻二级弹窗寻找。
+    # 将 ABS 与 ESC 及注册表中的外部 L3 底盘控制策略并列直达主面板。
+    app._chassis_menu_specs = tuple(spec for spec in list_chassis_specs() if spec.external_takeover)
     app.abs_menu = app.option(["ABS 开启", "ABS 关闭"], -1.64, .122, .60, parameter="abs")
-    app.esc_menu = app.option(["ESC 关闭", "ESC 开启", "协调控制（ABS–DYC）"], -1.64, .034, .60,
-                              command=app.select_stability_control, parameter="esc")
+    app.esc_menu = app.option(
+        ["ESC 关闭", "ESC 开启", *(spec.menu_label for spec in app._chassis_menu_specs)],
+        -1.64, .034, .60, command=app.select_stability_control, parameter="esc",
+    )
 
     app.advanced_button = app.button("高级参数 ›", -1.50, -.066, .28, app.toggle_advanced)
     app.reset_button = app.button("重置参数", -1.18, -.066, .28, app.reset_parameters)
     app.start_button = app.button("开始试验", -1.34, -.170, .60, app.start_experiment, accent=True)
     app.button("设为对照 A", -1.34, -.270, .60, app.pin_baseline)
 
-    # ── 左栏下段：曲线切换与工坊入口 ──
+    # ── 左栏下段：曲线切换与方案库 ──
     DirectFrame(parent=root, frameColor=BORDER, frameSize=(-1.64, -1.04, -.348, -.344))
-    app.text("曲线组", -1.64, -.402, .029, MUTED)
+    app.text("曲线组", -1.64, -.410, .029, MUTED)
     app.plot_menu = app.option(["制动响应", "转向响应", "横摆 / 侧向响应", "动力传动",
                                "四轮法向载荷", "四轮滑移率", "四轮制动压力", "轮胎力 / 轮速", "路径跟踪", "执行器响应",
                                "轮胎侧偏角", "附着利用率", "车身侧偏 / 侧倾", "左右载荷转移", "轮胎回正力矩",
                                "质心运动", "车身 / 轮心振动", "悬架行程 / 速度", "轮胎径向压缩",
                                "K&C 外倾 / 转角", "状态估计对比"],
-                              -1.64, -.466, .60, app.set_plot_group, parameter="plot")
-    app.button("新手工坊", -1.34, -.596, .60, lambda: app.workshop.show())
-    app.button("方案库", -1.34, -.696, .60, lambda: app.schemes.show())
-    app.text("F1 参数说明 · Space 暂停/继续", -1.64, -.852, .028, MUTED)
+                              -1.64, -.474, .60, app.set_plot_group, parameter="plot")
+    app.button("方案库", -1.34, -.614, .60, lambda: app.schemes.show())
+    app.text("F1 参数说明 · Space 暂停/继续", -1.64, -.848, .028, MUTED)
 
     # ── 中栏：3D 视窗工具与播放控制条 ──
     app.button("切换视角", .74, .726, .28, app.cycle_camera)
@@ -149,8 +152,8 @@ def build_workbench(app):
     app.timeline.bind(DGG.B1RELEASE, app.set_pointer, [False])
     app.timeline.thumb.bind(DGG.B1PRESS, app.set_pointer, [True])
     app.timeline.thumb.bind(DGG.B1RELEASE, app.set_pointer, [False])
-    app.text("时间轴 · 点击或拖动分析任意时刻", -.88, -.144, .028, MUTED)
-    app.text("A 海岸蓝   ·   B 赛道橙", .88, -.144, .028, MUTED, align=TextNode.ARight)
+    app.text("拖动时间轴查看任意时刻", -.88, -.144, .028, MUTED)
+    app.text("A 对照   ·   B 本次", .88, -.144, .028, MUTED, align=TextNode.ARight)
 
     # ── 右栏：核心指标 + 高对比浅底双色 A/B 对比卡 + 分析操作 ──
     app.status = app.text("等待试验", 1.66, .717, .030, LAB_ACCENT_A, align=TextNode.ARight)
@@ -167,7 +170,7 @@ def build_workbench(app):
     app.baseline_value = app.text("—", 1.056, .326, .040, LAB_ACCENT_A, font=app.heading_font)
     app.candidate_value = app.text("—", 1.376, .326, .040, LAB_ACCENT_B, font=app.heading_font)
 
-    app.result = app.text("设为对照 A 后显示差值", 1.04, .226, .030, MUTED)
+    app.result = app.text("设为对照 A 后对比", 1.04, .226, .030, MUTED)
     app.timing = app.text("仿真 — · 计算 —", 1.04, .156, .028, MUTED)
 
     app.button("详细信号", 1.19, .044, .29, app.toggle_details)
@@ -188,16 +191,14 @@ def build_workbench(app):
     app.notice.footer.textNode.setWordwrap(82)
 
     from ui.lab_design_loop import DesignLoopPanel
+    from ui.lab_driving_studio import DrivingStudioPanel
     from ui.lab_engineering import EngineeringPanel
-    from ui.lab_road_retest import RoadRetestPanel
     from ui.lab_schemes import SchemesPanel
-    from ui.lab_workshop import WorkshopPanel
     from ui.parameter_help import ParameterHelp
 
     app.design_loop = DesignLoopPanel(app)
-    app.workshop = WorkshopPanel(app)
+    app.driving_studio = DrivingStudioPanel(app)
     app.schemes = SchemesPanel(app)
-    app.road_retest = RoadRetestPanel(app)
 
     # ── 互斥浅瓷浮层弹窗 ──
     app.record_menu = DirectFrame(parent=root, frameColor=(.06, .08, .11, .28),
@@ -205,34 +206,31 @@ def build_workbench(app):
     app.record_menu.setTransparency(TransparencyAttrib.MAlpha)
     app.record_menu.bind(DGG.B1PRESS, lambda _event: app.record_menu.hide())
     DirectFrame(parent=app.record_menu, frameColor=(0, 0, 0, 0),
-                frameSize=(.90, 1.68, -.04, .82), state=DGG.NORMAL)
-    _card(app.record_menu, "record-card", (.92, 1.66, -.02, .80), .022)
+                frameSize=(.90, 1.68, -.06, .82), state=DGG.NORMAL)
+    _card(app.record_menu, "record-card", (.92, 1.66, -.04, .80), .022)
     DirectFrame(parent=app.record_menu, frameColor=LAB_ACCENT_B, frameSize=(.97, .98, .718, .764))
-    app.text("记录与工程文件", 1.00, .730, .034, LAB_TEXT, parent=app.record_menu, font=app.heading_font)
+    app.text("文件与记录", 1.00, .730, .034, LAB_TEXT, parent=app.record_menu, font=app.heading_font)
     app.button("收起", 1.51, .741, .18, app.record_menu.hide, parent=app.record_menu)
-    for z, label, action in ((.642, "载入实验记录", app.open_record),
-                             (.540, "载入 UE5 实驾遥测", app.open_live_telemetry),
-                             (.438, "复算当前记录", app.recalculate_record),
-                             (.336, "打开导出报告", app.open_report),
-                             (.234, "导入工程模型", app.open_engineering)):
+    app.sync_ue5_button = app.button("同步游戏座驾", 1.29, .642, .60,
+                                     app.sync_ue5_vehicle, parent=app.record_menu)
+    for z, label, action in ((.540, "载入游戏实驾", app.open_live_telemetry),
+                             (.438, "实驾转智驾数据", app.open_telemetry_as_driving_dataset),
+                             (.336, "载入试验记录", app.open_record),
+                             (.234, "复算当前记录", app.recalculate_record),
+                             (.132, "打开报告", app.open_report),
+                             (.030, "导入车辆模型", app.open_engineering)):
         app.button(label, 1.29, z, .60, action, parent=app.record_menu)
-    app.driving_car_button = app.button("载入驾驶车硬件", 1.29, .132, .60,
-                                        app.stage_driving_vehicle, parent=app.record_menu)
-    app.driving_car_button["state"] = DGG.NORMAL if app.workspace_vehicle is not None else DGG.DISABLED
-    app.road_retest_button = app.button("道路 A/B 复测", 1.29, .030, .60,
-                                        app.road_retest.show, parent=app.record_menu)
-    app.road_retest_button["state"] = DGG.DISABLED
     app.record_menu.hide()
 
     app.advanced_panel = _modal_backdrop(root, 90)
     _card(app.advanced_panel, "advanced-card", (-1.12, 1.12, -.74, .68), .026)
     DirectFrame(parent=app.advanced_panel, frameColor=LAB_ACCENT_B, frameSize=(-1.03, -1.02, .548, .604))
-    app.text("高级试验参数", -.99, .562, .045, LAB_TEXT, parent=app.advanced_panel, font=app.heading_font)
-    app.advanced_reset_button = app.button("重置当前工况", .45, .576, .38, app.reset_parameters,
+    app.text("高级参数", -.99, .562, .045, LAB_TEXT, parent=app.advanced_panel, font=app.heading_font)
+    app.advanced_reset_button = app.button("重置工况", .45, .576, .38, app.reset_parameters,
                                            parent=app.advanced_panel)
     app.button("关闭 · Esc", .83, .576, .30, app.toggle_advanced, parent=app.advanced_panel)
     # 左右两列严格对称：左列 [-0.98, -0.30]（宽 0.68），右列 [0.30, 0.98]（宽 0.68）。
-    app.field("duration", "时长 s", 12, .42, x=-.98, width=.34, parent=app.advanced_panel)
+    app.field("duration", "停稳上限 s", 30, .42, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("steer", "目标转角 °", 3, .30, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("cg", "质心高度 m", "", .18, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("radius", "定圆半径 m", 60, .42, x=.30, width=.34, parent=app.advanced_panel)
@@ -243,6 +241,7 @@ def build_workbench(app):
     app.field("bump_length", "凸起长度 m", .9, -.06, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("bump_distance", "凸起距离 m", 6, -.06, x=.30, width=.34, parent=app.advanced_panel)
     app.field("sine_freq", "正弦频率 Hz", .5, .06, x=.30, width=.34, parent=app.advanced_panel)
+    app.field("brake_demand", "制动需求比例", 1.0, .06, x=.30, width=.34, parent=app.advanced_panel)
     app.field("chirp_end", "扫频终频 Hz", 3.5, -.06, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("dwell", "停滞时长 s", .5, -.06, x=-.98, width=.34, parent=app.advanced_panel)
     app.field("sweep_end", "扫点末速 km/h", 90, -.18, x=-.98, width=.34, parent=app.advanced_panel)
@@ -250,12 +249,16 @@ def build_workbench(app):
     app.road_class_menu = app.option(["路谱 ISO-A 级", "路谱 ISO-B 级", "路谱 ISO-C 级", "路谱 ISO-D 级"],
                                      -.98, -.31, .68, parent=app.advanced_panel, parameter="road_class")
     app.road_class_menu.set(2, fCommand=0)
-    app.feedback_menu = app.option(["反馈：仿真真值", "反馈：传感器 EKF", "反馈：分轮附着观测器"],
+    app.feedback_menu = app.option(["反馈：仿真真值", "反馈：传感器 EKF", "反馈：状态观测器"],
                                    .30, -.31, .68, parent=app.advanced_panel, parameter="feedback_source")
     app.feedback_menu.set(0, fCommand=0)
     app.tire_model_menu = app.option(["轮胎：车型默认", "轮胎：Pacejka 5.2", "轮胎：各向同性正圆"],
                                      -.98, -.43, .68, parent=app.advanced_panel, parameter="tire_model")
     app.tire_model_menu.set(0, fCommand=0)
+    app.controller_version_menu = app.option(["ABS-DYC 版本：v4.0", "ABS-DYC 版本：v3.0"],
+                                             .30, -.43, .68, parent=app.advanced_panel,
+                                             parameter="controller_version")
+    app.controller_version_menu.set(0, fCommand=0)
     app.parameter_hint = app.text("", -.98, -.56, .029, MUTED, parent=app.advanced_panel)
     app.parameter_hint.textNode.setWordwrap(66)
     app.advanced_panel.hide()
@@ -263,7 +266,7 @@ def build_workbench(app):
     app.details_panel = _modal_backdrop(root, 95)
     _card(app.details_panel, "details-card", (-1.08, 1.08, -.46, .66), .026)
     DirectFrame(parent=app.details_panel, frameColor=LAB_ACCENT_A, frameSize=(-.99, -.98, .528, .584))
-    app.text("当前时刻遥测信号", -.95, .542, .044, LAB_TEXT, parent=app.details_panel, font=app.heading_font)
+    app.text("当前时刻信号", -.95, .542, .044, LAB_TEXT, parent=app.details_panel, font=app.heading_font)
     app.button("关闭 · Esc", .81, .556, .30, app.toggle_details, parent=app.details_panel)
     app.telemetry = app.text("等待试验数据", -.95, .42, .033, LAB_TEXT, parent=app.details_panel)
     app.wheel_telemetry = app.text("", .10, .42, .033, LAB_TEXT, parent=app.details_panel)

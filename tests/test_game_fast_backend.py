@@ -579,3 +579,80 @@ def test_coordinated_abs_resets_pressure_caps_after_pedal_release():
         assert abs(controller._yaw_int) < 0.01
     finally:
         sim.close()
+
+
+def test_metro_interchange_stacked_decks_do_not_collide_or_block_recovery():
+    """验证繁华都会立交正交双层跨线处上下层（高差 ~11.8 m）互不碰撞、互不阻塞安全复位。"""
+    from flagship_roads import get_flagship_road
+
+    road = get_flagship_road("metro-interchange")
+    # 找出立交上下层 XY 最近且 Z 高差 > 8 m 的正交交点
+    best = None
+    pts = road.points
+    for i, a in enumerate(pts):
+        for j in range(i + 40, len(pts)):
+            b = pts[j]
+            if abs(a.z - b.z) < 8.0:
+                continue
+            d2 = (a.x - b.x) ** 2 + (a.y - b.y) ** 2
+            if best is None or d2 < best[0]:
+                best = (d2, a, b)
+    assert best is not None and best[0] < 4.0
+    _, low_pt, high_pt = best
+    sim = FastGameSimulation(
+        29, track="coastal", road_shape="metro-interchange",
+        traffic_count=0, build_initial_snapshot=False,
+    )
+    try:
+        import ctypes
+
+        from simulation import design_spawn
+
+        # 在上层放置 1 辆 AI 参赛车：同层复位必须阻塞(rc==1)，下层同 XY（高差 > 8 m）复位通过(rc==0)且零跨层碰撞
+        sim.set_ai_racers([{"s": high_pt.s, "lateral": 0.0, "speed": 0.0}])
+        sp_hi = design_spawn((high_pt.x, high_pt.y, high_pt.z + 0.55), sim.config, high_pt.heading, high_pt.grade)
+        cfg_hi = sim._make_world_config(
+            (float(sp_hi[0]), float(sp_hi[1]), float(sp_hi[2]), float(high_pt.heading), float(high_pt.grade)),
+            settle=True,
+        )
+        assert sim._lib.fast_game_recover_player(sim._handle, ctypes.byref(cfg_hi), 1, ctypes.byref(sim._raw)) == 1
+
+        sp_lo = design_spawn((low_pt.x, low_pt.y, low_pt.z + 0.55), sim.config, low_pt.heading, low_pt.grade)
+        cfg_lo = sim._make_world_config(
+            (float(sp_lo[0]), float(sp_lo[1]), float(sp_lo[2]), float(low_pt.heading), float(low_pt.grade)),
+            settle=True,
+        )
+        assert sim._lib.fast_game_recover_player(sim._handle, ctypes.byref(cfg_lo), 1, ctypes.byref(sim._raw)) == 0
+        start_col = int(sim._raw.collisions)
+        for _ in range(10):
+            sim.step(Control(), FIXED_DT)
+        assert int(sim._raw.collisions) == start_col
+    finally:
+        sim.close()
+
+
+def test_guardrail_does_not_push_airborne_car_high_above_deck():
+    """R3-06：高出路面 5 m 的悬空车辆位于护栏外侧时，不得被二维护栏横推。"""
+    from flagship_roads import get_flagship_road
+
+    road = get_flagship_road("metro-interchange")
+    pt = road.sample(120.0, 9.5)
+    sim = FastGameSimulation(
+        29, track="coastal", road_shape="metro-interchange",
+        traffic_count=0, build_initial_snapshot=False,
+    )
+    try:
+        import ctypes
+
+        cfg = sim._make_world_config(
+            (float(pt.x), float(pt.y), float(pt.z + 5.0), float(pt.heading), 0.0),
+            settle=False,
+        )
+        assert sim._lib.fast_game_recover_player(sim._handle, ctypes.byref(cfg), 0, ctypes.byref(sim._raw)) == 0
+        x0, y0 = float(sim._raw.ref_position[0]), float(sim._raw.ref_position[1])
+        sim.step(Control(), FIXED_DT)
+        dx = float(sim._raw.ref_position[0]) - x0
+        dy = float(sim._raw.ref_position[1]) - y0
+        assert math.hypot(dx, dy) < 0.05
+    finally:
+        sim.close()

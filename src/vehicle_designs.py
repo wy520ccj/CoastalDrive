@@ -45,7 +45,7 @@ def coastal_design(*, mass, length, width, height, wheelbase, radius, drive, tor
 
 
 DESIGN_VEHICLES = (
-    VehicleDesign("game-tuned", "游戏调校", GAME_DESIGN, "滨海公路默认调校，兼顾操控平衡与日常驾驶手感"),
+    VehicleDesign("game-tuned", "Subaru BRZ · 游戏调校", GAME_DESIGN, "滨海公路默认调校，兼顾操控平衡与日常驾驶手感"),
     VehicleDesign("reference-rwd", "设计参考车 RWD", REFERENCE_DESIGN, "标准后驱动力学基准模型"),
     VehicleDesign("reference-fwd", "设计参考车 FWD", replace(REFERENCE_DESIGN, front_drive_share=1.),
                   "标准前驱动力学基准模型（前轴驱动份额 100%）"),

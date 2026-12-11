@@ -639,6 +639,7 @@ class FastGameSimulation:
         self.traffic_input_config = traffic_input_config
         self.controller_profile = validate_controller_profile(controller_profile)
         self._chassis_controller = None
+        self._chassis_handles_coasting = False
         self._coord_wheel_abs: tuple[bool, bool, bool, bool] = (False, False, False, False)
         self._coord_dyc_active: bool = False
         self.last_vehicle_command: VehicleCommand = VehicleCommand()
@@ -735,7 +736,9 @@ class FastGameSimulation:
         half_w = float(getattr(cfg, "collision_half_width", 0.92))
         half_l = float(getattr(cfg, "collision_half_length", 2.15))
         body_h = max(1.0, float(getattr(cfg, "center_of_mass_height", 0.55)) * 2.1)
-        coordinated = self.controller_profile is not None and self.controller_profile["mode"] == "coord_abs_dyc"
+        from chassis_registry import is_external_chassis_mode
+
+        external = self.controller_profile is not None and is_external_chassis_mode(self.controller_profile["mode"])
         return GameWorldConfig(
             spawn_x=sx,
             spawn_y=sy,
@@ -748,9 +751,9 @@ class FastGameSimulation:
             body_half_width=half_w,
             body_half_length=half_l,
             body_height=body_h,
-            abs_enabled=int(cfg.braking.abs_enabled and not coordinated),
+            abs_enabled=int(cfg.braking.abs_enabled and not external),
             tcs_enabled=1 if cfg.traction.tcs_enabled else 0,
-            esc_enabled=int(cfg.stability.esc_enabled and not coordinated),
+            esc_enabled=int(cfg.stability.esc_enabled and not external),
             traffic_count=max(0, min(MAX_GAME_TRAFFIC, int(self.traffic_count))),
             traffic_span=float(self.traffic_span),
             traffic_seed=int(self.seed) + 1337,
@@ -874,17 +877,30 @@ class FastGameSimulation:
         self._coord_wheel_abs = (False, False, False, False)
         self._coord_dyc_active = False
         self._coord_braking = False
+        from chassis_registry import (
+            build_chassis_controller,
+            get_chassis_spec,
+            is_external_chassis_mode,
+        )
+
+        self._chassis_handles_coasting = False
         profile = self.controller_profile
-        if profile is None or profile["mode"] != "coord_abs_dyc":
+        if profile is None or not is_external_chassis_mode(profile["mode"]):
             self._chassis_controller = None
             return
-        from chassis_controllers import make_course_controller
-
-        controller = make_course_controller(
-            "D",
-            version=profile.get("version", "v4.0"),
-            feedback_source=profile.get("feedback", "truth"),
+        spec = get_chassis_spec(profile["mode"], include_incompatible=True)
+        if spec is None or not spec.compatible:
+            raise ValueError(
+                f"底盘控制器不可用：{profile['mode']}" if spec is None else f"{spec.name}：{spec.incompatible_reason}"
+            )
+        controller = build_chassis_controller(
+            spec.id,
+            version=profile.get("version", spec.default_version),
+            feedback_source=profile.get("feedback", spec.default_feedback),
+            allow_coasting_tv=True,
+            spec=spec,
         )
+        self._chassis_handles_coasting = bool(spec.handles_coasting)
         options_stub = SimpleNamespace(
             friction=float(self.config.road_friction),
             right_friction=float(self.config.road_friction),
@@ -1213,20 +1229,8 @@ class FastGameSimulation:
                 measurement = self._chassis_sensor.sample_snapshot(self.snapshot(), pressures, dt)
                 estimate = self._chassis_estimator.step(measurement, dt)
             controller.set_estimate(estimate)
-            braking = self._raw.speed > 1.5 and cmd.brake > 0.05
-            if braking != self._coord_braking:
-                if braking:
-                    controller.reset(self.config, controller.options, self.snapshot())
-                else:
-                    controller.abs_limiter.reset()
-                self._coord_braking = braking
-            unstable = abs(self._raw.yaw_rate) > 0.18 or abs(math.radians(self._raw.sideslip)) > 0.06
-            if self._raw.speed > 1.5 and (braking or unstable):
-                if not braking:
-                    cmd = self._coasting_yaw_control(self.snapshot(), cmd, estimate, dt)
-                else:
-                    self._coast_beta = None
-                    self._coast_yaw_int = 0.0
+            if self._chassis_handles_coasting:
+                if self._raw.speed > 1.5:
                     cmd = controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
                     telem = controller.telemetry()
                     self._coord_wheel_abs = (
@@ -1235,14 +1239,50 @@ class FastGameSimulation:
                         bool(telem.get("abs_act_rl", False)),
                         bool(telem.get("abs_act_rr", False)),
                     )
-                    self._coord_dyc_active = abs(float(telem.get("mz_alloc_delta_nm", 0.0))) > 60.0
+                    self._coord_dyc_active = (
+                        bool(telem.get("coasting_tv_active", False))
+                        or bool(telem.get("dyc_active", False))
+                        or abs(float(telem.get("mz_alloc_delta_nm", 0.0))) > 60.0
+                        or abs(float(telem.get("mz_cmd_nm", 0.0))) > 60.0
+                    )
+                    self._coord_braking = True
+                else:
+                    if self._coord_braking:
+                        controller.reset(self.config, controller.options, self.snapshot())
+                        self._coord_braking = False
+                    self._coord_wheel_abs = (False, False, False, False)
+                    self._coord_dyc_active = False
             else:
-                if any(self._coord_wheel_abs):
-                    controller.abs_limiter.reset()
-                self._coast_beta = None
-                self._coast_yaw_int = 0.0
-                self._coord_wheel_abs = (False, False, False, False)
-                self._coord_dyc_active = False
+                braking = self._raw.speed > 1.5 and cmd.brake > 0.05
+                if braking != self._coord_braking:
+                    if braking:
+                        controller.reset(self.config, controller.options, self.snapshot())
+                    else:
+                        controller.abs_limiter.reset()
+                    self._coord_braking = braking
+                unstable = abs(self._raw.yaw_rate) > 0.18 or abs(math.radians(self._raw.sideslip)) > 0.06
+                if self._raw.speed > 1.5 and (braking or unstable):
+                    if not braking:
+                        cmd = self._coasting_yaw_control(self.snapshot(), cmd, estimate, dt)
+                    else:
+                        self._coast_beta = None
+                        self._coast_yaw_int = 0.0
+                        cmd = controller.compute(self.snapshot(), cmd, float(self._raw.time), dt)
+                        telem = controller.telemetry()
+                        self._coord_wheel_abs = (
+                            bool(telem.get("abs_act_fl", False)),
+                            bool(telem.get("abs_act_fr", False)),
+                            bool(telem.get("abs_act_rl", False)),
+                            bool(telem.get("abs_act_rr", False)),
+                        )
+                        self._coord_dyc_active = abs(float(telem.get("mz_alloc_delta_nm", 0.0))) > 60.0
+                else:
+                    if any(self._coord_wheel_abs):
+                        controller.abs_limiter.reset()
+                    self._coast_beta = None
+                    self._coast_yaw_int = 0.0
+                    self._coord_wheel_abs = (False, False, False, False)
+                    self._coord_dyc_active = False
         else:
             self._coord_wheel_abs = (False, False, False, False)
             self._coord_dyc_active = False

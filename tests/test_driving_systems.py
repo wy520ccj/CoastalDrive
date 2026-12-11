@@ -532,3 +532,44 @@ def test_shadow_failure_keeps_reported_last_control_and_recovers(catalog, live_s
     assert runtime.toggle_ai()
     next_control = runtime.step(Control(), FIXED_DT)
     assert next_control.throttle > 0.25 and runtime.takeover.state == "BLENDING_TO_AI"
+
+
+def test_control_link_timeout_inhibits_acc_and_lka(catalog, live_sim):
+    for assist_mode in ("acc", "lka"):
+        runtime = DrivingSystemRuntime(
+            VehicleDrivingSystemProfile(driver_policy_id="none", assist_mode=assist_mode),
+            catalog,
+        )
+        runtime.bind(live_sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+        safe = runtime.step(Control(), FIXED_DT, control_link_alive=False)
+        assert safe == Control(direction=1, allow_auto_reverse=False)
+        assert not runtime.assist_active
+
+
+def test_lab_gym_and_game_44d_observation_match_on_local_wet_surface_zone(catalog):
+    from ads.gym_env import ADSUniversalGymEnv
+    from ads.scenario import ScenarioSpec
+    from ads.types import SurfaceZoneSpec
+
+    spec = ScenarioSpec(
+        id="audit_wet_zone_44d",
+        name="audit wet zone",
+        domain="split_mu",
+        description="local wet zone parity",
+        track="endless",
+        road_shape="hills",
+        seed=53,
+        traffic_count=0,
+        asphalt_mu=1.0,
+        surface_zones=(SurfaceZoneSpec(s_start=-20.0, s_end=200.0, lat_min=-8.0, lat_max=8.0, mu=0.42),),
+    )
+    env = ADSUniversalGymEnv(scenarios=(spec,), obs_mode="highway44", action_mode="direct", seed=53)
+    try:
+        lab_obs, _ = env.reset(seed=53)
+        runtime = DrivingSystemRuntime(VehicleDrivingSystemProfile(driver_policy_id="rule_highway_v1"), catalog)
+        runtime.bind(env.world.sim, vehicle_id=CAR_ID, map_id="coastal-corridor", ai_allowed=True)
+        game_obs = runtime._observe()
+        assert lab_obs[27] == pytest.approx(0.42, abs=1e-5)
+        np.testing.assert_allclose(lab_obs, game_obs, rtol=0, atol=1e-6)
+    finally:
+        env.close()

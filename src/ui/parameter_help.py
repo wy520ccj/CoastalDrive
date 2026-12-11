@@ -44,7 +44,7 @@ OPTION_FIELDS = {"speed": "speed_kph", "duration": "duration", "steer": "steerin
                  "onset": "onset", "radius": "radius_m", "bump_height": "bump_height_m",
                  "bump_length": "bump_length_m", "bump_distance": "bump_distance_m",
                  "sweep_end": "sweep_end_kph", "sine_freq": "sine_freq_hz",
-                 "chirp_end": "chirp_end_hz", "dwell": "dwell_s"}
+                 "chirp_end": "chirp_end_hz", "dwell": "dwell_s", "brake_demand": "brake_demand"}
 
 
 def display_value(value):
@@ -237,12 +237,13 @@ class ParameterHelp:
         if key.startswith("manual."):
             return basis, f"手动输入值：{app.manual_entries[key.split('.')[1]].get()}（点击确认输入后生效）"
         if key in EDITOR_INFO:
-            if key == "abs" and app.esc_menu.selectedIndex == 2:
+            if key == "abs" and app.esc_menu.selectedIndex in (2, 3):
                 return basis, f"当前选项：{app.abs_menu['text']}"
             menus = {"vehicle": app.vehicle_menu, "maneuver": app.maneuver_menu,
                      "abs": app.abs_menu, "esc": app.esc_menu, "plot": app.plot_menu,
                      "road_class": app.road_class_menu, "feedback_source": app.feedback_menu,
-                     "tire_model": app.tire_model_menu}
+                     "tire_model": app.tire_model_menu,
+                     "controller_version": app.controller_version_menu}
             return basis, f"当前选项：{menus[key].get()}"
         value = current if len(current) <= 95 else current[:95] + "…（完整数值见工程 JSON）"
         return basis, f"配置值：{value}"

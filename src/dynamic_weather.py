@@ -228,6 +228,8 @@ class WeatherSnapshot:
     thunder_distance_m: float = 350.0
     thunder_azimuth: float = 0.0
     thunder_tier: int = 1     # 0=近距震耳劈雷, 1=中距滚雷, 2=远山沉闷闷雷
+    thunder_seq: int = 0      # 单调递增雷声事件序号，防止音频高频/冲击唤醒重复消费同一雷声
+    weather_epoch: int = 0    # 天气世代号，切图或即时切章递增以作废旧世代未播雷声
 
 
 def _smoothstep01(t: float) -> float:
@@ -270,6 +272,8 @@ class DynamicWeatherDirector:
         self._lightning_distance_m = 350.0
         self._lightning_flash_gain = 1.0
         self._lightning_seq = 0
+        self._thunder_seq = 0
+        self._weather_epoch = 1
         self._last_thunder_tier = -1
         # 多事件待到达雷声队列：(remaining_s, distance_m, strength, azimuth_deg, tier)
         # 防止远雷仍在传播途中时被下一道近闪覆盖丢失
@@ -329,6 +333,7 @@ class DynamicWeatherDirector:
         self._lightning_cooldown = 1.2
         self._lightning_age = 99.0
         self._pending_thunders.clear()
+        self._weather_epoch += 1
         self._last_thunder_tier = -1
         self._current = self._evaluate(lightning_flash=0.0, thunder_trigger=False, thunder_strength=0.0)
         return self._current
@@ -339,6 +344,9 @@ class DynamicWeatherDirector:
         if instant:
             self._phase = target
             self._target_phase = None
+            self._pending_thunders.clear()
+            self._lightning_age = 99.0
+            self._weather_epoch += 1
             # 若直接切入雷暴章节，迅速安排一次闪电便于即时看到电闪雷鸣
             if int(chapter_index) % CHAPTER_COUNT == 3:
                 self._lightning_cooldown = 0.25
@@ -477,6 +485,7 @@ class DynamicWeatherDirector:
                 arrived.sort(key=lambda item: item[2], reverse=True)
                 _, thunder_distance_m, thunder_strength, thunder_azimuth, thunder_tier = arrived[0]
                 thunder_trigger = True
+                self._thunder_seq += 1
                 for extra in arrived[1:]:
                     self._pending_thunders.append((0.06, extra[1], extra[2], extra[3], extra[4]))
 
@@ -560,6 +569,8 @@ class DynamicWeatherDirector:
                 self._lightning_azimuth if thunder_azimuth is None else thunder_azimuth
             ),
             thunder_tier=int(thunder_tier),
+            thunder_seq=int(self._thunder_seq) if thunder_trigger else 0,
+            weather_epoch=int(self._weather_epoch),
         )
 
 

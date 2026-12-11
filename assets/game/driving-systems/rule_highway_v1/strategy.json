@@ -14,5 +14,5 @@
   "observation_contract": "obs-44d-v2",
   "action_contract": "direct-2d-v1",
   "obs_dim": 44,
-  "eval_summary": "确定性车道居中、弯道降速与前车 TTC 安全跟车基线"
+  "eval_summary": "车道居中、弯道控速与安全跟车"
 }

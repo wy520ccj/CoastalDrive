@@ -118,7 +118,8 @@ def test_udp_handshake_and_quit_close_host(open_host):
         thread = Thread(target=host.run, daemon=True)
         thread.start()
         try:
-            assert client.receive(b"HELLO ") == f"HELLO {host.sim_port}\n".encode("ascii")
+            hello = client.receive(b"HELLO ").decode("ascii").strip().split()
+            assert hello[:2] == ["HELLO", str(host.sim_port)] and len(hello) == 3 and hello[2]
             client.send(b"CTRL 0 0 0\n")
             client.send(b'CMD 1 {"op":"sync_state"}\n')
             packet = client.receive(b"STATE ", lambda raw: json.loads(raw[6:])["last_cmd_seq"] == 1)
@@ -1487,3 +1488,102 @@ def test_keyboard_and_analog_override_respect_thresholds(open_host):
         host._step_driving_ticks(FIXED_DT)
         assert host.session.last_control.brake == 1
         assert host.driving.takeover.state == "MANUAL"
+
+
+def test_control_timeout_inhibits_acc_and_recovers_on_fresh_packet(open_host):
+    with open_host() as (host, client):
+        client.command("set_driving_system", driving_system=VehicleDrivingSystemProfile(
+            driver_policy_id="none", assist_mode="acc",
+        ).to_dict())
+        client.command("start_free_drive", map_id="coastal-corridor", traffic_count=0)
+        host.last_ctrl_time = perf_counter() - bridge.CONTROL_TIMEOUT_S
+        host._step_driving_ticks(FIXED_DT)
+        assert (host.session.last_control.throttle, host.session.last_control.brake) == (0.0, 0.0)
+        assert not host.driving.assist_active
+        client.control(keys=0)
+        host._step_driving_ticks(FIXED_DT)
+        assert host.session.last_control.throttle > 0.0 and host.driving.assist_active
+
+
+@pytest.mark.parametrize("map_id", ["mountain-touge", "metro-interchange"])
+def test_flagship_closed_maps_run_time_trial_without_first_tick_invalidation(open_host, map_id):
+    with open_host(map_id=map_id) as (host, client):
+        client.command("start_time_trial", map_id=map_id)
+        complete_countdown(host)
+        assert host.session.race.circuit.score_id == f"{map_id}-v1"
+        assert host.session.race.circuit.length > 4000.0
+        client.control(keys=1)
+        for _ in range(30):
+            host._step_driving_ticks(FIXED_DT)
+        assert not host.session.race.snapshot.invalidated, host.session.race.snapshot.invalid_reason
+
+
+def test_career_locked_weather_blocks_all_weather_commands_and_preserves_settings(open_host):
+    with open_host(map_id="mountain-touge") as (host, client):
+        client.command("set_weather_mode", mode="locked", chapter=1, instant=True)
+        assert host.settings_store.weather_chapter == 1
+        client.command("start_career", event_id="touge-storm-lap")
+        assert host._weather_snapshot.chapter_index == 3
+        client.command("set_weather_mode", mode="locked", chapter=1, instant=True)
+        assert host._weather_snapshot.chapter_index == 3
+        assert host._weather_event_override is True
+        client.command("set_weather_chapter", chapter=0, instant=True)
+        assert host._weather_snapshot.chapter_index == 3
+        assert host.settings_store.weather_chapter == 1
+
+
+def test_out_of_order_commands_monotonic_action_flag_and_driving_patch_merge(open_host):
+    with open_host() as (host, client):
+        # 1) 乱序命令不因后发命令先到而被吞掉，且返回 CMDACK
+        client.send(b'CMD 10 {"op":"set_music_context","context":"garage"}\n')
+        client.send(b'CMD 9 {"op":"toggle_unit"}\n')
+        client.pump()
+        client.receive(b"CMDACK 10")
+        client.receive(b"CMDACK 9")
+        client.seq = 10
+        client.send(b'CMD 11 {"op":"sync_state"}\n')
+        client.pump()
+        client.seq = 11
+        state = json.loads(
+            client.receive(b"STATE ", lambda p: json.loads(p[6:])["last_cmd_seq"] == 11)[6:]
+        )
+        assert state["settings"]["use_mph"] is True
+
+        # 2) 车库快点两个独立开关走补丁合并，后一包不覆写前一包
+        vid = host.vehicle.design_id
+        s1 = client.command("patch_driving_system", vehicle_id=vid, patch={"preset_name": "custom", "chassis": {"abs_enabled": False}})
+        s2 = client.command("patch_driving_system", vehicle_id=vid, patch={"preset_name": "custom", "chassis": {"tcs_enabled": False}})
+        assert s1["driving_system"]["chassis"]["abs_enabled"] is False
+        assert s2["driving_system"]["chassis"]["abs_enabled"] is False
+        assert s2["driving_system"]["chassis"]["tcs_enabled"] is False
+        # 过期车型 ID 补丁被忽略
+        s3 = client.command("patch_driving_system", vehicle_id="wrong-car-id", patch={"chassis": {"abs_enabled": True}})
+        assert s3["driving_system"]["chassis"]["abs_enabled"] is False
+
+        # 3) ActionFlag 乱序回放（10 -> 11 -> 10）不得再次翻转暂停状态
+        client.command("start_free_drive", map_id="coastal-corridor", traffic_count=0)
+        host._apply_control(0, 1, 10)
+        assert host.session.phase == Phase.PAUSED
+        host._apply_control(0, 1, 11)
+        assert host.session.phase == Phase.DRIVING
+        host._apply_control(0, 1, 10)
+        assert host.session.phase == Phase.DRIVING
+
+
+def test_round3_client_reconnect_config_ordering_and_auto_career_weather_lock(open_host):
+    with open_host(map_id="metro-interchange") as (host, _client):
+        # R3-02: 乱序到达的旧驾驶系统补丁不得覆盖较新的选择
+        vid = host.vehicle.design_id
+        host._apply_command(20, {"op": "patch_driving_system", "vehicle_id": vid, "patch": {"chassis": {"abs_enabled": False}}})
+        host._apply_command(19, {"op": "patch_driving_system", "vehicle_id": vid, "patch": {"chassis": {"abs_enabled": True}}})
+        assert host.vehicle.driving_profile.chassis.abs_enabled is False
+
+        # R3-01: 新 client_id 重连后重置序号窗口，seq=1 可正常生效
+        host._apply_command(1, {"op": "toggle_mute", "client_id": "ue5-restart-1"})
+        assert host.muted is True
+
+        # R3-03: 自动天时生涯（trilogy-final-cup）同样禁止赛中改天时
+        host._apply_command(2, {"op": "start_career", "event_id": "trilogy-final-cup", "client_id": "ue5-restart-1"})
+        before_ch = host._weather_snapshot.chapter_index
+        host._apply_command(3, {"op": "set_weather_chapter", "chapter": (before_ch + 2) % 7, "instant": True, "persist": False, "client_id": "ue5-restart-1"})
+        assert host._weather_snapshot.chapter_index == before_ch

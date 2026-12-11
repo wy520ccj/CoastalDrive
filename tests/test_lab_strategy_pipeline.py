@@ -230,19 +230,26 @@ def test_publish_evaluates_deploys_and_discovers_without_ml_frameworks(tmp_path)
     destination = tmp_path / "game-strategies"
     args = {"checkpoint": ckpt, "target_dir": destination, "display_name": "试验车巡航", "version": "1.0"}
     suite = _suite(tmp_path / "suite.json")
+    tiny = _suite(tmp_path / "tiny.json", route_m=0.01, duration_s=1.0)
+    with pytest.raises(ValueError, match="最低发布覆盖门槛"):
+        publish_strategy(**args, strategy_id="blocked-coverage", eval_suite=suite)
+    with pytest.raises(ValueError, match="参数无效"):
+        publish_strategy(**args, strategy_id="blocked-tiny", eval_suite=tiny, allow_custom_suite=True)
     block = _suite(tmp_path / "block.json", route_m=200, duration_s=0.1)
     with pytest.raises(ValueError, match="闭环评测未通过"):
-        publish_strategy(**args, strategy_id="blocked", eval_suite=block)
+        publish_strategy(**args, strategy_id="blocked", eval_suite=block, allow_custom_suite=True)
     assert not (destination / "blocked").exists()
     assert not (tmp_path / "published/blocked").exists()
     allowed = publish_strategy(**args, strategy_id="preview", eval_suite=block, allow_unvalidated=True)
     assert lab_registry.read_json(allowed / "eval_summary.json")["status"] == "unvalidated"
-    published = publish_strategy(**args, strategy_id="test-drive", eval_suite=suite)
+    published = publish_strategy(**args, strategy_id="test-drive", eval_suite=suite, allow_custom_suite=True)
     report = published / "report.html"
     assert report.is_file() and all(chr(c) not in report.read_text(encoding="utf-8") for c in (0x2022, 0x25CF, 0x25AA))
     manifest = lab_registry.read_json(published / "strategy.json")
     summary = lab_registry.read_json(published / "eval_summary.json")
     assert manifest["schema"] == "coastal-driving-strategy-v1"
+    assert manifest["supported_maps"] == [MAP]
+    assert manifest["supported_vehicles"] == [CAR]
     assert manifest["evaluation"]["status"] == summary["status"] == "validated"
     assert summary["episodes"][0]["seed"] == 41003
     assert summary["solver_emerg_count"] == 0 and summary["route_completion_pct"] == 100
@@ -404,3 +411,35 @@ def test_unnormalized_parent_keeps_raw_observation_contract():
     fitted, loss = fit_bc(obs, expert, cfg, parent=actor)
     assert loss == pytest.approx(0.0)
     np.testing.assert_allclose(fitted.predict(obs[0])[0], expert[0], rtol=0, atol=1e-7)
+
+
+def test_publish_coverage_gate_rejects_short_episode_splitting_and_corrupt_latest_resume(tmp_path):
+    from ads.evaluator import publish_coverage_failures
+    from tools.ads.train_ads_rl import _newest_valid_checkpoint
+
+    # R3-04: 200m 干地空路 + 5m 车流 + 5m 湿地不得绕过同回合完整工况门槛
+    split_cases = []
+    for mid in ("coastal-corridor", "mountain-touge", "metro-interchange"):
+        split_cases.extend([
+            {"map_id": mid, "seed": 20001, "traffic_count": 0, "asphalt_mu": 1.0, "route_m": 200.0, "duration_s": 20.0},
+            {"map_id": mid, "seed": 20002, "traffic_count": 4, "asphalt_mu": 1.0, "route_m": 5.0, "duration_s": 2.0},
+            {"map_id": mid, "seed": 20003, "traffic_count": 0, "asphalt_mu": 0.7, "route_m": 5.0, "duration_s": 2.0},
+        ])
+    failures = publish_coverage_failures(split_cases)
+    assert len(failures) >= 6
+
+    # R3-07: 最新检查点损坏时，_newest_valid_checkpoint 可回退定位到完好旧档
+    lab_registry.create_experiment(
+        "corrupt-latest", algorithm="BC", preset="fast", hyperparams={}, obs_contract="obs-44d-v2",
+        action_contract="direct-2d-v1", scenarios=[MAP], seed=1, git_commit="test", root=tmp_path,
+    )
+    c1 = lab_registry.save_checkpoint(
+        "corrupt-latest", 100, backend="numpy", root=tmp_path, rng_state={}, metrics={},
+        save_artifacts=lambda f: np.savez(f / "weights.npz", weights=np.zeros(1)),
+    )
+    c2 = lab_registry.save_checkpoint(
+        "corrupt-latest", 200, backend="numpy", root=tmp_path, rng_state={}, metrics={},
+        save_artifacts=lambda f: np.savez(f / "weights.npz", weights=np.ones(1)),
+    )
+    (c2 / "weights.npz").write_bytes(b"corrupted")
+    assert _newest_valid_checkpoint("corrupt-latest", root=tmp_path) == c1.resolve()

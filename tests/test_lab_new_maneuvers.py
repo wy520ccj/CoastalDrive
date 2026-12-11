@@ -238,9 +238,7 @@ def test_zero_speed_coastdown_reports_stopped():
 
 @pytest.mark.parametrize("source", ["truth", "sensor_ekf", "observer"])
 def test_coordinated_controller_independent_of_external_source(source, monkeypatch):
-    with monkeypatch.context() as external_missing:
-        external_missing.setattr("lab_experiment.Path.is_file", lambda _: False)
-        assert load_coordinated_controller().strategy == "D"
+    assert load_coordinated_controller().strategy == "D"
 
     def unexpected_legacy_load():
         pytest.fail("正常试验尝试加载仓库外控制器")

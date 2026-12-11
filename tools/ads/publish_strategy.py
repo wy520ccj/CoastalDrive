@@ -104,7 +104,8 @@ def _excluded_seeds(exp: dict, meta: dict, root: Path) -> set[int]:
 
 def publish_strategy(*, strategy_id: str, display_name: str, version: str, checkpoint: Path | None = None,
                      experiment: Path | None = None, target_dir: Path | None = None, builtin: bool = False,
-                     eval_suite=FLAGSHIP_EVAL_SUITE, allow_unvalidated: bool = False) -> Path:
+                     eval_suite=FLAGSHIP_EVAL_SUITE, allow_unvalidated: bool = False,
+                     allow_custom_suite: bool = False) -> Path:
     if (checkpoint is None) == (experiment is None):
         raise ValueError("须指定一个 checkpoint 或 experiment")
     if builtin and target_dir is not None:
@@ -170,11 +171,23 @@ def publish_strategy(*, strategy_id: str, display_name: str, version: str, check
         }
         lab_registry.write_json(pending / "strategy.json", manifest)
         catalog = _check_catalog(work, key)
-        evaluation = evaluate_published_strategy(catalog, key, suite=eval_suite, excluded_seeds=excluded_seeds)
+        evaluation = evaluate_published_strategy(
+            catalog,
+            key,
+            suite=eval_suite,
+            excluded_seeds=excluded_seeds,
+            require_full_coverage=not (allow_unvalidated or allow_custom_suite),
+        )
         if evaluation["status"] != "validated" and not allow_unvalidated:
             raise ValueError("闭环评测未通过，发布已拒绝：" + "；".join(evaluation["failures"]))
+        if not evaluation.get("full_publish_coverage", False):
+            # 仅覆盖部分地图或工况的诊断套件不得宣称支持全图全车
+            manifest["supported_maps"] = list(evaluation.get("validated_maps", [])) or sorted(
+                {ep["map_id"] for ep in evaluation["episodes"]}
+            )
+            manifest["supported_vehicles"] = [evaluation["vehicle_id"]]
         manifest["evaluation"] = {k: evaluation[k] for k in (
-            "status", "suite", "vehicle_id", "failures", *PUBLISH_EVAL_THRESHOLDS
+            "status", "suite", "vehicle_id", "full_publish_coverage", "failures", *PUBLISH_EVAL_THRESHOLDS
         )}
         manifest["eval_summary"] = f'{evaluation["status"]} / {evaluation["mean_score"]:.1f}/100'
         lab_registry.write_json(pending / "eval_summary.json", evaluation)

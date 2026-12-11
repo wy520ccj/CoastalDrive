@@ -245,6 +245,12 @@ def extract_observation_from_raw(raw, road, *, asphalt_mu: float = 1.0, extra_ne
     return obs
 
 
+def extract_sim_observation_44d(sim, *, extra_neighbors=()) -> np.ndarray:
+    """统一 44 维观测入口：强制读取含局部表面区的有效附着系数，保证训练/评测/实驾逐维一致。"""
+    mu = float(sim.effective_asphalt_mu())
+    return extract_observation_from_raw(sim._raw, sim.road, asphalt_mu=mu, extra_neighbors=extra_neighbors)
+
+
 def extract_observation_from_snapshot(snapshot, road, *, asphalt_mu: float = 1.0) -> np.ndarray:
     """从标准 Snapshot 提取 44 维 v2 观测，供 UE5 宿主 AIController 兜底使用。"""
     obs = np.zeros(OBS_DIM, dtype=np.float32)

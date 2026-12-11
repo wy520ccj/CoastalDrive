@@ -230,3 +230,67 @@ def test_ue5_game_host_four_seasons_commands(tmp_path: Path, monkeypatch) -> Non
         assert host._weather_snapshot.locked is False
     finally:
         host.close()
+
+
+def test_weather_thunder_is_consumed_once_and_cleared_on_instant_switch():
+    from audio.weather import WeatherAudio
+    from dynamic_weather import DynamicWeatherDirector
+
+    class _Clip:
+        def __init__(self):
+            self.plays = 0
+
+        def setLoop(self, _):
+            pass
+
+        def setVolume(self, _):
+            pass
+
+        def setPlayRate(self, _):
+            pass
+
+        def setBalance(self, _):
+            pass
+
+        def stop(self):
+            pass
+
+        def play(self):
+            self.plays += 1
+
+    director = DynamicWeatherDirector(seed=53)
+    director.set_chapter(3, instant=True)
+    director.trigger_lightning_now(distance_m=171.5)
+    snap = None
+    for _ in range(15):
+        snap = director.update(0.05, driving=True)
+        if snap.thunder_trigger:
+            break
+    assert snap is not None and snap.thunder_trigger and snap.thunder_seq > 0
+
+    audio = WeatherAudio.__new__(WeatherAudio)
+    clip = _Clip()
+    audio.rain = None
+    audio.wind = None
+    audio.thunders = (clip,)
+    audio.thunder_tiers = {0: (clip,), 1: (clip,), 2: (clip,)}
+    audio._rain_level = 0.0
+    audio._wind_level = 0.0
+    audio._playing_loops = False
+    audio._tier_cursors = {0: 0, 1: 0, 2: 0}
+    audio._duck_hold_s = 0.0
+    audio._duck_depth = 0.0
+    audio._duck_current = 1.0
+    audio._last_thunder_key = None
+
+    audio.update(snap, 0.03, 1.0, True)
+    audio.update(snap, 0.03, 1.0, True)
+    assert clip.plays == 1
+
+    # 雷暴急切晴章后，旧待播雷声与闪光均应立即作废
+    director.trigger_lightning_now(distance_m=343.0)
+    clear_snap = director.set_chapter(0, instant=True)
+    assert clear_snap.lightning_flash == 0.0
+    for _ in range(30):
+        s = director.update(0.05, driving=True)
+        assert not s.thunder_trigger and s.lightning_flash == 0.0

@@ -491,6 +491,42 @@ PUBLISH_EVAL_THRESHOLDS = {
     "mean_score": 75.0, "route_completion_pct": 95.0, "collision_rate_pct": 0.0,
     "min_ttc_s": 1.5, "rms_lat_jerk_mps3": 10.0, "rms_lon_jerk_mps3": 10.0, "solver_emerg_count": 0,
 }
+PUBLISH_MIN_ROUTE_M = 200.0
+PUBLISH_MIN_DURATION_S = 10.0
+PUBLISH_MIN_TRAFFIC = 2
+PUBLISH_MAX_WET_MU = 0.80
+
+
+def publish_coverage_failures(cases: list[dict]) -> list[str]:
+    """按地图与工况组合校验最低发布门槛，防止用极短回合拼凑车流与湿地覆盖。"""
+    failures: list[str] = []
+    maps_present = {case["map_id"] for case in cases}
+    missing_maps = sorted(set(_FLAGSHIP_ROADS) - maps_present)
+    if missing_maps:
+        failures.append(f"缺少旗舰地图覆盖：{', '.join(missing_maps)}")
+    for map_id in sorted(maps_present):
+        map_cases = [case for case in cases if case["map_id"] == map_id]
+        qualified_traffic = [
+            case for case in map_cases
+            if float(case["route_m"]) >= PUBLISH_MIN_ROUTE_M
+            and float(case["duration_s"]) >= PUBLISH_MIN_DURATION_S
+            and int(case["traffic_count"]) >= PUBLISH_MIN_TRAFFIC
+        ]
+        if not qualified_traffic:
+            failures.append(
+                f"{map_id} 缺少完整达标车流工况（须同回合满足里程 >= {PUBLISH_MIN_ROUTE_M:g} m、"
+                f"时长 >= {PUBLISH_MIN_DURATION_S:g} s 且车流 >= {PUBLISH_MIN_TRAFFIC}）"
+            )
+        qualified_wet = [
+            case for case in qualified_traffic
+            if float(case["asphalt_mu"]) <= PUBLISH_MAX_WET_MU
+        ]
+        if not qualified_wet:
+            failures.append(
+                f"{map_id} 缺少完整达标湿滑车流工况（须同回合满足里程 >= {PUBLISH_MIN_ROUTE_M:g} m、"
+                f"车流 >= {PUBLISH_MIN_TRAFFIC} 且 μ <= {PUBLISH_MAX_WET_MU:g}）"
+            )
+    return failures
 
 
 def load_publish_suite(suite) -> tuple[str, list[dict]]:
@@ -516,7 +552,7 @@ def _evaluate_runtime_episode(catalog, profile, vehicle_id: str, case: dict) -> 
     route_m, duration_s = case["route_m"], case["duration_s"]
     count, mu = case["traffic_count"], case["asphalt_mu"]
     if not (type(count) is int and 0 <= count <= 30 and 0.25 <= mu <= 1.3
-            and math.isfinite(route_m) and route_m > 0 and math.isfinite(duration_s) and duration_s >= 0.05):
+            and math.isfinite(route_m) and route_m >= 5.0 and math.isfinite(duration_s) and duration_s >= 0.05):
         raise ValueError(f"发布评测工况参数无效：{case}")
     sim = FastGameSimulation(
         seed, track=track, road_shape=shape, traffic_count=count, asphalt_mu=mu,
@@ -581,7 +617,8 @@ def _evaluate_runtime_episode(catalog, profile, vehicle_id: str, case: dict) -> 
 
 
 def evaluate_published_strategy(catalog, strategy_id: str, *, suite=FLAGSHIP_EVAL_SUITE,
-                                excluded_seeds=(), vehicle_id="gr86-2022-premium-6mt") -> dict:
+                                excluded_seeds=(), vehicle_id="gr86-2022-premium-6mt",
+                                require_full_coverage: bool = False) -> dict:
     """对实际 Game 推理包按 120 Hz 物理步进闭环评测。"""
     from driving_systems.profile import VehicleDrivingSystemProfile
 
@@ -600,6 +637,9 @@ def evaluate_published_strategy(catalog, strategy_id: str, *, suite=FLAGSHIP_EVA
         raise ValueError("发布评测须使用独立的留出种子（至少 10000，且未用于训练）")
     if len({(case["map_id"], case["seed"]) for case in cases}) != len(cases):
         raise ValueError("评测套件含重复场景与种子")
+    coverage_failures = publish_coverage_failures(cases)
+    if require_full_coverage and coverage_failures:
+        raise ValueError("发布评测套件未满足最低发布覆盖门槛：" + "；".join(coverage_failures))
     episodes = [_evaluate_runtime_episode(catalog, profile, vehicle_id, case) for case in cases]
     metrics = {
         "mean_score": float(np.mean([e["score"] for e in episodes])),
@@ -620,9 +660,18 @@ def evaluate_published_strategy(catalog, strategy_id: str, *, suite=FLAGSHIP_EVA
         f'{ep["map_id"]}/{ep["seed"]} {ep["termination_reason"]}' for ep in episodes
         if ep["termination_reason"] != "route_complete"
     )
+    validated_maps = sorted({
+        map_id for map_id in {ep["map_id"] for ep in episodes}
+        if all(
+            ep["termination_reason"] == "route_complete" and not ep["collision"]
+            for ep in episodes if ep["map_id"] == map_id
+        )
+    })
     return {
         "schema": "coastal-lab-publish-eval-v1", "suite": name, "vehicle_id": vehicle_id,
         "status": "unvalidated" if failures else "validated", **metrics,
+        "full_publish_coverage": not coverage_failures, "coverage_failures": coverage_failures,
+        "validated_maps": validated_maps,
         "thresholds": PUBLISH_EVAL_THRESHOLDS, "episodes": episodes, "failures": failures,
         "created_utc": datetime.now(UTC).isoformat(),
     }

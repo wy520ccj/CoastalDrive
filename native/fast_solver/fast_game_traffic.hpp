@@ -704,7 +704,11 @@ public:
         }
     }
 
-    bool is_recovery_clear(double x, double y, double heading_deg, double half_w, double half_l) const {
+    static bool vertical_overlaps(double z_a, double z_b, double max_gap = 2.6) {
+        return std::abs(z_a - z_b) <= max_gap;
+    }
+
+    bool is_recovery_clear(double x, double y, double z, double heading_deg, double half_w, double half_l) const {
         const double h = heading_deg * kDegToRad;
         const double ch = std::cos(h), sh = std::sin(h);
         const Obb2D target{x, y, {ch, sh}, {-sh, ch},
@@ -712,12 +716,23 @@ public:
                           (half_l > 0. ? half_l : spec_.half_length) + 2.5};
         for (const auto& agent : agents_) {
             if (!agent.active) continue;
+            if (!vertical_overlaps(z, agent.z)) continue;
             const double npc_h = agent.heading * kDegToRad;
             const double npc_ch = std::cos(npc_h), npc_sh = std::sin(npc_h);
             const Obb2D npc{agent.x, agent.y, {npc_ch, npc_sh}, {-npc_sh, npc_ch},
                             spec_.half_width, spec_.half_length};
             double nx, ny, depth;
             if (obb_overlap_2d(target, npc, nx, ny, depth)) return false;
+        }
+        for (const auto& racer : racers_) {
+            if (!racer.active) continue;
+            if (!vertical_overlaps(z, racer.z)) continue;
+            const double rh = racer.heading * kDegToRad;
+            const double rch = std::cos(rh), rsh = std::sin(rh);
+            const Obb2D robb{racer.x, racer.y, {rch, rsh}, {-rsh, rch},
+                             racer_spec_.half_width, racer_spec_.half_length};
+            double nx, ny, depth;
+            if (obb_overlap_2d(target, robb, nx, ny, depth)) return false;
         }
         return true;
     }
@@ -1255,6 +1270,7 @@ public:
         for (std::size_t idx = 0; idx < agents_.size(); ++idx) {
             auto& a = agents_[idx];
             if (!a.active) continue;
+            if (!vertical_overlaps(player_ref[2], a.z)) continue;
             const double dx = player_ref[0] - a.x;
             const double dy = player_ref[1] - a.y;
             if (dx * dx + dy * dy > 49.0) continue;
@@ -1326,6 +1342,7 @@ public:
         for (std::size_t idx = 0; idx < racers_.size(); ++idx) {
             auto& r = racers_[idx];
             if (!r.active) continue;
+            if (!vertical_overlaps(player_ref[2], r.z)) continue;
             const double dx = player_ref[0] - r.x;
             const double dy = player_ref[1] - r.y;
             if (dx * dx + dy * dy > 49.0) continue;
@@ -1407,6 +1424,7 @@ public:
             for (std::size_t j = i + 1; j < rn; ++j) {
                 auto& b = racers_[j];
                 if (!b.active) continue;
+                if (!vertical_overlaps(a.z, b.z)) continue;
                 const double dx = a.x - b.x, dy = a.y - b.y;
                 if (dx * dx + dy * dy > 36.0) continue;
                 const double hb = b.heading * kDegToRad;
@@ -1448,6 +1466,7 @@ public:
             for (std::size_t j = 0; j < n; ++j) {
                 auto& b = agents_[j];
                 if (!b.active) continue;
+                if (!vertical_overlaps(r.z, b.z)) continue;
                 const double dx = r.x - b.x, dy = r.y - b.y;
                 if (dx * dx + dy * dy > 36.0) continue;
                 const double hb = b.heading * kDegToRad;
@@ -1488,6 +1507,7 @@ public:
             for (std::size_t j = i + 1; j < n; ++j) {
                 auto& b = agents_[j];
                 if (!b.active) continue;
+                if (!vertical_overlaps(a.z, b.z)) continue;
                 const double dx = a.x - b.x, dy = a.y - b.y;
                 if (dx * dx + dy * dy > 36.0) continue;
                 const double hb = b.heading * kDegToRad;

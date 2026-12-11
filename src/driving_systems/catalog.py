@@ -13,6 +13,11 @@ import numpy as np
 from ads.stack import VECTOR_OBS_DIM, NumpyMLPModel
 from ai.observation import OBS_DIM, OBS_VERSION
 from ai.policy_runtime import MLPPolicyRuntime
+from chassis_registry import (
+    chassis_controller_catalog_rows,
+    chassis_modes_map,
+    refresh_chassis_registry,
+)
 from paths import resource_root, user_data
 
 SCHEMA = "coastal-driving-strategy-v1"
@@ -24,17 +29,11 @@ ACTION_KINDS = {
     "residual-frenet-2d-v1": "residual",
     "planner-driven-v1": "planner_driven",
 }
-PLANNERS = {"none": "关闭", "frenet_lattice": "Frenet 格点规划"}
+PLANNERS = {"none": "关闭", "frenet_lattice": "Frenet 规划"}
 TRACKERS = {"none": "关闭", "mpc": "MPC", "pure_pursuit": "Pure Pursuit", "stanley": "Stanley"}
 ASSIST_MODES = {"none": "关闭", "acc": "ACC 自适应巡航", "lka": "LKA 车道保持"}
-CHASSIS_MODES = {
-    "stock_esc": "原厂 ABS/TCS/ESC",
-    "coord_abs_dyc:v4.0:truth": "协调 ABS-DYC v4.0 · 真值",
-    "coord_abs_dyc:v4.0:sensor_ekf": "协调 ABS-DYC v4.0 · 传感器 EKF",
-    "coord_abs_dyc:v4.0:observer": "协调 ABS-DYC v4.0 · 观测器",
-    "coord_abs_dyc:v3.0:truth": "协调 ABS-DYC v3.0 · 真值",
-}
-PRESET_LABELS = {"stock": "原厂", "sport": "运动", "ai_cruise": "AI 巡航", "lab_custom": "试验台自定义"}
+CHASSIS_MODES = chassis_modes_map()
+PRESET_LABELS = {"stock": "原厂", "sport": "运动", "ai_cruise": "智驾巡航", "lab_custom": "试验台方案"}
 WEIGHT_FORMATS = ("numpy_mlp_v2", "numpy_mlp_v1")
 
 
@@ -82,7 +81,7 @@ def _validate_manifest(entry: StrategyEntry) -> None:
             raise ValueError(f"策略字段 {key} 无效")
     for key in ("eval_summary", "requires_planner"):
         if key in data and not isinstance(data[key], str):
-            raise ValueError(f"???? {key} ?????")
+            raise ValueError(f"策略字段 {key} 须为字符串")
     fmt, action = data["runtime_format"], data["action_contract"]
     if action not in ACTION_KINDS or fmt not in (*WEIGHT_FORMATS, "builtin_rule", "builtin_planner_stack"):
         raise ValueError(f"未知策略运行或动作契约：{fmt} / {action}")
@@ -93,7 +92,7 @@ def _validate_manifest(entry: StrategyEntry) -> None:
     for key in ("supported_vehicles", "supported_maps"):
         _string_list(data, key, ["*"])
     if action == "direct-2d-v1" and data.get("requires_planner", "none") != "none":
-        raise ValueError("?????????????")
+        raise ValueError("直接控制策略不能绑定规划器")
     if action != "direct-2d-v1":
         trackers = _string_list(data, "compatible_trackers", [])
         if data.get("requires_planner") != "frenet_lattice" or not trackers or any(
@@ -216,6 +215,7 @@ class StrategyCatalog:
                     )
                 entries[key] = entry
         self.strategies = entries
+        refresh_chassis_registry()
 
     def to_dict(self) -> dict:
         return {
@@ -223,11 +223,12 @@ class StrategyCatalog:
                 {"id": "none", "display_name": "人工驾驶", "compatible": True, "source": "builtin"},
                 *(entry.to_dict() for entry in self.strategies.values()),
             ],
+            "chassis_controllers": chassis_controller_catalog_rows(),
             **{
                 key: [{"id": item, "display_name": label} for item, label in options.items()]
                 for key, options in (
                     ("planners", PLANNERS), ("trackers", TRACKERS), ("assist_modes", ASSIST_MODES),
-                    ("chassis_modes", CHASSIS_MODES), ("presets", PRESET_LABELS),
+                    ("chassis_modes", chassis_modes_map()), ("presets", PRESET_LABELS),
                 )
             },
         }

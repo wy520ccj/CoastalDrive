@@ -210,12 +210,27 @@ class RaceTracker:
         """沿环路展开的有符号进度；倒车不会增加规定圈长。"""
         return self._distance
 
-    def begin(self, progress=0.0, *, start_time=None):
-        point = self.circuit.point_at(progress)
-        self._previous_position = (point.x, point.y, point.z + 0.42)
-        self._previous_progress = progress
+    def _project(self, position):
+        if len(position) >= 3:
+            try:
+                return self.circuit.project(position[0], position[1], position[2])
+            except TypeError:
+                pass
+        return self.circuit.project(position[0], position[1])
+
+    def begin(self, progress=0.0, *, start_time=None, position=None):
+        if position is not None:
+            _, _, proj_progress = self._project(position)
+            self._previous_position = tuple(position)
+            self._previous_progress = proj_progress if progress == 0.0 else progress
+        else:
+            point = self.circuit.point_at(progress)
+            self._previous_position = (point.x, point.y, point.z + 0.42)
+            self._previous_progress = progress
         self._distance = self._furthest = 0.0
-        self.snapshot = replace(self.snapshot, running=True, progress=progress, start_time=start_time)
+        self.snapshot = replace(
+            self.snapshot, running=True, progress=self._previous_progress, start_time=start_time,
+        )
 
     def _invalidate(self, reason):
         if not self.snapshot.invalidated:
@@ -226,7 +241,7 @@ class RaceTracker:
             self._invalidate("车辆复位")
         if state is not None and self.circuit is not None:
             self._previous_position = state.player.position
-            self._previous_progress = self.circuit.project(*state.player.position[:2])[2]
+            self._previous_progress = self._project(state.player.position)[2]
 
     def _crossing(self, distance, position):
         gate = self.circuit.point_at(distance)
@@ -241,7 +256,7 @@ class RaceTracker:
         fraction = -before / (after - before)
         x, y, z = (a + (b - a) * fraction for a, b in zip(self._previous_position, position))
         lateral = (x - gate.x) * math.cos(angle) + (y - gate.y) * math.sin(angle)
-        if abs(lateral) > self.circuit.half_width or not -0.2 <= z - gate.z <= 1.5:
+        if abs(lateral) > self.circuit.half_width or not -0.6 <= z - gate.z <= 2.0:
             return None
         return fraction
 
@@ -249,7 +264,7 @@ class RaceTracker:
         if self.snapshot.mode != GameMode.TIME_TRIAL or not self.snapshot.running:
             return
         position = state.player.position
-        point, lateral, progress = self.circuit.project(*position[:2])
+        point, lateral, progress = self._project(position)
         if reset:
             self.reset_player(state)
             self.snapshot = replace(

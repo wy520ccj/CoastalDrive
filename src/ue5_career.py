@@ -264,6 +264,49 @@ def resolve_ue5_event_id(event_id: str | None) -> str:
     return UE5_EVENTS[0].id
 
 
+MAX_CAREER_CREDITS = 2_000_000_000
+
+
+def _is_finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _sanitize_json_value(value):
+    """递归过滤非有限浮点与超大整数，防止旧历史副本夹带脏值导致后续 allow_nan=False 存盘永久失败。"""
+    if value is None or isinstance(value, (bool, str)):
+        return value, False
+    if isinstance(value, (int, float)):
+        if _is_finite_number(value):
+            return value, False
+        return None, True
+    if isinstance(value, list):
+        out = []
+        dropped = False
+        for item in value:
+            clean, item_dropped = _sanitize_json_value(item)
+            if item_dropped:
+                dropped = True
+            else:
+                out.append(clean)
+        return out, dropped
+    if isinstance(value, dict):
+        out = {}
+        dropped = False
+        for k, v in value.items():
+            clean, item_dropped = _sanitize_json_value(v)
+            if item_dropped:
+                dropped = True
+            else:
+                out[str(k)] = clean
+        return out, dropped
+    return None, True
+
+
 class UE5CareerProgress:
     """UE5 旗舰生涯 v3 进度存档（自动无损迁移旧版 career.json 积分与已购改装件）。"""
 
@@ -290,8 +333,12 @@ class UE5CareerProgress:
             return
 
         ver = raw.get("version")
-        if ver not in (1, 2, 3) or type(raw.get("credits")) is not int or raw["credits"] < 0:
-            self.notice, self.blocked = "生涯存档版本或积分无效，原文件已保留", True
+        if (
+            ver not in (1, 2, 3)
+            or type(raw.get("credits")) is not int
+            or not (0 <= raw["credits"] <= MAX_CAREER_CREDITS)
+        ):
+            self.notice, self.blocked = "生涯存档版本或积分无效（超出允许范围），原文件已保留", True
             return
         if not isinstance(raw.get("records"), dict) or not isinstance(raw.get("owned"), list):
             self.notice, self.blocked = "生涯存档记录格式无效，原文件已保留", True
@@ -300,30 +347,37 @@ class UE5CareerProgress:
         self.credits = int(raw["credits"])
         self.owned = {str(p) for p in raw["owned"] if str(p) in PART_BY_ID}
         if isinstance(raw.get("legacy_records"), dict):
-            self.legacy_records = dict(raw["legacy_records"])
+            cleaned_legacy, dropped_legacy = _sanitize_json_value(raw["legacy_records"])
+            self.legacy_records = cleaned_legacy if isinstance(cleaned_legacy, dict) else {}
+            if dropped_legacy:
+                self.notice = "历史生涯备份含无效数值，已隔离异常项并保留有效记录。"
 
         if ver in (1, 2):
-            # 旧版 6 赛存档无损迁移：保留全部积分、已购件与历史记录副本，并将已获星赛事迁移至对应新赛
-            self.legacy_records = dict(raw["records"])
+            # 旧版 6 赛存档无损迁移：保留全部积分、已购件与清洗后的历史记录副本，并将已获星赛事迁移至对应新赛
+            cleaned_legacy, dropped_legacy = _sanitize_json_value(raw["records"])
+            self.legacy_records = cleaned_legacy if isinstance(cleaned_legacy, dict) else {}
             for old_id, rec in raw["records"].items():
                 if not isinstance(rec, dict):
                     continue
                 stars = rec.get("stars")
                 sec = rec.get("seconds")
-                if type(stars) is int and 1 <= stars <= 3 and isinstance(sec, (int, float)) and math.isfinite(sec) and sec > 0:
+                if type(stars) is int and 1 <= stars <= 3 and _is_finite_number(sec) and float(sec) > 0:
                     mapped = LEGACY_EVENT_ALIASES.get(str(old_id))
                     if mapped and mapped in UE5_EVENT_BY_ID:
                         prev = self.records.get(mapped)
                         if prev is None or stars > prev.get("stars", 0):
                             self.records[mapped] = {"stars": stars, "seconds": float(sec)}
-            self.notice = "已将原生涯积分与记录无损升级至三大旗舰世界新版生涯。"
+            if dropped_legacy:
+                self.notice = "已迁移旧版生涯存档，并隔离异常项。"
+            else:
+                self.notice = "已自动迁移旧版生涯存档。"
         else:
             for key, rec in raw["records"].items():
                 if key not in UE5_EVENT_BY_ID or not isinstance(rec, dict):
                     continue
                 stars = rec.get("stars")
                 sec = rec.get("seconds")
-                if type(stars) is int and 1 <= stars <= 3 and isinstance(sec, (int, float)) and math.isfinite(sec) and sec > 0:
+                if type(stars) is int and 1 <= stars <= 3 and _is_finite_number(sec) and float(sec) > 0:
                     self.records[key] = {"stars": stars, "seconds": float(sec)}
 
     @property
@@ -354,12 +408,13 @@ class UE5CareerProgress:
                 raise ValueError("原生涯文件未能读取，未覆盖原文件")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
+            safe_credits = max(0, min(MAX_CAREER_CREDITS, int(credits)))
             payload = {
                 "version": 3,
                 "records": records,
                 "legacy_records": self.legacy_records,
                 "owned": sorted(owned),
-                "credits": int(credits),
+                "credits": safe_credits,
             }
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
             tmp.replace(self.path)

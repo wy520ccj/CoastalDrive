@@ -247,14 +247,21 @@ def load_checkpoint_meta(folder: Path, *, staged: bool = False) -> dict:
     return meta
 
 
-def latest_checkpoint(exp_id: str | Path, *, root: Path = LAB_ROOT) -> Path:
+def list_checkpoints(exp_id: str | Path, *, root: Path = LAB_ROOT) -> list[tuple[int, Path]]:
     folder = exp_id if isinstance(exp_id, Path) else Path(root) / "experiments" / checked_id(exp_id)
     meta = load_experiment(folder)
     parent = folder.parent.parent / "checkpoints" / meta["exp_id"]
-    candidates = [
-        (int(path.name[5:]), path) for path in parent.glob("step_*")
+    return sorted(
+        (int(path.name[5:]), path)
+        for path in parent.glob("step_*")
         if path.is_dir() and re.fullmatch(r"step_[1-9][0-9]*", path.name)
-    ]
+    )
+
+
+def latest_checkpoint(exp_id: str | Path, *, root: Path = LAB_ROOT) -> Path:
+    folder = exp_id if isinstance(exp_id, Path) else Path(root) / "experiments" / checked_id(exp_id)
+    meta = load_experiment(folder)
+    candidates = list_checkpoints(folder, root=root)
     if not candidates:
         raise ValueError(f"实验缺少有效的最新检查点：{folder}")
     timesteps, path = max(candidates)

@@ -23,6 +23,7 @@ from challenge_scores import ChallengeScores
 from challenge_trace import ChallengeTrace
 from controls import Controller, KeyboardController
 from driving_modes import DrivingMode
+from flagship_roads import FLAGSHIP_ROAD_BUILDERS
 from highway_map import HIGHWAY_LENGTH
 from highway_run import TRAFFIC_DENSITIES, HighwayRun
 from lap_ghost import GhostRecorder, ghost_context, load_ghost, record_context, save_ghost
@@ -33,7 +34,7 @@ from session_clock import SessionClock
 from simulation import FIXED_DT, Control, Simulation, interpolate
 from slalom_lesson import SLALOM_MODES, SlalomScores
 from sprint_routes import SPRINT_ROUTES
-from tracks import get_track
+from tracks import flagship_circuit, get_track
 from ue5_career import UE5_EVENT_BY_ID
 
 
@@ -350,8 +351,13 @@ class Session:
             self._settling_initial = False
         self.mode = chosen_mode
         self.simulation.set_checkpoint_frames_enabled(self.mode == GameMode.TIME_TRIAL)
+        circuit = (
+            flagship_circuit(self.road_shape)
+            if self.mode == GameMode.TIME_TRIAL and self.road_shape in FLAGSHIP_ROAD_BUILDERS
+            else self.track.circuit
+        )
         self.race.start(
-            self.mode, circuit=self.track.circuit,
+            self.mode, circuit=circuit,
             score_variant=self.score_variant(), record_scores=challenge_spec is None,
         )
         self.reference_ghost = None
@@ -484,7 +490,7 @@ class Session:
             )
         else:
             state = self.simulation.snapshot()
-            self.race.begin(start_time=state.time)
+            self.race.begin(start_time=state.time, position=state.player.position)
             if self.mode == GameMode.TIME_TRIAL and self.ghost_conditions is not None:
                 self.ghost_recording = GhostRecorder(state, self.ghost_conditions)
         if self.challenge_spec is not None:

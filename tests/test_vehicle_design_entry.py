@@ -1,4 +1,4 @@
-"""启动工程选择必须同时到达可选外观和唯一Session硬件。"""
+"""启动工程选择必须同时到达可选外观和唯一试验台入口。"""
 
 import sys
 import types
@@ -24,57 +24,49 @@ def test_unknown_design_is_not_replaced_by_another_car():
         vehicle_for_design("unknown", "sports")
 
 
-@pytest.mark.parametrize("mode", ("game", "simulation"))
-def test_window_entry_passes_explicit_gr86_to_application(monkeypatch, mode):
+def test_lab_entry_passes_explicit_gr86_to_vehicle_lab(monkeypatch):
     import main
 
     created = []
+    events = []
 
-    class Application:
+    class FakeLab:
         def __init__(self, **kwargs):
             created.append(kwargs)
-            self.next_workspace = None
-            self.workspace_vehicle = kwargs["workspace_vehicle"]
-            self.next_drive = False
+            self.engine = types.SimpleNamespace(run=lambda: events.append("run"))
 
-        def run(self):
-            pass
+        def close(self):
+            events.append("close")
 
-        def close_game(self):
-            pass
-
-    module = types.ModuleType("application")
-    module.CoastalDrive = Application
-    monkeypatch.setitem(sys.modules, "application", module)
-    monkeypatch.setattr(sys, "argv", ["coastaldrive", "--vehicle-design", "gr86-2022-premium-6mt",
-                                    "--driving-mode", mode])
+    module = types.ModuleType("lab_application")
+    module.VehicleLab = FakeLab
+    monkeypatch.setitem(sys.modules, "lab_application", module)
+    monkeypatch.setattr(sys, "argv", ["coastaldrive", "--lab", "--vehicle-design", "gr86-2022-premium-6mt"])
     assert main.main() == 0
-    assert created[0]["vehicle_design_id"] == "gr86-2022-premium-6mt"
-    assert created[0]["driving_mode"].value == mode
+    assert created[0]["workspace_vehicle"].design_id == "gr86-2022-premium-6mt"
+    assert events == ["run", "close"]
 
 
-def test_lab_entry_uses_one_application_window(monkeypatch):
+def test_lab_entry_defaults_to_reference_rwd_when_no_workspace_vehicle(monkeypatch):
     import main
     from vehicle_workspace import WorkspaceVehicle
 
+    created = []
     events = []
 
-    class Application:
+    class FakeLab:
         def __init__(self, **kwargs):
-            assert kwargs["startup_workspace"] == "lab"
-            assert kwargs["workspace_vehicle"].design_id == "reference-rwd"
-            events.append("open")
+            created.append(kwargs)
+            self.engine = types.SimpleNamespace(run=lambda: events.append("run"))
 
-        def run(self):
-            events.append("run")
-
-        def close_game(self):
+        def close(self):
             events.append("close")
 
-    module = types.ModuleType("application")
-    module.CoastalDrive = Application
-    monkeypatch.setitem(sys.modules, "application", module)
+    module = types.ModuleType("lab_application")
+    module.VehicleLab = FakeLab
+    monkeypatch.setitem(sys.modules, "lab_application", module)
     monkeypatch.setattr(WorkspaceVehicle, "load", lambda: None)
     monkeypatch.setattr(sys, "argv", ["coastaldrive", "--lab"])
     assert main.main() == 0
-    assert events == ["open", "run", "close"]
+    assert created[0]["workspace_vehicle"].design_id == "reference-rwd"
+    assert events == ["run", "close"]

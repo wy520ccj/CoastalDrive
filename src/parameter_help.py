@@ -13,7 +13,7 @@ EDITOR_INFO = {
     "mu": ("主路面附着系数", "1", "附着边界条件", "D = μ·Fn·(Fn/Fn0)^(pD−1)。", "定义当前路面—轮胎界面的标称峰值附着系数；纵向力 Fx 与侧向力 Fy 共享联合滑移摩擦圆预算。", "src/tire_properties.py · tire_grip"),
     "right_mu": ("右侧路面附着系数", "1", "对开路面条件", "当接地点横向坐标 x ≥ 分界线时采用右侧附着系数。", "适用于对开附着制动与对接附着弯道制动工况，按轮胎实际接地点空间坐标动态判定路面区域。", "src/lab_experiment.py · LabExperiment.__init__"),
     "duration": ("试验时长", "s", "终止条件", "Δt = 1/120 s，t_n = n·Δt；当 t_n ≥ T 时终止试验。", "采用 120 Hz 固定仿真时间步长，每步内部按配置执行多子步机械求解。", "src/lab_experiment.py · step / advance"),
-    "onset": ("输入起始时刻", "s", "激励时序", "转向工况于 t0 时刻施加转角；延迟制动工况于 t0 时刻施加全制动请求。", "正弦转向频率固定为 0.5 Hz；制动压力与 ABS 响应由液压执行器及轮速闭环动力学决定。", "src/lab_experiment.py · command_at"),
+    "onset": ("输入起始时刻", "s", "激励时序", "转向工况于 t0 时刻施加转角；延迟制动工况于 t0 时刻施加制动请求。", "制动压力与 ABS 响应由液压执行器及轮速闭环动力学决定。", "src/lab_experiment.py · command_at"),
     "steer": ("目标前轮中心转角", "deg", "转向激励输入", "R = L / tanδ；δL/R = atan[L / (R ± tf/2)]。", "表示虚拟前轴中心车轮转角（非方向盘转角），经转向齿条限位与二阶响应后按阿克曼几何分配至左右前轮。", "src/vehicle_steering.py · SteeringRack.advance / wheel_angles"),
     "cg": ("整车质心高度", "m", "整车几何输入", "稳态纵向轴荷转移估算式：ΔFz ≈ m·hg·ax / L。", "决定车身质心相对悬架上支点的垂向偏置；瞬时四轮法向载荷由耦合悬架动力学求解得出，修改质心高度时车身转动惯量保持独立配置。", "src/vehicle_config.py · wheel_hubs；src/vehicle_suspension.py"),
     "radius": ("目标定圆半径", "m", "参考路径参数", "参考前轮角 δref = atan(L/R)；路径跟踪曲率 κ = 2·ey / ld²。", "用于定圆及准稳态扫点工况的参考圆轨迹定义，闭环路径跟踪控制器据此输出转向与车速控制指令。", "src/lab_maneuvers.py · target_point / path_command"),
@@ -25,14 +25,16 @@ EDITOR_INFO = {
     "vehicle": ("车辆模型", "1", "配置选择", "加载选定车型的完整整车动力学工程配置。", "各车型参数依据原厂规格、工程先验或试验标定分类归档，详见具体参数的来源说明。", "src/vehicle_designs.py；assets/game/vehicle-configs"),
     "maneuver": ("试验工况", "1", "试验协议", "按试验协议将仿真时刻与车辆状态映射为对应控制指令。", "涵盖开环制动、阶跃／正弦转向、闭环定圆、双移线、准稳态扫点及 ISO 随机路面平顺性试验。", "src/lab_experiment.py · command_at；src/lab_maneuvers.py"),
     "abs": ("ABS 防抱死开关", "bool", "电控机制开关", "纵向制动滑移率 λ ≈ (vx − r·ω) / |vx|。", "在车轮接地且高于最低介入车速时激活，依据预测滑移率与有限增减压速率独立调节各轮制动压力。", "src/vehicle_controls_native.h · brakes_advance"),
-    "esc": ("ESC / 协调稳定控制", "bool", "电控机制开关", "基于实际横摆角速度、车身侧偏角与参考模型的偏差生成差动制动指令。", "支持标准分轮制动 ESC 与 ABS–DYC 协调控制两种策略，通过轮端制动力矩实现横摆稳定性控制。", "src/vehicle_stability.py；src/vehicle_controls_native.h"),
+    "esc": ("ESC / 协调 / 滑模稳定控制", "bool", "电控机制开关", "基于实际横摆角速度、车身侧偏角与参考模型的偏差生成差动制动指令。", "支持原厂 ESC、摩擦椭圆协调 ABS–DYC 与 β–β̇ 相平面积分滑模 ISMC–DYC 三种底盘稳定策略。", "src/vehicle_stability.py；src/chassis_controllers.py"),
     "plot": ("遥测曲线组", "1", "信号显示选择", "切换 120 Hz 仿真记录的遥测通道组合。", "用于同图对比多组时域信号；实线与虚线分别对应同通道的参考请求与实际响应。", "src/lab_signals.py；src/ui/lab_plot.py"),
     "sweep_end": ("扫点末速", "km/h", "扫点工况参数", "vref(t) = v0 + (vend − v0) · min(1, t/T)。", "适用于准稳态定圆扫点工况；令车速沿定圆线性缓增并维持较低纵向加速度 |ax|，以辨识线性至非线性侧向区的不足转向梯度。", "src/lab_experiment.py · command_at / step；src/lab_maneuvers.py"),
-    "sine_freq": ("正弦频率", "Hz", "转向激励输入", "T = 1/f。", "设定停滞正弦的频率或扫频的起始频率。", "src/lab_maneuvers.py"),
+    "sine_freq": ("正弦频率", "Hz", "转向激励输入", "T = 1/f。", "设定正弦转向、停滞正弦的频率或扫频的起始频率。", "src/lab_maneuvers.py"),
     "chirp_end": ("扫频终频", "Hz", "转向激励输入", "f(t) = f0 + (f1 − f0)·t/T。", "设定扫频结束时的瞬时频率。", "src/lab_maneuvers.py"),
     "dwell": ("停滞时长", "s", "转向激励输入", "从正弦第二峰值开始计时。", "设定第二峰值负转角的保持时间。", "src/lab_maneuvers.py"),
+    "brake_demand": ("制动需求比例", "1", "制动激励输入", "u_brake ∈ [0.05, 1.0]。", "用于稳态定圆弯道制动工况的分级制动强度设置，1.0 表示满踏板制动请求。", "src/lab_experiment.py · command_at"),
     "road_class": ("ISO 随机路面等级", "1", "路谱等级输入", "Gq(n) = Gq(n0) · (n/n0)^(-2)，n0 = 0.1 m⁻¹。", "依据 ISO 8608 / GB/T 4970 A–D 级路面功率谱密度标准，合成左右轮迹随机高程路面用于平顺性仿真。", "src/iso_ride.py · generate_iso_road_profile / install_iso_road"),
     "feedback_source": ("控制器反馈源", "1", "观测闭环模式", "truth 直接读取仿真真值；sensor_ekf 使用 15 维 ES-EKF；observer 使用文献级 DEKF 与分轮 μ̂i 观测器。", "用于对比理想状态反馈、带噪 EKF 闭环与分轮附着观测闭环下的 ABS/ESC 及协调控制性能。", "src/chassis_observer.py；src/lab_state_estimator.py"),
+    "controller_version": ("协调控制器版本", "1", "电控版本选择", "支持 ABS–DYC v4.0 与 v3.0 两代协调控制标定。", "仅在启用协调控制（ABS–DYC）时生效，保存工程车时同步写入 UE5 车库 L3 底盘配置。", "src/chassis_controllers.py；src/driving_systems/profile.py"),
     "tire_model": ("轮胎联合滑移模型", "1", "轮胎本构开关", "isotropic_circle 采用各向同性摩擦圆；pacejka52 采用标准非圆联合滑移魔术公式（μx/μy=1.15）。", "允许在同一车型上做正圆模型与 Pacejka 5.2 非圆联合滑移模型的直接 A/B 对照；留空沿用车型默认。", "src/tire_pacejka52.py；src/tire_forces.py"),
 }
 ALIASES = {"mu": "road_friction", "right_mu": "grass_friction", "cg": "center_of_mass_height", "tire_load": "tire_reference_load"}
@@ -215,7 +217,7 @@ def explanation(key):
 def parameter_group(key):
     field = ALIASES.get(key, key)
     if field.startswith(("braking.", "traction.", "stability.")) or key in (
-        "abs", "esc", "manual.brake", "feedback_source"
+        "abs", "esc", "manual.brake", "brake_demand", "feedback_source", "controller_version"
     ):
         return "electronics"
     if key.startswith("manual."):

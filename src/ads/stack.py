@@ -13,7 +13,7 @@ from ads.perception_tracker import KalmanMOTTracker
 from ads.scenario import ScenarioSpec
 from ads.types import AgentOutput, EgoState, PerceptionFrame, PlannedTrajectory
 from ads.world_map import RoadSemantics, wrap_angle_deg
-from ai.observation import OBS_DIM, extract_observation_from_raw
+from ai.observation import OBS_DIM, extract_sim_observation_44d
 from ai.rule_policy import RuleBaselinePolicy
 from vehicle_state import Control
 
@@ -166,7 +166,7 @@ class RuleBaselineAdapter:
             raise RuntimeError("RuleBaselineAdapter 尚未绑定仿真")
         if self._policy is None:
             raise RuntimeError("RuleBaselineAdapter 尚未 reset")
-        obs = extract_observation_from_raw(self._sim._raw, self._sim.road, asphalt_mu=self._sim.asphalt_mu)
+        obs = extract_sim_observation_44d(self._sim)
         act, label = self._policy.predict(obs, dt=dt)
         return AgentOutput(control=action_to_control(act), trajectory=None, debug={"behavior": label})
 

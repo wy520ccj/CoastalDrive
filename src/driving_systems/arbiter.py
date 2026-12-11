@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from chassis_registry import get_chassis_spec
 from driving_systems.catalog import ASSIST_MODES, PLANNERS, PRESET_LABELS, TRACKERS, StrategyCatalog
 from driving_systems.profile import VehicleDrivingSystemProfile
 from vehicle_state import Control
@@ -23,14 +24,19 @@ def validate_profile_compatibility(
     errors = []
     notes = []
     chassis = profile.chassis
-    coordinated = chassis.mode == "coord_abs_dyc"
+    spec = get_chassis_spec(chassis.mode, include_incompatible=True)
+    external = bool(spec is not None and spec.external_takeover)
     flags = {
-        "abs_enabled": chassis.abs_enabled and not coordinated,
+        "abs_enabled": chassis.abs_enabled and not external,
         "tcs_enabled": chassis.tcs_enabled,
-        "esc_enabled": chassis.esc_enabled and not coordinated,
+        "esc_enabled": chassis.esc_enabled and not external,
     }
-    if coordinated:
-        notes.append("协调 ABS-DYC 已接管原厂 ABS 与 ESC")
+    if spec is None:
+        errors.append(f"未知底盘控制器：{chassis.mode}")
+    elif not spec.compatible:
+        errors.append(f"{spec.name}：{spec.incompatible_reason}")
+    elif external and spec.arbiter_warning:
+        notes.append(spec.arbiter_warning)
     valid_presets = (*PRESET_LABELS, "custom")
     for selected, options, label in (
         (profile.preset_name, valid_presets, "预设"),

@@ -291,6 +291,25 @@ struct FDrivingNamedOption
     FString DisplayName;
 };
 
+struct FDrivingChassisControllerOption
+{
+    FString Id;
+    FString DisplayName;
+    FString ShortName;
+    FString Subtitle;
+    FString HudTag;
+    FString TakeoverTag;
+    bool bExternalTakeover = false;
+    TArray<FDrivingNamedOption> Versions;
+    FString DefaultVersion;
+    TArray<FDrivingNamedOption> Feedbacks;
+    FString DefaultFeedback;
+    FString Source; // builtin | plugin
+    bool bCompatible = true;
+    FString IncompatibleReason;
+    FString EvalSummary;
+};
+
 struct FVehicleDrivingSystemConfig
 {
     FString PresetName = TEXT("stock");
@@ -427,6 +446,7 @@ public:
     TArray<FDrivingNamedOption> DrivingTrackers;
     TArray<FDrivingNamedOption> DrivingAssistModes;
     TArray<FDrivingNamedOption> DrivingChassisModes;
+    TArray<FDrivingChassisControllerOption> DrivingChassisControllers;
     TArray<FDrivingNamedOption> DrivingPresets;
     uint32 DrivingCatalogRevision = 0;
     FAiXrayState AiXray;
@@ -445,7 +465,9 @@ public:
     float GetWeatherSwitchPulse() const;
     bool IsAiXrayFresh() const;
     void SendDrivingSystemConfig(const FVehicleDrivingSystemConfig& Cfg);
+    void SendDrivingSystemPatch(const FString& PatchJson);
     const FDrivingPolicyOption* FindDrivingPolicyById(const FString& PolicyId) const;
+    const FDrivingChassisControllerOption* FindDrivingChassisById(const FString& ModeId) const;
     bool bHudHintsManualOverride = false;
     bool bHudHintsVisible = true;
     float HudHintsOpacity = 1.0f;
@@ -1009,9 +1031,27 @@ private:
     TSharedPtr<FInternetAddr> UdpSenderAddr;
     TArray<uint8> UdpRecvBuf;
     TArray<TArray<uint8>> StateParts;
+    TArray<bool> StatePartReceivedFlags;
     int64 StatePartRevision = 0;
+    int64 AppliedStateRevision = 0;
     int32 StatePartsReceived = 0;
+    int32 StatePartsRetryCount = 0;
     double StatePartsDeadline = 0.0;
+    bool bAwaitingStateSync = false;
+    double StateSyncRetryDeadline = 0.0;
+    FString HostInstanceId;
+    FString ClientInstanceId;
+    struct FPendingCommand
+    {
+        int32 Seq = 0;
+        FString Packet;
+        double NextRetrySec = 0.0;
+        int32 RetriesLeft = 0;
+    };
+    TArray<FPendingCommand> PendingCommands;
+    int32 PendingActionFlag = 0;
+    int32 PendingActionSeq = 0;
+    int32 PendingActionBurstLeft = 0;
     TArray<TCHAR> UdpNumericText;
     int32 LocalUdpPort = 0;
 
@@ -1234,7 +1274,7 @@ private:
     void SendControlPacket(int32 KeysMask, int32 ActionFlag);
     void SendAnalogControlPacket(double Throttle, double Brake, double Steer, int32 ActionFlag, int32 KeysMask);
     bool PollHostPackets();
-    void ParseStateJson(const FString& JsonText);
+    bool ParseStateJson(const FString& JsonText);
     void ReadStatePart(const ANSICHAR* Packet, int32 Length);
     void ParseDrvSysPacket(const FString& Payload);
     void ParseAiXrayPacket(const FString& Payload);

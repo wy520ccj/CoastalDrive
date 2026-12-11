@@ -17,8 +17,8 @@ import numpy as np
 from ai.observation import (
     OBS_DIM,
     OBS_VERSION,
-    extract_observation_from_raw,
     extract_observation_from_snapshot,
+    extract_sim_observation_44d,
 )
 from ai.rule_policy import RuleBaselinePolicy
 from vehicle_state import Control
@@ -230,8 +230,7 @@ class AIController:
             if self.sim is not None and hasattr(self.sim, "extract_racer_obs"):
                 obs = self.sim.extract_racer_obs(-1)
             elif self.sim is not None and hasattr(self.sim, "_raw"):
-                mu = float(getattr(self.sim, "asphalt_mu", 1.0))
-                obs = extract_observation_from_raw(self.sim._raw, self.road, asphalt_mu=mu)
+                obs = extract_sim_observation_44d(self.sim)
             else:
                 obs = extract_observation_from_snapshot(state, self.road)
             prev_steer = float(self.last_action[0])
