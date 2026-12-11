@@ -217,18 +217,18 @@
       "note": "Legacy v8 filename only; recording is a Mini Cooper S"
     },
     {
-      "path": "music/sunset-run.wav",
-      "sha256": "3e24ed636cdd354dd5687bef67abc0e56c21132888dabc0cae19817e11b5fe38",
+      "path": "music/sunset-run.ogg",
+      "sha256": "e393f245f463d8f3a16f9e474162830fda20e31a09001f4f01e9c032ae68397a",
       "duration": 283.35
     },
     {
-      "path": "music/midnight-circuit.wav",
-      "sha256": "abe4e2f76e8667ae8b7f34b2db7c98e1f1a67d32322958a7734186e33c7bf949",
+      "path": "music/midnight-circuit.ogg",
+      "sha256": "496ace1c019d112d065531e95cc30870dd4797b39fffaae1dcc37d8dfc8c3097",
       "duration": 217.025
     },
     {
-      "path": "music/home-coast.wav",
-      "sha256": "c0a3a3cf5a528286bad98fea1104d5a68279e0f2c14e0db765d54703e44fbf0f",
+      "path": "music/home-coast.ogg",
+      "sha256": "898f76f384a59fdbb976933f99bb73d2b6f3afe1c8203354465e8872be18bcd9",
       "duration": 73.846
     },
     {

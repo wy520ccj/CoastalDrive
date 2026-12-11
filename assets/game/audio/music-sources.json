@@ -1,9 +1,9 @@
 {
   "version": 2,
   "runtime_files": [
-    "music/sunset-run.wav",
-    "music/midnight-circuit.wav",
-    "music/home-coast.wav",
+    "music/sunset-run.ogg",
+    "music/midnight-circuit.ogg",
+    "music/home-coast.ogg",
     "music/samba-isobel.ogg",
     "music/bossa-bossa.ogg",
     "music/beachfront-celebration.ogg",
@@ -263,7 +263,7 @@
   "tracks": [
     {
       "id": "sunset-run",
-      "file": "music/sunset-run.wav",
+      "file": "music/sunset-run.ogg",
       "title": "Bossa Antigua",
       "author": "Kevin MacLeod",
       "source_url": "https://incompetech.com/music/royalty-free/index.html?isrc=USUAN1700069",
@@ -277,15 +277,17 @@
       "instruments": "Guitar, Bass, Drums",
       "feel": "Bright, Grooving, Relaxed",
       "station_asset": "sunset-run",
-      "output_sha256": "3e24ed636cdd354dd5687bef67abc0e56c21132888dabc0cae19817e11b5fe38",
+      "output_sha256": "e393f245f463d8f3a16f9e474162830fda20e31a09001f4f01e9c032ae68397a",
       "duration": 283.35,
       "sample_rate": 44100,
       "channels": 2,
-      "codec": "pcm_s16le"
+      "codec": "vorbis",
+      "measured_lufs": -18.02,
+      "measured_tp_db": -4.18
     },
     {
       "id": "midnight-circuit",
-      "file": "music/midnight-circuit.wav",
+      "file": "music/midnight-circuit.ogg",
       "title": "Future Gladiator",
       "author": "Kevin MacLeod",
       "source_url": "https://incompetech.com/music/royalty-free/index.html?isrc=USUAN1200051",
@@ -299,15 +301,17 @@
       "instruments": "Percussion, Clapping, Synths, Bass",
       "feel": "Aggressive, Dark, Driving, Epic, Mysterious, Unnerving",
       "station_asset": "midnight-circuit",
-      "output_sha256": "abe4e2f76e8667ae8b7f34b2db7c98e1f1a67d32322958a7734186e33c7bf949",
+      "output_sha256": "496ace1c019d112d065531e95cc30870dd4797b39fffaae1dcc37d8dfc8c3097",
       "duration": 217.025,
       "sample_rate": 44100,
       "channels": 2,
-      "codec": "pcm_s16le"
+      "codec": "vorbis",
+      "measured_lufs": -18.05,
+      "measured_tp_db": -6.47
     },
     {
       "id": "home-coast",
-      "file": "music/home-coast.wav",
+      "file": "music/home-coast.ogg",
       "title": "Home Coast",
       "author": "CoastalDrive Project",
       "source_url": "project:tools/audio/prepare_upgrade.py",
@@ -321,11 +325,13 @@
       "instruments": "Original Coastal Composition",
       "feel": "Bright, Coastal, Relaxed",
       "station_asset": "home-coast",
-      "output_sha256": "c0a3a3cf5a528286bad98fea1104d5a68279e0f2c14e0db765d54703e44fbf0f",
+      "output_sha256": "898f76f384a59fdbb976933f99bb73d2b6f3afe1c8203354465e8872be18bcd9",
       "duration": 73.846,
       "sample_rate": 44100,
       "channels": 2,
-      "codec": "pcm_s16le"
+      "codec": "vorbis",
+      "measured_lufs": -17.97,
+      "measured_tp_db": -5.98
     },
     {
       "id": "samba-isobel",

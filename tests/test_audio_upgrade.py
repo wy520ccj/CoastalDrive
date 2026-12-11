@@ -88,9 +88,12 @@ def test_music_format_headroom_and_distinct_licensed_sources():
             assert (clip.getframerate(), clip.getnchannels(), clip.getsampwidth()) == (44100, 2, 2)
             pcm = array("h", clip.readframes(clip.getnframes()))
         assert 0 < max(abs(x) for x in pcm) / 32768 < .7
-    # 首页完整保留已交付的原海岸曲，而不是重新生成一首近似曲。
-    assert hashlib.sha256((root / "music/home-coast.wav").read_bytes()).hexdigest() == (
+    # 首页原海岸曲已统一压为 OGG Vorbis（保留原始 source_sha256 血缘）。
+    home_meta = next(t for t in tracks if t["id"] == "home-coast")
+    assert home_meta["source_sha256"] == (
         "c0a3a3cf5a528286bad98fea1104d5a68279e0f2c14e0db765d54703e44fbf0f")
+    assert hashlib.sha256((root / "music/home-coast.ogg").read_bytes()).hexdigest() == (
+        "898f76f384a59fdbb976933f99bb73d2b6f3afe1c8203354465e8872be18bcd9")
     # 校验所有电台、场景歌单与 8 张赛道随行歌单引用全部有效。
     track_ids = {t["id"] for t in tracks}
     assert len(credits["stations"]) == 7

@@ -4,8 +4,7 @@
 - 44.1 kHz 立体声；
 - 两遍 EBU R128 响度标准化（目标 -18 LUFS，真峰值上限 -4.5 dBTP）；
 - 40 ms 柔和起音淡入，不添加无线电杂音或低通失真；
-- 保留既有三首 WAV（home-coast.wav / sunset-run.wav / midnight-circuit.wav）字节不变；
-- 新增曲目编码为高质量 OGG Vorbis（-q:a 6），SimBundle 原生 OpenAL 流式解码，零新增 DLL 依赖。
+- 原三首 RADIO-02 曲目与新增曲目均统一为高质量 OGG Vorbis（-q:a 6），SimBundle 原生 OpenAL 流式解码，零新增 DLL 依赖。
 """
 
 from __future__ import annotations
@@ -28,11 +27,11 @@ CACHE_DIR = Path.home() / ".cache" / "coastaldrive-music-sources"
 INCOMPETECH_MP3_BASE = "https://incompetech.com/music/royalty-free/mp3-royaltyfree/"
 INCOMPETECH_PAGE_BASE = "https://incompetech.com/music/royalty-free/index.html?isrc="
 
-# 保留既有三首 WAV（不重新编码、不改字节）
+# 原三首 RADIO-02 曲目（已统一编码为 -q:a 6 OGG Vorbis）
 EXISTING_TRACKS = [
     {
         "id": "sunset-run",
-        "file": "music/sunset-run.wav",
+        "file": "music/sunset-run.ogg",
         "title": "Bossa Antigua",
         "author": "Kevin MacLeod",
         "source_url": "https://incompetech.com/music/royalty-free/index.html?isrc=USUAN1700069",
@@ -49,7 +48,7 @@ EXISTING_TRACKS = [
     },
     {
         "id": "midnight-circuit",
-        "file": "music/midnight-circuit.wav",
+        "file": "music/midnight-circuit.ogg",
         "title": "Future Gladiator",
         "author": "Kevin MacLeod",
         "source_url": "https://incompetech.com/music/royalty-free/index.html?isrc=USUAN1200051",
@@ -66,7 +65,7 @@ EXISTING_TRACKS = [
     },
     {
         "id": "home-coast",
-        "file": "music/home-coast.wav",
+        "file": "music/home-coast.ogg",
         "title": "Home Coast",
         "author": "CoastalDrive Project",
         "source_url": "project:tools/audio/prepare_upgrade.py",
